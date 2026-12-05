@@ -96,6 +96,31 @@ func TestAbsentProcessDoesNotWaitOrCreateTarget(t *testing.T) {
 	t.Logf("no process: %dms", r.ElapsedMS)
 }
 
+func TestAbsentProcessNeverSignalsShutdownListener(t *testing.T) {
+	dir := t.TempDir()
+	called := make(chan struct{}, 1)
+	stop, err := installipc.Listen(context.Background(), dir, func() { called <- struct{}{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	options := options(dir)
+	options.Progress = func(r Result) {
+		if r.Phase == "closing" || r.Phase == "stopping" {
+			t.Errorf("no process entered %s phase", r.Phase)
+		}
+	}
+	r := Run(context.Background(), options)
+	if r.Code != Ready {
+		t.Fatalf("guard: %+v", r)
+	}
+	select {
+	case <-called:
+		t.Fatal("no owned process, but shutdown IPC was sent")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 func TestOnlyTargetBackgroundProcessIsTerminated(t *testing.T) {
 	target, other := t.TempDir(), t.TempDir()
 	owned, unrelated := fixture(t, target, "hung"), fixture(t, other, "hung")

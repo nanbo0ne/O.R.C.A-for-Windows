@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // Compile the production guard macro into a harmless probe. Its bootstrap only
@@ -27,6 +31,7 @@ func TestWindowsInstallerNativeGuardProbe(t *testing.T) {
 	marker := filepath.Join(dir, "reached-write.txt")
 	status := filepath.Join(dir, "guard.ini")
 	logPath := filepath.Join(dir, "guard.jsonl")
+	timingPath := filepath.Join(dir, "timing.ini")
 	manifest := filepath.Join(dir, "install-files.txt")
 	const relativePayload = `codegraph\assets\guard-probe.dat`
 	if err := os.WriteFile(manifest, []byte("Orca.exe\r\nnode.exe\r\n"+relativePayload+"\r\n"), 0600); err != nil {
@@ -61,7 +66,7 @@ func TestWindowsInstallerNativeGuardProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	makeProbe := func(name, helperPath string) string {
+	makeProbe := func(name, helperPath string, guardEnabled bool) string {
 		t.Helper()
 		probe := filepath.Join(dir, name+".exe")
 		// Only replace compile-time helper and manifest sources. /NOCD keeps
@@ -76,17 +81,27 @@ func TestWindowsInstallerNativeGuardProbe(t *testing.T) {
 			}
 			selected = strings.ReplaceAll(selected, source, `"`+windowsInstallerNSISPath(replacement)+`"`)
 		}
+		guardCall := "Call orca.closeTargetProcesses"
+		if !guardEnabled {
+			guardCall = ""
+		}
 		nsi := fmt.Sprintf(`Unicode true
 SilentInstall silent
 AutoCloseWindow true
 RequestExecutionLevel user
 OutFile "%s"
 !include "LogicLib.nsh"
+Var ProbeInitTick
+Var ProbeExtractTick
+Var ProbeGuardTick
+Var ProbeDoneTick
 %s
 %s
 !insertmacro orca.guard ""
 
 Function .onInit
+    System::Call 'kernel32::GetTickCount() i.s'
+    Pop $ProbeInitTick
     InitPluginsDir
     File /oname=$PLUGINSDIR\orca-install-guard.exe "%s"
     File /oname=$PLUGINSDIR\install-files.txt "%s"
@@ -95,10 +110,20 @@ Function .onInit
     StrCpy $GuardLog "%s"
     System::Call 'kernel32::GetCurrentProcessId() i.s'
     Pop $GuardParent
+    System::Call 'kernel32::GetTickCount() i.s'
+    Pop $ProbeExtractTick
 FunctionEnd
 
 Section
-    Call orca.closeTargetProcesses
+    System::Call 'kernel32::GetTickCount() i.s'
+    Pop $ProbeGuardTick
+    %s
+    System::Call 'kernel32::GetTickCount() i.s'
+    Pop $ProbeDoneTick
+    WriteINIStr "%s" "timing" "init_tick" "$ProbeInitTick"
+    WriteINIStr "%s" "timing" "extract_tick" "$ProbeExtractTick"
+    WriteINIStr "%s" "timing" "guard_tick" "$ProbeGuardTick"
+    WriteINIStr "%s" "timing" "done_tick" "$ProbeDoneTick"
     FileOpen $0 "%s" w
     FileWrite $0 "guard passed"
     FileClose $0
@@ -106,7 +131,9 @@ SectionEnd
 `, windowsInstallerNSISPath(probe), strings.Join(variables, "\n"), selected,
 			windowsInstallerNSISPath(helperPath), windowsInstallerNSISPath(manifest),
 			windowsInstallerNSISPath(target), windowsInstallerNSISPath(status),
-			windowsInstallerNSISPath(logPath), windowsInstallerNSISPath(marker))
+			windowsInstallerNSISPath(logPath), guardCall,
+			windowsInstallerNSISPath(timingPath), windowsInstallerNSISPath(timingPath),
+			windowsInstallerNSISPath(timingPath), windowsInstallerNSISPath(timingPath), windowsInstallerNSISPath(marker))
 		path := filepath.Join(dir, name+".nsi")
 		if err := os.WriteFile(path, []byte("\ufeff"+nsi), 0600); err != nil {
 			t.Fatal(err)
@@ -120,10 +147,11 @@ SectionEnd
 		}
 		return probe
 	}
-	probe := makeProbe("native-guard-probe", helper)
+	probe := makeProbe("native-guard-probe", helper, true)
+	baseline := makeProbe("extraction-only-probe", helper, false)
 	run := func(t *testing.T, probe, invalidStatus string, want int) time.Duration {
 		t.Helper()
-		for _, path := range []string{marker, logPath, status + ".helper-ran"} {
+		for _, path := range []string{marker, logPath, status + ".helper-ran", timingPath} {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
@@ -133,9 +161,28 @@ SectionEnd
 		cmd := exec.CommandContext(ctx, probe, "/S")
 		cmd.Env = append(os.Environ(), "ORCA_NSIS_TEST_STATUS="+invalidStatus)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		var output bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &output, &output
 		started := time.Now()
-		out, err := cmd.CombinedOutput()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		launched := time.Since(started)
+		handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, waitErr := windows.WaitForSingleObject(handle, 30000)
+		windows.CloseHandle(handle)
+		nativeExit := time.Since(started)
+		err = cmd.Wait()
+		out := output.Bytes()
 		elapsed := time.Since(started)
+		t.Logf("process launch=%s native_exit=%s collected=%s wait_state=%d wait_error=%v", launched, nativeExit, elapsed, state, waitErr)
+		if waitErr != nil || state != windows.WAIT_OBJECT_0 {
+			t.Fatalf("native process exit not confirmed: state=%d err=%v", state, waitErr)
+		}
 		if ctx.Err() != nil {
 			t.Fatalf("probe timed out: %v\n%s", err, out)
 		}
@@ -160,15 +207,45 @@ SectionEnd
 			t.Fatalf("failed guard must not reach the write marker: body=%q err=%v", body, err)
 		}
 		t.Logf("silent guard exit=%d, elapsed=%s, write marker=%t", code, elapsed, want == 0)
+		if timing, err := os.ReadFile(timingPath); err == nil {
+			t.Logf("NSIS timeline: %s", timing)
+		}
+		if log, err := os.ReadFile(logPath); err == nil {
+			for _, line := range strings.Split(string(log), "\n") {
+				var stage struct {
+					Phase     string `json:"phase"`
+					ElapsedMS int64  `json:"elapsed_ms"`
+				}
+				if json.Unmarshal([]byte(line), &stage) == nil {
+					t.Logf("helper phase=%s elapsed_ms=%d", stage.Phase, stage.ElapsedMS)
+				}
+			}
+		}
 		return elapsed
 	}
 
 	t.Run("no_process_proceeds_immediately", func(t *testing.T) {
 		if elapsed := run(t, probe, "", 0); elapsed >= 4*time.Second {
-			t.Fatalf("no-process path incurred a shutdown wait: %s", elapsed)
+			t.Fatalf("no-process end-to-end preflight exceeded 4s: %s (see launch/guard/collection timings)", elapsed)
 		}
 		if _, err := os.Stat(target); !os.IsNotExist(err) {
 			t.Fatalf("preflight must not create the install target: %v", err)
+		}
+	})
+	t.Run("extraction_only_baseline", func(t *testing.T) { run(t, baseline, "", 0) })
+	t.Run("direct_helper_baseline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, helper, "--dir="+target, "--manifest="+manifest,
+			"--status="+filepath.Join(dir, "direct-status.ini"), "--log="+filepath.Join(dir, "direct-log.jsonl"))
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		started := time.Now()
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("direct helper: %v: %s", err, output)
+		}
+		t.Logf("direct helper elapsed=%s", time.Since(started))
+		if log, err := os.ReadFile(filepath.Join(dir, "direct-log.jsonl")); err == nil {
+			t.Logf("direct helper phases: %s", log)
 		}
 	})
 
@@ -226,7 +303,7 @@ func main() {
 	}
 	invalidHelper := filepath.Join(dir, "invalid-helper.exe")
 	build(invalidHelper, invalidSource)
-	invalidProbe := makeProbe("invalid-result-probe", invalidHelper)
+	invalidProbe := makeProbe("invalid-result-probe", invalidHelper, true)
 	for _, tc := range []struct{ name, status string }{
 		{"missing_result_fails_closed", "missing"},
 		{"mismatched_result_fails_closed", "21"},

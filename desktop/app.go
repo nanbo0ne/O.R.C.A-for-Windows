@@ -131,6 +131,7 @@ type App struct {
 	computerUse                  *computeruse.Service
 	browser                      *browserService
 	account                      *accountDesktop
+	whaleSignIn                  whaleSignInState
 }
 
 type balanceCacheEntry struct {

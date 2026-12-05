@@ -1,12 +1,12 @@
 **English** | [简体中文](README.md)
 
-# O.R.C.A. 3.0.19
+# O.R.C.A. 3.0.20
 
 **O.R.C.A.** (**Open Reasoning & Computing Agent**) is an open-source workspace for real work. It brings model conversations, Assistant, Coding, research, files and images, engineering tools, memory, and automation into one pausable, inspectable, recoverable application.
 
-> **3.0.19** rebuilds the right-hand panel and the built-in browser. The panel is now a tabbed side dock — side conversation, files, changed files and browser pages each get a tab, several can stay open, and collapsing it brings the overview back. The browser gains what real pages need: actions no longer fail because the page kept changing, and it can hover, double-click, clear, wait for elements, upload, press keys, reach into open shadow roots and same-origin frames, and answer JavaScript dialogs. Full access runs actions automatically; other modes still approve each step.
+> **3.0.20 is in preparation, not published.** This candidate repairs WhaleStack browser sign-in URL compatibility and validation, cancellation and late-response handling while retaining Modern / Classic layouts. Download links below still target 3.0.19. Candidate checks and real-account acceptance are recorded separately; neither is claimed in advance.
 >
-> [Release notes](docs/releases/desktop-v3.0.19.md) · [Build checklist](docs/build/desktop-v3.0.19.md) · [Release verification](docs/audits/desktop-v3.0.19-verification.md)
+> [Release notes](docs/releases/desktop-v3.0.20.md) · [Build checklist](docs/build/desktop-v3.0.20.md) · [Release verification](docs/audits/desktop-v3.0.20-verification.md)
 
 ## Downloads
 
@@ -191,7 +191,7 @@ Run `wails dev` in `desktop` for development. Running `npm run dev` alone uses a
 | Blank window or frame issue | WebView2/WebKitGTK/GTK versions, GPU driver, and Modern/Classic selection; restart and collect logs before classifying it as a native defect |
 | Updater does nothing | Primary manifest, GitHub fallback, signature/version fields, and system proxy; on Windows manually download and exit to install rather than expecting a background install |
 
-See the [build checklist](docs/build/desktop-v3.0.19.md) for build instructions and the [verification record](docs/audits/desktop-v3.0.19-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
+See the [build checklist](docs/build/desktop-v3.0.20.md) for build instructions and the [verification record](docs/audits/desktop-v3.0.20-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
 
 ## License
 

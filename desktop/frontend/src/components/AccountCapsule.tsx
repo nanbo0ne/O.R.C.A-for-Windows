@@ -3,8 +3,9 @@ import { ExternalLink, Loader2, RefreshCw, UserRound } from "lucide-react";
 import { app, type WhaleStackDeviceView, type WhaleStackStatusView } from "../lib/bridge";
 import { useT } from "../lib/i18n";
 import { syncWhaleCatalog } from "../lib/whaleCatalogSync";
+import { WhaleSignInOwner } from "../lib/whaleSignIn";
 
-type SignInPhase = { kind: "idle" } | { kind: "waiting"; device: WhaleStackDeviceView } | { kind: "failed"; message: string };
+type SignInPhase = { kind: "idle" } | { kind: "starting" } | { kind: "waiting"; device: WhaleStackDeviceView } | { kind: "failed"; message: string };
 
 // The capsule answers "who am I signed in as" without a trip through settings.
 // Signing in happens in the real browser: the app only carries a one-time code,
@@ -16,7 +17,19 @@ export function AccountCapsule() {
   const [phase, setPhase] = useState<SignInPhase>({ kind: "idle" });
   const [refreshing, setRefreshing] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const cancelledRef = useRef(false);
+  const owner = useRef(new WhaleSignInOwner());
+
+  const cancelSignIn = useCallback(() => {
+    const id = owner.current.cancel();
+    if (id) void app.WhaleStackCancelSignIn(id).catch(() => undefined);
+    setPhase({ kind: "idle" });
+    setOpen(false);
+  }, []);
+
+  useEffect(() => () => {
+    const id = owner.current.cancel();
+    if (id) void app.WhaleStackCancelSignIn(id).catch(() => undefined);
+  }, []);
 
   const refresh = useCallback(() => {
     void app.WhaleStackStatus().then((next) => setStatus(next ?? { signedIn: false })).catch(() => undefined);
@@ -78,27 +91,33 @@ export function AccountCapsule() {
   }, [status.signedIn, open]);
 
   const startSignIn = useCallback(async () => {
-    cancelledRef.current = false;
     setOpen(true);
+    const id = owner.current.begin();
+    if (!id) return;
+    setPhase({ kind: "starting" });
     try {
-      const device = await app.WhaleStackStartSignIn();
+      const device = await app.WhaleStackStartSignIn(id);
+      if (!owner.current.owns(id)) {
+        void app.WhaleStackCancelSignIn(id).catch(() => undefined);
+        return;
+      }
       setPhase({ kind: "waiting", device });
       const view = await app.WhaleStackFinishSignIn(device.device);
-      if (cancelledRef.current) return;
+      if (!owner.current.release(id)) return;
       setPhase({ kind: "idle" });
       setOpen(false);
       refresh();
       void view;
       window.dispatchEvent(new CustomEvent("orca:whalestack-signed-in"));
     } catch (err) {
-      if (cancelledRef.current) return;
+      if (!owner.current.release(id)) return;
       setPhase({ kind: "failed", message: err instanceof Error ? err.message : String(err) });
     }
   }, [refresh]);
 
   const label = status.signedIn
     ? status.name || status.email || t("account.signedIn")
-    : phase.kind === "waiting"
+    : phase.kind === "waiting" || phase.kind === "starting"
       ? t("account.waiting")
       : t("account.signIn");
 
@@ -155,16 +174,24 @@ export function AccountCapsule() {
                 {t("account.openSettings")}
               </button>
             </>
-          ) : phase.kind === "waiting" ? (
+          ) : phase.kind === "waiting" || phase.kind === "starting" ? (
             <div className="account-popover__body">
               <div className="account-popover__caption">{t("account.waitingTitle")}</div>
-              <div className="account-code">{phase.device.code}</div>
+              <div className="account-code">{phase.kind === "waiting" ? phase.device.code : <Loader2 size={16} className="account-capsule__spin" />}</div>
               <p className="account-popover__hint">{t("account.waitingHint")}</p>
               <div className="account-popover__row">
-                <a className="account-popover__link" href={phase.device.verifyUrl} target="_blank" rel="noreferrer">
+                {phase.kind === "waiting" && <button type="button" className="account-popover__text account-popover__link" onClick={() => {
+                  const id = owner.current.id;
+                  void app.WhaleStackReopenSignIn(phase.device.device).catch((err) => {
+                    if (!id || !owner.current.owns(id)) return;
+                    cancelSignIn();
+                    setOpen(true);
+                    setPhase({ kind: "failed", message: String(err) });
+                  });
+                }}>
                   <ExternalLink size={12} /> {t("account.reopen")}
-                </a>
-                <button type="button" className="account-popover__text" onClick={() => { cancelledRef.current = true; setPhase({ kind: "idle" }); setOpen(false); }}>
+                </button>}
+                <button type="button" className="account-popover__text" onClick={cancelSignIn}>
                   {t("account.cancel")}
                 </button>
               </div>

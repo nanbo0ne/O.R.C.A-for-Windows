@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -57,8 +58,10 @@ func (a *App) WhaleStackSignIn(email, password string) (ProviderView, error) {
 	if err != nil {
 		return ProviderView{}, err
 	}
-	client := &http.Client{Timeout: 25 * time.Second}
-	request, err := http.NewRequest(http.MethodPost, whaleStackOrigin+"/api/app/login", bytes.NewReader(body))
+	attempt := a.beginWhaleSignIn("")
+	defer a.endWhaleSignIn(attempt)
+	client := a.whaleSignInClient()
+	request, err := http.NewRequestWithContext(attempt.ctx, http.MethodPost, whaleStackOrigin+"/api/app/login", bytes.NewReader(body))
 	if err != nil {
 		return ProviderView{}, err
 	}
@@ -66,7 +69,7 @@ func (a *App) WhaleStackSignIn(email, password string) (ProviderView, error) {
 	request.Header.Set("Accept", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return ProviderView{}, errors.New("网络不可用，请稍后再试")
+		return ProviderView{}, whaleRequestError(attempt.ctx, err)
 	}
 	defer response.Body.Close()
 
@@ -83,18 +86,21 @@ func (a *App) WhaleStackSignIn(email, password string) (ProviderView, error) {
 	if err := json.NewDecoder(response.Body).Decode(&session); err != nil {
 		return ProviderView{}, errors.New("登录响应不完整，请稍后再试")
 	}
-	return a.completeWhaleStackSignIn(client, session)
+	return a.completeWhaleStackSignIn(attempt, client, session)
 }
 
 // completeWhaleStackSignIn turns a verified account into the relay provider.
 // Both sign-in routes end here so they cannot drift apart.
-func (a *App) completeWhaleStackSignIn(client *http.Client, session whaleStackLogin) (ProviderView, error) {
+func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http.Client, session whaleStackLogin) (ProviderView, error) {
 	if session.BaseURL == "" || session.APIKey == "" {
 		return ProviderView{}, errors.New("登录响应不完整，请稍后再试")
 	}
 
-	catalog, err := fetchWhaleCatalog(client, session.BaseURL, session.APIKey)
+	catalog, err := fetchWhaleCatalogContext(attempt.ctx, client, session.BaseURL, session.APIKey)
 	if err != nil {
+		if attempt.ctx.Err() != nil {
+			return ProviderView{}, whaleRequestError(attempt.ctx, attempt.ctx.Err())
+		}
 		return ProviderView{}, err
 	}
 	models := catalog.ids()
@@ -111,6 +117,13 @@ func (a *App) completeWhaleStackSignIn(client *http.Client, session whaleStackLo
 		Default:   models[0],
 		APIKeyEnv: whaleStackKeyEnv,
 		KeySet:    true,
+	}
+	// Cancellation/new attempts and the final writes share one linearization point.
+	// Network work must stay outside this lock so cancellation never waits on it.
+	a.whaleSignIn.mu.Lock()
+	defer a.whaleSignIn.mu.Unlock()
+	if a.whaleSignIn.current != attempt || attempt.ctx.Err() != nil {
+		return ProviderView{}, whaleRequestError(attempt.ctx, context.Canceled)
 	}
 	if err := a.SaveProvider(view); err != nil {
 		return ProviderView{}, err
@@ -176,7 +189,11 @@ func whaleStackModels(client *http.Client, baseURL, apiKey string) ([]string, er
 	return c.ids(), nil
 }
 func fetchWhaleCatalog(client *http.Client, baseURL, apiKey string) (whaleCatalog, error) {
-	request, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
+	return fetchWhaleCatalogContext(context.Background(), client, baseURL, apiKey)
+}
+
+func fetchWhaleCatalogContext(ctx context.Context, client *http.Client, baseURL, apiKey string) (whaleCatalog, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -292,90 +309,6 @@ type WhaleStackDeviceView struct {
 	Code      string `json:"code"`
 	VerifyURL string `json:"verifyUrl"`
 	ExpiresIn int    `json:"expiresIn"`
-}
-
-// WhaleStackStartSignIn asks the login service for a one-time code and opens the
-// default browser on its approval page. The password never touches this process.
-func (a *App) WhaleStackStartSignIn() (WhaleStackDeviceView, error) {
-	client := &http.Client{Timeout: 20 * time.Second}
-	request, err := http.NewRequest(http.MethodPost, whaleStackOrigin+"/api/app/device", nil)
-	if err != nil {
-		return WhaleStackDeviceView{}, err
-	}
-	request.Header.Set("Accept", "application/json")
-	response, err := client.Do(request)
-	if err != nil {
-		return WhaleStackDeviceView{}, errors.New("网络不可用，请稍后再试")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return WhaleStackDeviceView{}, errors.New("登录服务暂不可用，请稍后再试")
-	}
-	var device WhaleStackDeviceView
-	if err := json.NewDecoder(response.Body).Decode(&device); err != nil || device.Device == "" || device.VerifyURL == "" {
-		return WhaleStackDeviceView{}, errors.New("登录响应不完整，请稍后再试")
-	}
-	if a.ctx != nil {
-		wruntime.BrowserOpenURL(a.ctx, device.VerifyURL)
-	}
-	return device, nil
-}
-
-// WhaleStackFinishSignIn waits for the browser approval, then stores the relay
-// credential and adds the provider exactly like a password sign-in would.
-func (a *App) WhaleStackFinishSignIn(device string) (ProviderView, error) {
-	device = strings.TrimSpace(device)
-	if device == "" {
-		return ProviderView{}, errors.New("登录已失效，请重新发起")
-	}
-	client := &http.Client{Timeout: 25 * time.Second}
-	deadline := time.Now().Add(10*time.Minute + 30*time.Second)
-	for time.Now().Before(deadline) {
-		body, _ := json.Marshal(map[string]string{"device": device})
-		request, err := http.NewRequest(http.MethodPost, whaleStackOrigin+"/api/app/device/poll", bytes.NewReader(body))
-		if err != nil {
-			return ProviderView{}, err
-		}
-		request.Header.Set("Content-Type", "application/json")
-		request.Header.Set("Accept", "application/json")
-		response, err := client.Do(request)
-		if err != nil {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		var payload struct {
-			Status  string `json:"status"`
-			Email   string `json:"email"`
-			Name    string `json:"name"`
-			BaseURL string `json:"baseUrl"`
-			APIKey  string `json:"apiKey"`
-			KeyName string `json:"keyName"`
-			Error   struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		decodeErr := json.NewDecoder(response.Body).Decode(&payload)
-		status := response.StatusCode
-		response.Body.Close()
-		if decodeErr != nil {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		if status != http.StatusOK {
-			if payload.Error.Message != "" {
-				return ProviderView{}, errors.New(payload.Error.Message)
-			}
-			return ProviderView{}, fmt.Errorf("登录失败（%d），请稍后再试", status)
-		}
-		if payload.Status != "approved" {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		session := whaleStackLogin{Email: payload.Email, Name: payload.Name, BaseURL: payload.BaseURL, APIKey: payload.APIKey, KeyName: payload.KeyName}
-		return a.completeWhaleStackSignIn(client, session)
-	}
-	return ProviderView{}, errors.New("登录等待超时，请重新发起")
 }
 
 // WhaleStackStatus is what the header capsule shows. The account name is kept

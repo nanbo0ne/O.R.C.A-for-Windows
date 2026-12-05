@@ -278,7 +278,9 @@ export interface AppBindings {
   RemoveProviderAccess(name: string): Promise<void>;
   SetProviderKey(apiKeyEnv: string, value: string): Promise<void>;
   WhaleStackSignIn(email: string, password: string): Promise<ProviderView>;
-  WhaleStackStartSignIn(): Promise<WhaleStackDeviceView>;
+  WhaleStackStartSignIn(requestID: string): Promise<WhaleStackDeviceView>;
+  WhaleStackCancelSignIn(requestID: string): Promise<void>;
+  WhaleStackReopenSignIn(device: string): Promise<void>;
   WhaleStackFinishSignIn(device: string): Promise<ProviderView>;
   WhaleStackRefreshModels(): Promise<ProviderView>;
   WhaleStackStatus(): Promise<WhaleStackStatusView>;
@@ -400,6 +402,12 @@ export interface AppBindings {
 // are caught at the call sites by tsc when components invoke app.<method>(...).
 type AssertNever<T extends never> = T;
 export type _CheckGenToApp = AssertNever<Exclude<keyof typeof GeneratedApp, keyof AppBindings | keyof import("./betaBridge").BetaBridge>>;
+type WhaleMethods = "WhaleStackStartSignIn" | "WhaleStackCancelSignIn" | "WhaleStackReopenSignIn" | "WhaleStackFinishSignIn";
+export type _CheckWhaleParameters = AssertNever<{
+  [K in WhaleMethods]: Parameters<AppBindings[K]> extends Parameters<(typeof GeneratedApp)[K]>
+    ? Parameters<(typeof GeneratedApp)[K]> extends Parameters<AppBindings[K]> ? never : K
+    : K;
+}[WhaleMethods]>;
 
 interface WailsRuntime {
   EventsOn(name: string, cb: (...data: unknown[]) => void): () => void;
@@ -2293,6 +2301,8 @@ function makeMockApp(): AppBindings {
       await delay(200);
       return { device: "mock-device", code: "MOCK-0000", verifyUrl: "https://login.aichat.diy/desktop?code=MOCK-0000", expiresIn: 600 };
     },
+    async WhaleStackCancelSignIn() {},
+    async WhaleStackReopenSignIn() {},
     async WhaleStackFinishSignIn(_device: string) {
       await delay(300);
       return this.WhaleStackSignIn("demo@example.com", "demo");
