@@ -2418,6 +2418,12 @@ func (c *Controller) History() []provider.Message {
 	return c.executor.Session().Snapshot() // copy — a turn may be appending concurrently
 }
 
+// HasConversationContent uses the same criterion as session persistence
+// without copying a transcript just to decide whether a topic is blank.
+func (c *Controller) HasConversationContent() bool {
+	return c.executor != nil && c.executor.Session().HasContent()
+}
+
 // DisplayHistory is independent of the reduced context sent to the provider.
 func (c *Controller) DisplayHistory() []agent.DisplayEntry {
 	if c.executor == nil {

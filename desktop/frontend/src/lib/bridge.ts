@@ -284,6 +284,7 @@ export interface AppBindings {
   WhaleStackFinishSignIn(device: string): Promise<ProviderView>;
   WhaleStackRefreshModels(): Promise<ProviderView>;
   WhaleStackStatus(): Promise<WhaleStackStatusView>;
+  WhaleStackSignOut(requestID: string): Promise<void>;
   ClearProviderKey(apiKeyEnv: string): Promise<void>;
   SetPermissionMode(mode: string): Promise<void>;
   SetAutoReviewModel(ref: string): Promise<void>;
@@ -402,7 +403,7 @@ export interface AppBindings {
 // are caught at the call sites by tsc when components invoke app.<method>(...).
 type AssertNever<T extends never> = T;
 export type _CheckGenToApp = AssertNever<Exclude<keyof typeof GeneratedApp, keyof AppBindings | keyof import("./betaBridge").BetaBridge>>;
-type WhaleMethods = "WhaleStackStartSignIn" | "WhaleStackCancelSignIn" | "WhaleStackReopenSignIn" | "WhaleStackFinishSignIn";
+type WhaleMethods = "WhaleStackStartSignIn" | "WhaleStackCancelSignIn" | "WhaleStackReopenSignIn" | "WhaleStackFinishSignIn" | "WhaleStackSignOut";
 export type _CheckWhaleParameters = AssertNever<{
   [K in WhaleMethods]: Parameters<AppBindings[K]> extends Parameters<(typeof GeneratedApp)[K]>
     ? Parameters<(typeof GeneratedApp)[K]> extends Parameters<AppBindings[K]> ? never : K
@@ -2311,6 +2312,10 @@ function makeMockApp(): AppBindings {
       const p = settings.providers.find((x) => x.name === "鲸栈");
       if (!p?.keySet) return { signedIn: false };
       return { signedIn: true, name: p.name, models: p.models ? [...p.models] : [] };
+    },
+    async WhaleStackSignOut() {
+      const p = settings.providers.find((x) => x.name === "鲸栈");
+      if (p) { p.keySet = false; p.added = false; }
     },
     async WhaleStackRefreshModels() {
       await delay(200);

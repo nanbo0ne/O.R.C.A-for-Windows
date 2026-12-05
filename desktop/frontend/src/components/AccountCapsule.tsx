@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ExternalLink, Loader2, RefreshCw, UserRound } from "lucide-react";
+import { ExternalLink, Loader2, LogOut, RefreshCw, UserRound } from "lucide-react";
 import { app, type WhaleStackDeviceView, type WhaleStackStatusView } from "../lib/bridge";
 import { useT } from "../lib/i18n";
-import { syncWhaleCatalog } from "../lib/whaleCatalogSync";
+import { resetWhaleCatalogSync, syncWhaleCatalog } from "../lib/whaleCatalogSync";
 import { WhaleSignInOwner } from "../lib/whaleSignIn";
 
 type SignInPhase = { kind: "idle" } | { kind: "starting" } | { kind: "waiting"; device: WhaleStackDeviceView } | { kind: "failed"; message: string };
@@ -16,6 +16,11 @@ export function AccountCapsule() {
   const [open, setOpen] = useState(false);
   const [phase, setPhase] = useState<SignInPhase>({ kind: "idle" });
   const [refreshing, setRefreshing] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [signOutError, setSignOutError] = useState("");
+  const statusGeneration = useRef(0);
+  const signOutPending = useRef(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const owner = useRef(new WhaleSignInOwner());
 
@@ -32,8 +37,42 @@ export function AccountCapsule() {
   }, []);
 
   const refresh = useCallback(() => {
-    void app.WhaleStackStatus().then((next) => setStatus(next ?? { signedIn: false })).catch(() => undefined);
+    const generation = statusGeneration.current;
+    void app.WhaleStackStatus().then((next) => {
+      if (generation === statusGeneration.current) setStatus(next ?? { signedIn: false });
+    }).catch(() => undefined);
   }, []);
+
+  const signOut = useCallback(async () => {
+    if (signOutPending.current) return;
+    signOutPending.current = true;
+    setSigningOut(true);
+    setSignOutError("");
+    statusGeneration.current++;
+    const id = owner.current.cancel();
+    if (id) void app.WhaleStackCancelSignIn(id).catch(() => undefined);
+    resetWhaleCatalogSync();
+    const cutoff = owner.current.begin()!;
+    owner.current.cancel();
+    try {
+      await app.WhaleStackSignOut(cutoff);
+      statusGeneration.current++;
+      setStatus({ signedIn: false });
+      setPhase({ kind: "idle" });
+      setConfirmSignOut(false);
+      setOpen(false);
+      window.dispatchEvent(new CustomEvent("orca:whalestack-signed-in"));
+      window.dispatchEvent(new Event("orca:whalestack-models"));
+    } catch (err) {
+      const message = String(err);
+      setSignOutError(message.includes("whalestack_signout_busy") ? t("account.signOutBusy")
+        : message.includes("whalestack_signout_shared_credential") ? t("account.signOutShared") : t("account.signOutFailed"));
+      refresh();
+    } finally {
+      signOutPending.current = false;
+      setSigningOut(false);
+    }
+  }, [t, refresh]);
 
   useEffect(() => {
     refresh();
@@ -82,15 +121,16 @@ export function AccountCapsule() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!status.signedIn) return;
+    if (!status.signedIn || signingOut) return;
     const update = () => { if (!document.hidden) void syncWhaleCatalog().catch(() => {}); };
     const timer = window.setInterval(update, 10000);
     window.addEventListener("focus", update); document.addEventListener("visibilitychange", update);
     if (open) update();
     return () => { clearInterval(timer);window.removeEventListener("focus",update);document.removeEventListener("visibilitychange",update); };
-  }, [status.signedIn, open]);
+  }, [status.signedIn, open, signingOut]);
 
   const startSignIn = useCallback(async () => {
+    if (signOutPending.current) return;
     setOpen(true);
     const id = owner.current.begin();
     if (!id) return;
@@ -158,7 +198,7 @@ export function AccountCapsule() {
                 type="button"
                 className="account-popover__secondary"
                 onClick={() => void refreshModels()}
-                disabled={refreshing}
+                disabled={refreshing || signingOut}
               >
                 <RefreshCw size={12} className={refreshing ? "account-capsule__spin" : undefined} />
                 {t("account.refreshModels")}
@@ -173,6 +213,21 @@ export function AccountCapsule() {
               >
                 {t("account.openSettings")}
               </button>
+              <button type="button" className="account-popover__secondary" disabled={signingOut}
+                title={t("account.signOutHint")} onClick={() => setConfirmSignOut(true)}>
+                <LogOut size={12} /> {t("account.signOut")}
+              </button>
+              {confirmSignOut && <div className="account-popover__body">
+                <div className="account-popover__caption">{t("account.signOutConfirm")}</div>
+                <p className="account-popover__hint">{t("account.signOutHint")}</p>
+                <div className="account-popover__row">
+                  <button type="button" className="account-popover__text" disabled={signingOut} onClick={() => void signOut()}>
+                    {signingOut ? t("account.signingOut") : t("account.signOut")}
+                  </button>
+                  <button type="button" className="account-popover__text" disabled={signingOut} onClick={() => setConfirmSignOut(false)}>{t("account.cancel")}</button>
+                </div>
+              </div>}
+              {signOutError && <div className="account-popover__error" role="alert">{signOutError}</div>}
             </>
           ) : phase.kind === "waiting" || phase.kind === "starting" ? (
             <div className="account-popover__body">

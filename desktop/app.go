@@ -4598,6 +4598,23 @@ func (a *App) SetModel(name string) error {
 }
 
 func (a *App) SetModelForTab(tabID, name string) error {
+	return a.setModelForTab(tabID, name, false)
+}
+
+func unusedAccountTab(ctrl *control.Controller) bool {
+	if ctrl == nil || ctrl.Running() || ctrl.Turn() != 0 || ctrl.HasConversationContent() {
+		return false
+	}
+	// The first blank topic already owns a filename. A saved transcript (or
+	// an unreadable path) must still be left on its original model.
+	if p := ctrl.SessionPath(); p != "" {
+		_, err := os.Stat(p)
+		return os.IsNotExist(err)
+	}
+	return true
+}
+
+func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	releaseWork, admissionErr := a.beginAppWork()
 	if admissionErr != nil {
 		return admissionErr
@@ -4626,6 +4643,10 @@ func (a *App) SetModelForTab(tabID, name string) error {
 	generation := a.beginTabRuntimeReconfigure(tab)
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
+	if onlyEmpty && !unusedAccountTab(tab.Ctrl) {
+		a.finishTabRuntimeReconfigure(tab, generation, true)
+		return nil
+	}
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}

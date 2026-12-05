@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -118,22 +119,92 @@ func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http
 		APIKeyEnv: whaleStackKeyEnv,
 		KeySet:    true,
 	}
-	// Cancellation/new attempts and the final writes share one linearization point.
-	// Network work must stay outside this lock so cancellation never waits on it.
+	view.ModelContextWindows = map[string]int{}
+	for _, model := range catalog {
+		if model.Context > 0 {
+			view.ModelContextWindows[model.ID] = model.Context
+		}
+	}
+	tab := a.activeTab()
+	var chooseForEmptyTab bool
+	if tab != nil {
+		a.mu.RLock()
+		tabRef, ctrl := tab.model, tab.Ctrl
+		a.mu.RUnlock()
+		// A login must not transfer an existing transcript or interrupt a turn.
+		if unusedAccountTab(ctrl) {
+			if prior, loadErr := config.LoadForRoot(tab.WorkspaceRoot); loadErr == nil {
+				entry, available := prior.ResolveModel(tabRef)
+				chooseForEmptyTab = !available || !whaleSelectableProvider(entry)
+			}
+		}
+	}
+	if err := a.persistWhaleSignIn(attempt, session, view, catalog); err != nil {
+		return ProviderView{}, err
+	}
+	if chooseForEmptyTab && tab != nil {
+		if err := a.setModelForTab(tab.ID, whaleStackProvider+"/"+models[0], true); err != nil {
+			a.noticeForTab(tab.ID, "鲸栈已登录，请在模型菜单选择账号下的模型")
+		}
+	}
+	return view, nil
+}
+
+func whaleSelectableProvider(entry *config.ProviderEntry) bool {
+	return entry != nil && (entry.Configured() || (entry.APIKeyEnv == "" && entry.BaseURL != ""))
+}
+
+func (a *App) persistWhaleSignIn(attempt *whaleSignInAttempt, session whaleStackLogin, view ProviderView, catalog whaleCatalog) error {
+	// Commit the credential and selection together. SaveProvider used to rebuild
+	// a fresh tab on its old placeholder before the account key even existed.
 	a.whaleSignIn.mu.Lock()
 	defer a.whaleSignIn.mu.Unlock()
 	if a.whaleSignIn.current != attempt || attempt.ctx.Err() != nil {
-		return ProviderView{}, whaleRequestError(attempt.ctx, context.Canceled)
+		return whaleRequestError(attempt.ctx, context.Canceled)
 	}
-	if err := a.SaveProvider(view); err != nil {
-		return ProviderView{}, err
+	a.configWriteMu.Lock()
+	defer a.configWriteMu.Unlock()
+	cfg, path, err := a.loadDesktopUserConfigForEdit()
+	if err != nil {
+		return err
 	}
-	if err := a.SetProviderKey(whaleStackKeyEnv, session.APIKey); err != nil {
-		return ProviderView{}, err
+	previous, ok := cfg.ResolveModel(cfg.DefaultModel)
+	preserveDefault := ok && whaleSelectableProvider(previous)
+	var previousKey string
+	if entry, exists := cfg.Provider(whaleStackProvider); exists {
+		previousKey = entry.APIKey()
+	}
+	// An unrestricted provider list must not become whale-only on sign-in.
+	if len(cfg.Desktop.ProviderAccess) == 0 {
+		for i := range cfg.Providers {
+			if whaleSelectableProvider(&cfg.Providers[i]) {
+				addProviderAccess(cfg, cfg.Providers[i].Name)
+			}
+		}
+	}
+	if err := applyProviderView(cfg, view); err != nil {
+		return err
+	}
+	if !preserveDefault {
+		cfg.DefaultModel = whaleStackProvider + "/" + view.Default
+	}
+	if err := upsertDotEnv(whaleStackKeyEnv, session.APIKey); err != nil {
+		return errors.New("无法保存桌面账号凭据，请检查本机资料目录")
+	}
+	if err := cfg.SaveTo(path); err != nil {
+		if previousKey != "" {
+			if restoreErr := upsertDotEnv(whaleStackKeyEnv, previousKey); restoreErr != nil {
+				return errors.New("账号配置及凭据恢复失败，请退出本机账号后重试")
+			}
+		} else if restoreErr := removeDotEnv(whaleStackKeyEnv); restoreErr != nil {
+			return errors.New("账号配置及凭据清理失败，请退出本机账号后重试")
+		}
+		return err
 	}
 	rememberWhaleStackAccount(session)
+	a.whaleSignIn.catalogRevision++
 	publishWhaleCatalog(session.BaseURL, session.APIKey, catalog)
-	return view, nil
+	return nil
 }
 
 type whaleModel struct {
@@ -229,21 +300,35 @@ func fetchWhaleCatalogContext(ctx context.Context, client *http.Client, baseURL,
 // again. Nothing is written when the answer matches what the config already
 // holds, so an idle launch does not churn the config file.
 func (a *App) WhaleStackRefreshModels() (ProviderView, error) {
-	cfg, err := config.Load()
-	if err != nil {
-		return ProviderView{}, err
-	}
+	a.whaleSignIn.mu.Lock()
+	cfg := config.LoadForEdit(config.UserConfigPath())
 	entry, ok := cfg.Provider(whaleStackProvider)
-	if !ok || entry.APIKey() == "" {
+	if !ok || entry.APIKey() == "" || entry.BaseURL == "" {
+		a.whaleSignIn.mu.Unlock()
 		return ProviderView{}, errors.New("尚未登录鲸栈账号")
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	a.whaleSignIn.catalogRevision++
+	revision := a.whaleSignIn.catalogRevision
 	url, key := entry.BaseURL, entry.APIKey()
-	catalog, err := fetchWhaleCatalog(client, url, key)
+	a.whaleSignIn.mu.Unlock()
+	catalog, err := fetchWhaleCatalog(a.whaleSignInClient(), url, key)
 	if err != nil {
 		return ProviderView{}, err
 	}
-	current, err := config.Load()
+	return a.commitWhaleCatalogRefresh(revision, url, key, catalog)
+}
+
+// Recheck ownership under the same locks as sign-in/out, including when a
+// returning account has the same relay key. Never rebuild an unrelated turn.
+func (a *App) commitWhaleCatalogRefresh(revision uint64, url, key string, catalog whaleCatalog) (ProviderView, error) {
+	a.whaleSignIn.mu.Lock()
+	defer a.whaleSignIn.mu.Unlock()
+	if a.whaleSignIn.catalogRevision != revision {
+		return ProviderView{}, errors.New("登录账户或模型目录已变化，请重新刷新")
+	}
+	a.configWriteMu.Lock()
+	defer a.configWriteMu.Unlock()
+	current, path, err := a.loadDesktopUserConfigForEdit()
 	if err != nil {
 		return ProviderView{}, err
 	}
@@ -251,23 +336,35 @@ func (a *App) WhaleStackRefreshModels() (ProviderView, error) {
 	if !ok || owner.BaseURL != url || owner.APIKey() != key {
 		return ProviderView{}, errors.New("登录账户已变化，请重新刷新")
 	}
-	models := catalog.ids()
-	if len(models) > 0 && !sameModelSet(owner.ChatModelList(), models) {
-		if err := a.UpdateProviderModels(whaleStackProvider, models, entry.DefaultModel()); err != nil {
+	models := chatProviderModels(catalog.ids())
+	contexts := make(map[string]int)
+	for _, model := range catalog {
+		if model.Context > 0 && config.IsLikelyChatModel(model.ID) {
+			contexts[model.ID] = model.Context
+		}
+	}
+	if !sameModelSet(owner.ModelList(), models) || !maps.Equal(owner.ModelContextWindows, contexts) {
+		if !sameModelSet(owner.ModelList(), models) {
+			prevDefault := owner.DefaultModel()
+			owner.Model, owner.Default, owner.Models = "", "", nil
+			if len(models) > 0 {
+				owner.Model = models[0]
+			}
+			if len(models) > 1 {
+				owner.Models = models
+				owner.Default = providerDefaultForModels(prevDefault, models)
+			}
+		}
+		owner.ModelContextWindows = contexts
+		if err := current.SaveTo(path); err != nil {
 			return ProviderView{}, err
 		}
 	}
 	publishWhaleCatalog(url, key, catalog)
 	a.emitWhaleStackModels(models)
-	reloaded, err := config.Load()
-	if err != nil {
-		return ProviderView{}, err
-	}
-	updated, ok := reloaded.Provider(whaleStackProvider)
-	if !ok {
-		return ProviderView{}, errors.New("鲸栈供应商不存在")
-	}
-	return providerViewFromEntry(*updated, false, true), nil
+	v := providerViewFromEntry(*owner, false, true)
+	v.KeySet = true
+	return v, nil
 }
 
 // sameModelSet compares two model lists as sets: the relay is free to reorder
@@ -332,10 +429,9 @@ func whaleStackAccountPath() string {
 }
 
 func (a *App) WhaleStackStatus() WhaleStackStatus {
-	cfg, err := config.Load()
-	if err != nil {
-		return WhaleStackStatus{}
-	}
+	a.whaleSignIn.mu.Lock()
+	defer a.whaleSignIn.mu.Unlock()
+	cfg := config.LoadForEdit(config.UserConfigPath())
 	entry, ok := cfg.Provider(whaleStackProvider)
 	if !ok || !entry.Configured() || entry.APIKey() == "" {
 		return WhaleStackStatus{}

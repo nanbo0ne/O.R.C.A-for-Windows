@@ -975,53 +975,7 @@ func providerDefaultForModels(currentDefault string, models []string) string {
 // SaveProvider adds or updates a provider. A single model fills `model`; several
 // fill `models` (with `default`). The shared key/endpoint live on the entry.
 func (a *App) SaveProvider(p ProviderView) error {
-	err := a.applyConfigChange(func(c *config.Config) error {
-		e := config.ProviderEntry{Name: p.Name}
-		for i := range c.Providers {
-			if c.Providers[i].Name == p.Name {
-				e = c.Providers[i]
-				break
-			}
-		}
-		previousKind := e.Kind
-		e.Name = p.Name
-		e.Kind = p.Kind
-		e.BaseURL = p.BaseURL
-		e.ModelsURL = p.ModelsURL
-		e.APIKeyEnv = p.APIKeyEnv
-		e.BalanceURL = strings.TrimSpace(p.BalanceURL)
-		e.ContextWindow = p.ContextWindow
-		if p.ModelContextWindows != nil {
-			e.ModelContextWindows = cloneStringIntMap(p.ModelContextWindows)
-		}
-		e.ReasoningProtocol = p.ReasoningProtocol
-		e.SupportedEfforts = p.SupportedEfforts
-		e.DefaultEffort = p.DefaultEffort
-		e.Model = ""
-		e.Models = nil
-		e.Default = ""
-		models := chatProviderModels(p.Models)
-		if len(models) > 0 {
-			e.Model = models[0] // also satisfies validateProvider's model requirement
-			if len(models) > 1 {
-				e.Models = models
-				e.Default = providerDefaultForModels(p.Default, models)
-			}
-		}
-		if previousKind != "" && previousKind != e.Kind {
-			e.Thinking = ""
-			if effort, err := config.NormalizeEffort(&e, config.EffortDisplay(&e)); err == nil {
-				e.Effort = effort
-			} else {
-				e.Effort = ""
-			}
-		}
-		if err := c.UpsertProvider(e); err != nil {
-			return err
-		}
-		addProviderAccess(c, p.Name)
-		return nil
-	})
+	err := a.applyConfigChange(func(c *config.Config) error { return applyProviderView(c, p) })
 	if err == nil {
 		refs := make([]string, 0, len(p.Models))
 		for _, model := range p.Models {
@@ -1030,6 +984,54 @@ func (a *App) SaveProvider(p ProviderView) error {
 		a.scheduleVisionProbes(refs)
 	}
 	return err
+}
+
+func applyProviderView(c *config.Config, p ProviderView) error {
+	e := config.ProviderEntry{Name: p.Name}
+	for i := range c.Providers {
+		if c.Providers[i].Name == p.Name {
+			e = c.Providers[i]
+			break
+		}
+	}
+	previousKind := e.Kind
+	e.Name = p.Name
+	e.Kind = p.Kind
+	e.BaseURL = p.BaseURL
+	e.ModelsURL = p.ModelsURL
+	e.APIKeyEnv = p.APIKeyEnv
+	e.BalanceURL = strings.TrimSpace(p.BalanceURL)
+	e.ContextWindow = p.ContextWindow
+	if p.ModelContextWindows != nil {
+		e.ModelContextWindows = cloneStringIntMap(p.ModelContextWindows)
+	}
+	e.ReasoningProtocol = p.ReasoningProtocol
+	e.SupportedEfforts = p.SupportedEfforts
+	e.DefaultEffort = p.DefaultEffort
+	e.Model = ""
+	e.Models = nil
+	e.Default = ""
+	models := chatProviderModels(p.Models)
+	if len(models) > 0 {
+		e.Model = models[0] // also satisfies validateProvider's model requirement
+		if len(models) > 1 {
+			e.Models = models
+			e.Default = providerDefaultForModels(p.Default, models)
+		}
+	}
+	if previousKind != "" && previousKind != e.Kind {
+		e.Thinking = ""
+		if effort, err := config.NormalizeEffort(&e, config.EffortDisplay(&e)); err == nil {
+			e.Effort = effort
+		} else {
+			e.Effort = ""
+		}
+	}
+	if err := c.UpsertProvider(e); err != nil {
+		return err
+	}
+	addProviderAccess(c, p.Name)
+	return nil
 }
 
 // UpdateProviderModels updates only the model selection for an existing

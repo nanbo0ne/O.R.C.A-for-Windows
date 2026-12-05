@@ -1007,15 +1007,20 @@ export default function App() {
   const [displayModel, setDisplayModel] = useState<{ tabId: string; model: ModelInfo }>();
   useEffect(() => {
     if (!activeTabId) return;
-    let cancelled = false;
-    void app.ModelsForTab(activeTabId).then((models) => {
-      const model = asArray(models).find((item) => item.current);
-      if (!cancelled) setDisplayModel(model ? { tabId: activeTabId, model } : undefined);
-    }).catch(() => { if (!cancelled) setDisplayModel(undefined); });
-    return () => { cancelled = true; };
+    let generation = 0;
+    const read = () => {
+      const owner = ++generation;
+      void app.ModelsForTab(activeTabId).then((models) => {
+        const model = asArray(models).find((item) => item.current);
+        if (owner === generation) setDisplayModel(model ? { tabId: activeTabId, model } : undefined);
+      }).catch(() => { if (owner === generation) setDisplayModel(undefined); });
+    };
+    read();
+    window.addEventListener("orca:whalestack-models", read);
+    return () => { generation++; window.removeEventListener("orca:whalestack-models", read); };
   }, [activeTabId, state.context.modelRef, state.meta, accountCatalogRevision]);
   const currentModel = displayModel && displayModel.tabId === activeTabId && displayModel.model.ref === state.context.modelRef ? displayModel.model : undefined;
-  const currentModelLabel = modelDisplayLabel(state.context.modelRef || "", state.meta?.label, currentModel?.metadataSource === "deepseek_official");
+  const currentModelLabel = currentModel?.displayName || modelDisplayLabel(state.context.modelRef || "", state.meta?.label, currentModel?.metadataSource === "deepseek_official");
   const displayedModelLabel = activeTabId
     ? pendingModelLabelsByTab[activeTabId] ?? (currentModelLabel || t("status.connecting"))
     : currentModelLabel || t("status.connecting");
@@ -2284,11 +2289,12 @@ export default function App() {
   useEffect(() => {
     const onSignedIn = () => {
       void refreshMeta();
+      void refreshTabMetas();
       void app.Settings().then(applyDesktopPreferences).catch(() => undefined);
     };
     window.addEventListener("orca:whalestack-signed-in", onSignedIn);
     return () => window.removeEventListener("orca:whalestack-signed-in", onSignedIn);
-  }, [applyDesktopPreferences]);
+  }, [applyDesktopPreferences, refreshMeta, refreshTabMetas]);
 
   const replaceComposerText = useCallback((text: string) => {
     setComposerInsertRequest({ id: Date.now(), text, mode: "replace" });

@@ -27,9 +27,10 @@ type whaleSignInAttempt struct {
 }
 
 type whaleSignInState struct {
-	mu            sync.Mutex
-	current       *whaleSignInAttempt
-	latestRequest uint64
+	mu              sync.Mutex
+	current         *whaleSignInAttempt
+	latestRequest   uint64
+	catalogRevision uint64
 	// Test dependencies are per App; production always uses the fixed origin.
 	client  *http.Client
 	openURL func(string)
