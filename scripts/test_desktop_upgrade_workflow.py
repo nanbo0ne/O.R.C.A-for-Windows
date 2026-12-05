@@ -127,6 +127,19 @@ class UpgradeWorkflowContract(unittest.TestCase):
         native = next(s for s in JOBS["build"]["steps"] if s.get("name") == "Test native desktop")
         self.assertIn("go test ./... -count=1 -p=1", native["run"])
 
+    def test_nsis_registration_and_shortcut_contract(self):
+        source = (ROOT / "desktop/build/windows/installer/project.nsi").read_text(encoding="utf-8")
+        self.assertIn('"InstallLocation" "$INSTDIR"', source)
+        self.assertIn('"DisplayIcon" "$INSTDIR\\${PRODUCT_EXECUTABLE}"', source)
+        self.assertIn(r'"UninstallString" "$\"$INSTDIR\uninstall.exe$\""', source)
+        self.assertIn(r'"QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"', source)
+        runner = (ROOT / "scripts/run-desktop-upgrade-regression.ps1").read_text()
+        self.assertIn("Assert-QARegistration $record $installDir $Version", runner)
+        self.assertIn("Assert-QAShortcut $shortcut $expectedTarget", runner)
+        self.assertIn("RegistryValueOptions]::DoNotExpandEnvironmentNames", runner)
+        self.assertIn("Get-QAFailureDiagnostic $_ $checkpoint", runner)
+        self.assertNotIn("$evidence['error'] = $_", runner)
+
     def test_publish_keeps_draft_and_canary_separation(self):
         steps = JOBS["publish"]["steps"]
         draft = next(s for s in steps if s.get("name") == "Publish draft GitHub release")

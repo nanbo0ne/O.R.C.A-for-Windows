@@ -44,6 +44,83 @@ function Get-QAChild([string]$Path, [string]$Parent) {
     return $full
 }
 
+function Get-QAPathShape([AllowNull()][object]$Value) {
+    if ($null -eq $Value) { return 'missing' }
+    if ($Value -isnot [string]) { return 'non-string' }
+    if ($Value.Length -eq 0) { return 'empty' }
+    if ($Value -match '[\x00-\x1f]') { return 'control-character' }
+    if ($Value.StartsWith('"') -and $Value.EndsWith('"')) { return 'quoted' }
+    if ($Value.Contains('"')) { return 'embedded-quote' }
+    if ($Value -match '^[A-Za-z]:[\\/]') { return 'absolute-local' }
+    if ($Value -match '^\\\\') { return 'unc' }
+    return 'other'
+}
+
+function Get-QARegisteredPath([AllowNull()][object]$Value, [string]$Expected, [string]$Field) {
+    Assert-QA ($Field -cin @('install-location', 'display-icon', 'shortcut-target')) 'INVALID_PATH_FIELD'
+    try {
+        # Locations and shortcut targets are filesystem paths, not commands.
+        # Do not Trim quotes, expand variables or accept a different directory.
+        Assert-QA ($Value -is [string] -and $Value.Length -gt 0) 'MISSING_REGISTERED_PATH'
+        $actual = Get-QAPath $Value
+        $expectedPath = Get-QAPath $Expected
+        Assert-QA ($actual -ieq $expectedPath) 'WRONG_REGISTERED_PATH'
+        return $actual
+    } catch {
+        $_.Exception.Data['qaField'] = $Field
+        $_.Exception.Data['qaShape'] = Get-QAPathShape $Value
+        throw
+    }
+}
+
+function Assert-QAShortcut($Shortcut, [string]$Expected) {
+    $target = Get-QARegisteredPath $Shortcut.TargetPath $Expected 'shortcut-target'
+    Assert-QA ([string]::IsNullOrEmpty($Shortcut.Arguments)) 'UNEXPECTED_SHORTCUT_ARGUMENTS'
+    return $target
+}
+
+function Assert-QAUninstallCommand([AllowNull()][object]$Value, [string]$Directory, [switch]$Quiet) {
+    try {
+        $directory = Get-QAPath $Directory
+        $uninstaller = Get-QAChild (Join-Path $directory 'uninstall.exe') $directory
+        # The NSIS registry value is a command, including its required quotes.
+        # It is compared, NEVER passed to Get-QAPath or executed from registry.
+        $expected = '"' + $uninstaller + '"'
+        if ($Quiet) { $expected += ' /S' }
+        Assert-QA ($Value -is [string] -and $Value -ceq $expected) 'WRONG_UNINSTALL_STRING'
+    } catch {
+        $_.Exception.Data['qaField'] = if ($Quiet) { 'quiet-uninstall-command' } else { 'uninstall-command' }
+        $_.Exception.Data['qaShape'] = Get-QAPathShape $Value
+        throw
+    }
+}
+
+function Assert-QARegistration($Record, [string]$Directory, [string]$Version) {
+    $null = Get-QARegisteredPath $Record.InstallLocation $Directory 'install-location'
+    Assert-QAVersion $Record.DisplayVersion $Version
+    $null = Get-QARegisteredPath $Record.DisplayIcon (Join-Path $Directory 'Orca.exe') 'display-icon'
+    Assert-QAUninstallCommand $Record.UninstallString $Directory
+    Assert-QAUninstallCommand $Record.QuietUninstallString $Directory -Quiet
+}
+
+function Get-QAFailureDiagnostic($Record, [string]$Checkpoint) {
+    $diagnostic = @{location = $Checkpoint}
+    if ($Record.Exception.Data['qaField']) {
+        $diagnostic.field = [string]$Record.Exception.Data['qaField']
+        $diagnostic.valueShape = [string]$Record.Exception.Data['qaShape']
+    }
+    # The raw stack contains absolute paths. Keep allowlisted script basename,
+    # line number and function name only; never serialize invocation arguments.
+    $frames = @()
+    foreach ($line in ([string]$Record.ScriptStackTrace -split "`r?`n")) {
+        if ($line -match '^at ([A-Za-z0-9<>-]+), .*[/\\](desktop-upgrade-lib\.ps1|run-desktop-upgrade-regression\.ps1): line ([0-9]+)$') {
+            $frames += @{function = $Matches[1]; script = $Matches[2]; line = [int]$Matches[3]}
+        }
+    }
+    $diagnostic.frames = $frames
+    return $diagnostic
+}
+
 function Get-QARoot {
     Assert-ThisRunner
     $repo = Get-QAPath ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')))

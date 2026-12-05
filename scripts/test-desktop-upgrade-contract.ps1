@@ -16,6 +16,47 @@ function Reject([string]$TestLabel, [scriptblock]$Test) {
 }
 function Clone($Object) { ConvertFrom-Json -AsHashtable ($Object | ConvertTo-Json -Depth 12) }
 
+if ($IsWindows) {
+    $registeredDir = 'C:\synthetic-upgrade-unit\installation with spaces ' + [char]0x4e2d + [char]0x6587
+    $registration = @{InstallLocation = $registeredDir; DisplayVersion = '3.0.19'
+        DisplayIcon = $registeredDir + '\Orca.exe'; UninstallString = '"' + $registeredDir + '\uninstall.exe"'
+        QuietUninstallString = '"' + $registeredDir + '\uninstall.exe" /S'}
+    Check 'nsis-registration-quoted-command-positive' { Assert-QARegistration $registration $registeredDir '3.0.19' }
+    foreach ($field in @('InstallLocation', 'DisplayIcon')) {
+        foreach ($bad in @($null, '', ('"' + $registration[$field] + '"'), 'C:\outside\Orca.exe', 'C:\synthetic-upgrade-unit\..\escape')) {
+            Reject "strict-registry-path-$field" { $copy = $registration.Clone(); $copy[$field] = $bad; Assert-QARegistration $copy $registeredDir '3.0.19' }
+        }
+    }
+    foreach ($bad in @(($registeredDir + '\uninstall.exe'), '"C:\outside\uninstall.exe"', ('"' + $registeredDir + '\uninstall.exe" /S'), ('"' + $registeredDir + '\uninstall.exe" & calc.exe'))) {
+        Reject 'strict-uninstall-command' { $copy = $registration.Clone(); $copy.UninstallString = $bad; Assert-QARegistration $copy $registeredDir '3.0.19' }
+    }
+    Reject 'quiet-command-extra-arguments' { $copy = $registration.Clone(); $copy.QuietUninstallString += ' /D=C:\outside'; Assert-QARegistration $copy $registeredDir '3.0.19' }
+    Check 'safe-field-diagnostics' {
+        try { Get-QARegisteredPath '"C:\private-value"' $registeredDir 'install-location' } catch {
+            Assert-QA ($_.Exception.Data['qaField'] -ceq 'install-location' -and $_.Exception.Data['qaShape'] -ceq 'quoted') 'WRONG_DIAGNOSTIC'
+            Assert-QA (-not $_.Exception.Message.Contains('private-value')) 'PRIVATE_PATH_DISCLOSED'
+        }
+    }
+    Check 'safe-stack-diagnostics' {
+        $caught = $null
+        try { Get-QARegisteredPath '"C:\private-value"' $registeredDir 'install-location' } catch { $caught = $_ }
+        Assert-QA ($null -ne $caught) 'MISSING_NEGATIVE_FIXTURE_ERROR'
+        $diagnostic = Get-QAFailureDiagnostic $caught 'registration-values'
+        $serialized = $diagnostic | ConvertTo-Json -Depth 5
+        Assert-QA ($diagnostic.field -ceq 'install-location' -and @($diagnostic.frames).Count -gt 0) 'MISSING_SAFE_DIAGNOSTIC'
+        Assert-QA (-not $serialized.Contains('private-value') -and $serialized -notmatch '[A-Za-z]:\\') 'RAW_PATH_IN_DIAGNOSTIC'
+    }
+    Check 'shortcut-target-path-positive' {
+        $null = Assert-QAShortcut @{TargetPath = $registeredDir + '\Orca.exe'; Arguments = ''} ($registeredDir + '\Orca.exe')
+    }
+    Reject 'shortcut-target-command-is-not-path' {
+        Assert-QAShortcut @{TargetPath = '"' + $registeredDir + '\Orca.exe"'; Arguments = ''} ($registeredDir + '\Orca.exe')
+    }
+    Reject 'shortcut-extra-arguments' {
+        Assert-QAShortcut @{TargetPath = $registeredDir + '\Orca.exe'; Arguments = '/unexpected'} ($registeredDir + '\Orca.exe')
+    }
+}
+
 foreach ($version in @('v3.0.20', '3.0.20', 'v3.0.20-canary.15', 'v3.0.20-rc.1')) {
     Check "required-$version" { Assert-QA (Test-DesktopUpgradeRequired $version) 'VERSION_GATE_FALSE_NEGATIVE' }
 }

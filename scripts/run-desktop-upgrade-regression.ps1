@@ -26,6 +26,12 @@ $legacyKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\DeepSeek-Orca'
 $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $markers = @{}
 $childEnvironment = @{}
+$checkpoint = 'preflight'
+
+function Set-Checkpoint([string]$Name) {
+    Assert-QA ($Name -cmatch '^[a-z0-9-]+$') 'INVALID_CHECKPOINT'
+    $script:checkpoint = $Name
+}
 
 function Owned([string]$Relative) { Get-QAChild (Join-Path $root $Relative) $root }
 function Block-OwnedProgram([string]$Path) {
@@ -113,20 +119,24 @@ function Get-Shortcuts {
     })
 }
 function Assert-Shortcuts([string]$Phase) {
+    Set-Checkpoint 'shortcuts-enumerate'
     $links = @(Get-Shortcuts)
     Assert-QA ($links.Count -eq 3) 'SHORTCUT_COUNT_MISMATCH'
     $shell = New-Object -ComObject WScript.Shell
     try {
         $appLinks = 0; $uninstallLinks = 0; $desktopLinks = 0
         foreach ($link in $links) {
+            Set-Checkpoint 'shortcut-file-path'
             $null = Get-QAChild $link.FullName $root
+            Set-Checkpoint 'shortcut-read'
             $shortcut = $shell.CreateShortcut($link.FullName)
             try {
-                $target = Get-QAPath $shortcut.TargetPath
-                if ($target -ieq (Join-Path $installDir 'Orca.exe')) { $appLinks++ }
-                elseif ($target -ieq (Join-Path $installDir 'uninstall.exe')) { $uninstallLinks++ }
-                else { throw 'SHORTCUT_TARGET_OUTSIDE_INSTALLATION' }
-                Assert-QA ([string]::IsNullOrEmpty($shortcut.Arguments)) 'UNEXPECTED_SHORTCUT_ARGUMENTS'
+                Set-Checkpoint 'shortcut-target'
+                $expectedTarget = if ($link.BaseName.StartsWith('Uninstall ', [StringComparison]::Ordinal)) {
+                    Join-Path $installDir 'uninstall.exe'
+                } else { Join-Path $installDir 'Orca.exe' }
+                $target = Assert-QAShortcut $shortcut $expectedTarget
+                if ($target -ieq (Join-Path $installDir 'Orca.exe')) { $appLinks++ } else { $uninstallLinks++ }
                 if ($link.DirectoryName -ieq $folders.Desktop) { $desktopLinks++ }
             } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
         }
@@ -135,27 +145,39 @@ function Assert-Shortcuts([string]$Phase) {
     Add-Check $Phase @{shortcutCount = $links.Count; allTargetsOwned = $true}
 }
 function Assert-Installed([string]$Version, [hashtable]$ExpectedHashes, [string]$Phase) {
+    Set-Checkpoint 'installed-process-check'
     Assert-NoApp
+    Set-Checkpoint 'registration-open'
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallKey)
     Assert-QA ($null -ne $key) 'MISSING_UNINSTALL_REGISTRATION'
     try {
-        Assert-QA ((Get-QAPath ([string]$key.GetValue('InstallLocation'))) -ieq $installDir) 'WRONG_REGISTERED_INSTALL_LOCATION'
-        Assert-QAVersion ([string]$key.GetValue('DisplayVersion')) $Version
-        Assert-QA ([string]$key.GetValue('UninstallString') -ceq ('"' + $installDir + '\uninstall.exe"')) 'WRONG_UNINSTALL_STRING'
+        Set-Checkpoint 'registration-read'
+        $record = @{}
+        foreach ($name in @('InstallLocation', 'DisplayVersion', 'DisplayIcon', 'UninstallString', 'QuietUninstallString')) {
+            # Missing/non-string values remain distinguishable; do not expand them.
+            $record[$name] = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        }
+        Set-Checkpoint 'registration-values'
+        Assert-QARegistration $record $installDir $Version
     } finally { $key.Dispose() }
+    Set-Checkpoint 'installed-pe-version'
     $actualVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $installDir 'Orca.exe')).ProductVersion
     Assert-QAVersion $actualVersion $Version
     Assert-QA (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe') -PathType Leaf) 'MISSING_REAL_UNINSTALLER'
     foreach ($relative in $ExpectedHashes.Keys) {
+        Set-Checkpoint 'installed-payload-path'
         $path = Get-QAChild (Join-Path $installDir $relative) $installDir
+        Set-Checkpoint 'installed-payload-hash'
         Assert-QA ((Get-QAHash $path) -ceq $ExpectedHashes[$relative]) 'INSTALLED_PAYLOAD_HASH_MISMATCH'
     }
     foreach ($file in Get-ChildItem -LiteralPath $installDir -File -Recurse -Force) {
+        Set-Checkpoint 'installed-extra-file-path'
         $null = Get-QAChild $file.FullName $root
         $relative = [IO.Path]::GetRelativePath($installDir, $file.FullName)
         Assert-QA ($ExpectedHashes.ContainsKey($relative) -or $relative -ceq 'uninstall.exe' -or $markers.ContainsKey($file.FullName)) 'UNEXPECTED_INSTALLED_FILE'
     }
     Assert-Shortcuts $Phase
+    Set-Checkpoint 'installed-markers'
     Assert-Markers $Phase
     Add-Check $Phase @{productVersion = $actualVersion; matchedPayloadFiles = $ExpectedHashes.Count; payloadSHA256 = $ExpectedHashes}
 }
@@ -326,6 +348,8 @@ try {
     $evidence.status = 'failed'
     # Do not persist raw errors, arbitrary child output, HTTP bodies or environment.
     $evidence['failureCode'] = if ($_.Exception.Message -cmatch '^[A-Z][A-Z0-9_]+$') { $_.Exception.Message } else { 'UNEXPECTED_EXCEPTION' }
+    $evidence['failureLocation'] = $checkpoint
+    $evidence['failureDiagnostic'] = Get-QAFailureDiagnostic $_ $checkpoint
 } finally {
     $restoreFailed = $false
     try {
