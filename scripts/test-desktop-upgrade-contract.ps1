@@ -24,22 +24,11 @@ if ($IsWindows) {
         $link = Join-Path $fixture 'fixture.lnk'
         try {
             [IO.File]::WriteAllText($file, 'synthetic test only')
-            $shell = New-Object -ComObject WScript.Shell
-            $created = $shell.CreateShortcut($link)
-            try {
-                $created.TargetPath = $file
-                $created.Arguments = '--synthetic'
-                $created.Save()
-            } finally {
-                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($created)
-                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
-            }
+            [OrcaUpgradeQA.Shortcut]::CreateFixture($link, $file, '--synthetic')
             $native = [OrcaUpgradeQA.Shortcut]::Read($link)
-            # WScript writes can be lossy on ANSI hosts. An independent NSIS /
-            # ShellLinkW fixture covers the Unicode creation path on those hosts.
             Assert-QA ($native.Arguments -ceq '--synthetic') 'SHORTCUT_ARGUMENTS_NOT_READ'
-            Assert-QA ($native.TargetPath.StartsWith($fixture + '\', [StringComparison]::OrdinalIgnoreCase)) 'SHORTCUT_TARGET_NOT_READ'
-            Reject 'actual-link-with-arguments' { Assert-QAShortcut $native $native.TargetPath }
+            Assert-QA ($native.TargetPath -ieq $file) 'SHORTCUT_TARGET_NOT_READ'
+            Reject 'actual-link-with-arguments' { Assert-QAShortcut $native $file }
         } finally {
             foreach ($ownedFile in @($link, $file)) { if ([IO.File]::Exists($ownedFile)) { [IO.File]::Delete($ownedFile) } }
             [IO.Directory]::Delete($fixture, $false)
