@@ -122,26 +122,22 @@ function Assert-Shortcuts([string]$Phase) {
     Set-Checkpoint 'shortcuts-enumerate'
     $links = @(Get-Shortcuts)
     Assert-QA ($links.Count -eq 3) 'SHORTCUT_COUNT_MISMATCH'
-    $shell = New-Object -ComObject WScript.Shell
-    try {
-        $appLinks = 0; $uninstallLinks = 0; $desktopLinks = 0
-        foreach ($link in $links) {
-            Set-Checkpoint 'shortcut-file-path'
-            $null = Get-QAChild $link.FullName $root
-            Set-Checkpoint 'shortcut-read'
-            $shortcut = $shell.CreateShortcut($link.FullName)
-            try {
-                Set-Checkpoint 'shortcut-target'
-                $expectedTarget = if ($link.BaseName.StartsWith('Uninstall ', [StringComparison]::Ordinal)) {
-                    Join-Path $installDir 'uninstall.exe'
-                } else { Join-Path $installDir 'Orca.exe' }
-                $target = Assert-QAShortcut $shortcut $expectedTarget
-                if ($target -ieq (Join-Path $installDir 'Orca.exe')) { $appLinks++ } else { $uninstallLinks++ }
-                if ($link.DirectoryName -ieq $folders.Desktop) { $desktopLinks++ }
-            } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
-        }
-        Assert-QA ($appLinks -eq 2 -and $uninstallLinks -eq 1 -and $desktopLinks -eq 1) 'SHORTCUT_TARGET_COUNT_MISMATCH'
-    } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+    if (-not ('OrcaUpgradeQA.Shortcut' -as [type])) { Add-Type -Path "$PSScriptRoot/DesktopUpgradeShortcut.cs" }
+    $appLinks = 0; $uninstallLinks = 0; $desktopLinks = 0
+    foreach ($link in $links) {
+        Set-Checkpoint 'shortcut-file-path'
+        $ownedLink = Get-QAChild $link.FullName $root
+        Set-Checkpoint 'shortcut-read'
+        $shortcut = [OrcaUpgradeQA.Shortcut]::Read($ownedLink)
+        Set-Checkpoint 'shortcut-target'
+        $expectedTarget = if ($link.BaseName.StartsWith('Uninstall ', [StringComparison]::Ordinal)) {
+            Join-Path $installDir 'uninstall.exe'
+        } else { Join-Path $installDir 'Orca.exe' }
+        $target = Assert-QAShortcut $shortcut $expectedTarget
+        if ($target -ieq (Join-Path $installDir 'Orca.exe')) { $appLinks++ } else { $uninstallLinks++ }
+        if ($link.DirectoryName -ieq $folders.Desktop) { $desktopLinks++ }
+    }
+    Assert-QA ($appLinks -eq 2 -and $uninstallLinks -eq 1 -and $desktopLinks -eq 1) 'SHORTCUT_TARGET_COUNT_MISMATCH'
     Add-Check $Phase @{shortcutCount = $links.Count; allTargetsOwned = $true}
 }
 function Assert-Installed([string]$Version, [hashtable]$ExpectedHashes, [string]$Phase) {

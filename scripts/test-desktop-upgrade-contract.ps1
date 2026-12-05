@@ -17,6 +17,34 @@ function Reject([string]$TestLabel, [scriptblock]$Test) {
 function Clone($Object) { ConvertFrom-Json -AsHashtable ($Object | ConvertTo-Json -Depth 12) }
 
 if ($IsWindows) {
+    Check 'native-shortcut-reader-preserves-content-and-reads-arguments' {
+        if (-not ('OrcaUpgradeQA.Shortcut' -as [type])) { Add-Type -Path "$PSScriptRoot/DesktopUpgradeShortcut.cs" }
+        $fixture = [IO.Directory]::CreateTempSubdirectory('orca-upgrade-shortcut-').FullName
+        $file = Join-Path $fixture ('target ' + [char]0x4e2d + [char]0x6587 + '.txt')
+        $link = Join-Path $fixture 'fixture.lnk'
+        try {
+            [IO.File]::WriteAllText($file, 'synthetic test only')
+            $shell = New-Object -ComObject WScript.Shell
+            $created = $shell.CreateShortcut($link)
+            try {
+                $created.TargetPath = $file
+                $created.Arguments = '--synthetic'
+                $created.Save()
+            } finally {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($created)
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+            }
+            $native = [OrcaUpgradeQA.Shortcut]::Read($link)
+            # WScript writes can be lossy on ANSI hosts. An independent NSIS /
+            # ShellLinkW fixture covers the Unicode creation path on those hosts.
+            Assert-QA ($native.Arguments -ceq '--synthetic') 'SHORTCUT_ARGUMENTS_NOT_READ'
+            Assert-QA ($native.TargetPath.StartsWith($fixture + '\', [StringComparison]::OrdinalIgnoreCase)) 'SHORTCUT_TARGET_NOT_READ'
+            Reject 'actual-link-with-arguments' { Assert-QAShortcut $native $native.TargetPath }
+        } finally {
+            foreach ($ownedFile in @($link, $file)) { if ([IO.File]::Exists($ownedFile)) { [IO.File]::Delete($ownedFile) } }
+            [IO.Directory]::Delete($fixture, $false)
+        }
+    }
     $registeredDir = 'C:\synthetic-upgrade-unit\installation with spaces ' + [char]0x4e2d + [char]0x6587
     $registration = @{InstallLocation = $registeredDir; DisplayVersion = '3.0.19'
         DisplayIcon = $registeredDir + '\Orca.exe'; UninstallString = '"' + $registeredDir + '\uninstall.exe"'
