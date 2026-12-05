@@ -4,6 +4,7 @@ package installguard
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -24,16 +25,40 @@ func TestGuardReviewTreeFixture(t *testing.T) {
 	if childPath == "" {
 		return
 	}
+	started := time.Now()
+	recordStartup := func(phase string, elapsed time.Duration, err error) {
+		if path := os.Getenv("ORCA_GUARD_REVIEW_TIMING"); path != "" {
+			row := struct {
+				Phase        string `json:"phase"`
+				ElapsedMS    int64  `json:"elapsed_ms"`
+				ChildStartMS int64  `json:"child_start_ms"`
+				Error        string `json:"error,omitempty"`
+			}{Phase: phase, ElapsedMS: time.Since(started).Milliseconds(), ChildStartMS: elapsed.Milliseconds()}
+			if err != nil {
+				row.Error = err.Error()
+			}
+			body, _ := json.Marshal(row)
+			if writeErr := os.WriteFile(path, body, 0600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+		}
+	}
+	recordStartup("parent-entered", 0, nil)
 	child := exec.Command(childPath, "-test.run=^TestGuardFixture$")
 	child.Env = append(os.Environ(), "ORCA_GUARD_FIXTURE=hung", "ORCA_GUARD_READY="+childPath+".ready")
 	child.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	recordStartup("child-starting", 0, nil)
+	childStart := time.Now()
 	if err := child.Start(); err != nil {
+		recordStartup("child-start-failed", time.Since(childStart), err)
 		t.Fatal(err)
 	}
 	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	recordStartup("child-started", time.Since(childStart), nil)
 	if err := os.WriteFile(os.Getenv("ORCA_GUARD_REVIEW_PID"), []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	recordStartup("child-pid-published", time.Since(childStart), nil)
 	for {
 		time.Sleep(time.Second)
 	}
@@ -80,18 +105,29 @@ func reviewStartTree(t *testing.T, childName string) reviewTree {
 		}
 	}
 	pidPath := filepath.Join(dir, "child.pid")
+	timingPath := filepath.Join(dir, "child-startup.json")
 	cmd := exec.Command(parentPath, "-test.run=^TestGuardReviewTreeFixture$")
-	cmd.Env = append(os.Environ(), "ORCA_GUARD_REVIEW_CHILD="+childPath, "ORCA_GUARD_REVIEW_PID="+pidPath)
+	cmd.Env = append(os.Environ(), "ORCA_GUARD_REVIEW_CHILD="+childPath, "ORCA_GUARD_REVIEW_PID="+pidPath, "ORCA_GUARD_REVIEW_TIMING="+timingPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	// The test retains the job, so killing the fixture parent does not kill its
 	// child. Cleanup still reaps both, including failures before PID publication.
+	start := time.Now()
 	job, err := proc.StartTracked(cmd)
+	launchElapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { proc.KillTracked(cmd, job); _ = cmd.Wait() })
 	if job == 0 {
 		t.Fatal("fixture needs a Windows job for bounded child cleanup")
+	}
+	logStartup := func() {
+		t.Logf("fixture parent StartTracked=%s, elapsed including child readiness=%s", launchElapsed, time.Since(start))
+		if body, err := os.ReadFile(timingPath); err == nil {
+			t.Logf("fixture child startup: %s", body)
+		} else {
+			t.Logf("fixture parent has not published startup stage: %v", err)
+		}
 	}
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		data, pidErr := os.ReadFile(pidPath)
@@ -107,10 +143,12 @@ func reviewStartTree(t *testing.T, childName string) reviewTree {
 			if err != nil || canonicalErr != nil || !strings.EqualFold(path, want) {
 				t.Fatalf("fixture child identity = %q (%v), want %q (%v)", path, err, want, canonicalErr)
 			}
+			logStartup()
 			return reviewTree{dir: dir, parent: cmd, childPID: uint32(pid), childPath: want, child: handle}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	logStartup()
 	t.Fatal("fixture child startup timeout")
 	return reviewTree{}
 }

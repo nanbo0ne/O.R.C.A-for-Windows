@@ -93,6 +93,9 @@ jobs:
   build:
     name: build (${{ matrix.name }})
     needs: cache-guard
+    outputs:
+      # Every matrix member resolves the same version; no platform-specific output.
+      upgrade_required: ${{ steps.upgrade-gate.outputs.required }}
     strategy:
       fail-fast: false
       matrix:
@@ -192,6 +195,13 @@ jobs:
           IN_BASE_VERSION: ${{ inputs.base_version }}
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
+
+      - name: Resolve version-specific NSIS regression gate
+        id: upgrade-gate
+        shell: pwsh
+        env:
+          QA_RESOLVED_VERSION: ${{ steps.ver.outputs.version }}
+        run: ./scripts/set-desktop-upgrade-gate.ps1
 
       - name: Require SignPath release signing
         if: runner.os == 'Windows'
@@ -385,9 +395,78 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  nsis-upgrade-3020:
+    name: Real NSIS 3.0.19 to 3.0.20 regression
+    needs: build
+    if: needs.build.outputs.upgrade_required == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      QA_BUILD_RESULT: ${{ needs.build.result }}
+    steps:
+      - name: Initialize disposable QA paths
+        id: qa-paths
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_TEMP -notmatch '^[A-Za-z]:[\\/]' -or
+              $env:RUNNER_TEMP -match '[\r\n]' -or
+              $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+              $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$') {
+            throw 'INVALID_QA_RUNNER_PATH_CONTEXT'
+          }
+          $root = Join-Path $env:RUNNER_TEMP "orca-upgrade-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          "QA_ROOT=$root" >> $env:GITHUB_ENV
+          "qa_root=$root" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test upgrade contracts without executing installers
+        run: ./scripts/test-desktop-upgrade-contract.ps1
+      - name: Bind this run's successful build to an immutable artifact
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/resolve-desktop-upgrade-candidate.ps1 -SameRun
+      - name: Download only the validated Windows artifact
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.candidate.outputs.artifact_id }}
+          path: ${{ steps.qa-paths.outputs.qa_root }}\candidate
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.run_id }}
+      - name: Real baseline install, hash check, upgrade and uninstall
+        run: ./scripts/run-desktop-upgrade-regression.ps1
+      - name: Require complete successful evidence
+        if: always()
+        env:
+          QA_JOB_STATUS: ${{ job.status }}
+        run: ./scripts/finalize-desktop-upgrade-evidence.ps1
+      - name: Upload evidence including real upgrade failures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-upgrade-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.qa-paths.outputs.qa_root }}\evidence\*.json
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, nsis-upgrade-3020]
+    # A skipped version-specific job must not block other versions. Missing
+    # gate output or missing/failed 3.0.20 evidence must never permit publication.
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' &&
+          (needs.build.outputs.upgrade_required == 'false' ||
+           (needs.build.outputs.upgrade_required == 'true' && needs.nsis-upgrade-3020.result == 'success')) }}
     runs-on: ubuntu-latest
     env:
       HAS_MINISIGN: ${{ secrets.MINISIGN_PRIVATE_KEY != '' && secrets.MINISIGN_PASSWORD != '' }}
