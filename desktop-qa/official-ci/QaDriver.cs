@@ -97,7 +97,12 @@ class QaDriver {
     static List<AutomationElement> Elements(AutomationElement window){return window.FindAll(TreeScope.Descendants,Condition.TrueCondition).Cast<AutomationElement>().ToList();}
     static string Name(AutomationElement e){try{return e.Current.IsPassword?"":e.Current.Name??"";}catch{return "";}}
     static string Text(AutomationElement w){return String.Join("\n",Elements(w).Select(Name));}
-    static List<AutomationElement> Buttons(string label){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button && Name(e)==label && e.Current.IsEnabled && !e.Current.IsOffscreen).ToList();}
+    static List<AutomationElement> Buttons(string label){
+        return Elements(Window()).Where(e=>{
+            try{return e.Current.ControlType==ControlType.Button&&Name(e)==label&&e.Current.IsEnabled&&!e.Current.IsOffscreen;}
+            catch(ElementNotAvailableException){return false;}
+        }).ToList();
+    }
     static List<AutomationElement> AccountButtons(){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&e.Current.IsEnabled&&!e.Current.IsOffscreen&&Sha(Bytes(Challenge+"\0"+Name(e)))==AccountUiHash).ToList();}
     static bool ActiveToolApproval(){return Elements(Window()).Any(e=>!e.Current.IsOffscreen&&e.Current.IsEnabled&&e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次",StringComparison.Ordinal));}
     static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");FocusPress(matches[0]);}
