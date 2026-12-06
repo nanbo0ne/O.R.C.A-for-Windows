@@ -107,6 +107,15 @@ class QaDriver {
             e.SetFocus();Thread.Sleep(200);
             if(e.Current.HasKeyboardFocus){Press(0x20);Thread.Sleep(350);return;}
         }
+        // Covered capsules may reject direct focus while WebView's keyboard
+        // navigation can still reach them. Never invoke a binding/DOM handler.
+        for(int i=0;i<60;i++){
+            Press(0x09);Thread.Sleep(50);
+            var focused=AutomationElement.FocusedElement;
+            if(focused!=null&&focused.GetRuntimeId().SequenceEqual(e.GetRuntimeId())){
+                Press(0x20);Thread.Sleep(350);return;
+            }
+        }
         Click(e,App.MainWindowHandle);
     }
     static void Click(AutomationElement e,IntPtr window){
