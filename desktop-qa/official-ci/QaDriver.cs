@@ -27,6 +27,8 @@ class QaDriver {
     static HashSet<string> UsedSignals=new HashSet<string>();
     static DateTime End=DateTime.UtcNow.AddMinutes(21);
     static bool Sent,LoggedIn,LoggedOut;
+    static volatile string Phase="START";
+    static volatile bool Finished;
     static Dictionary<string,object> Receipt=new Dictionary<string,object>();
     static byte[] Bytes(string s){return Encoding.UTF8.GetBytes(s);}
     static string B64(byte[] b){return Convert.ToBase64String(b);}
@@ -38,6 +40,7 @@ class QaDriver {
     static void Require(bool ok,string code){if(!ok)throw new Exception(code);}
     static void Save(string path,object value){File.WriteAllText(path,Json.Serialize(value),new UTF8Encoding(false));}
     static void Event(string code){File.AppendAllText(Path.Combine(Pub,"events.jsonl"),Json.Serialize(new { code=code,time=DateTime.UtcNow.ToString("o") })+"\n");}
+    static void Enter(string code){Phase=code;Event(code);}
     static void Bound(){Require(DateTime.UtcNow<End,"RUN_DEADLINE");if(App!=null)Require(!App.HasExited,"APP_EXITED");}
 
     [StructLayout(LayoutKind.Sequential)] struct STARTUPINFO { public int cb; public string reserved,desktop,title; public int x,y,cx,cy,xchars,ychars,fill,flags; public short show,reserved2; public IntPtr reservedPtr,input,output,error; }
@@ -338,7 +341,16 @@ class QaDriver {
             Require(args.Length==1,"ARGS");C=Obj(File.ReadAllText(args[0]));Root=S(C,"root");Pub=Path.Combine(Root,"public");
             Run=S(C,"runId");Attempt=S(C,"attempt");Repo=S(C,"repository");Version=S(C,"version");
             Require(Regex.IsMatch(Repo,"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")&&Regex.IsMatch(Run,"^[0-9]+$")&&Regex.IsMatch(Attempt,"^[0-9]+$"),"RUN_IDENTITY");
-            Preflight();Launch();Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,40),"APP_WINDOW_TIMEOUT");
+            if(S(C,"stage")=="preflight"){
+                var watchdog=new Thread(()=>{Thread.Sleep(150000);if(!Finished){
+                    if(Job!=IntPtr.Zero)TerminateJobObject(Job,90);
+                    Save(Path.Combine(Pub,"done.json"),new {status="FAIL",code="PHASE_DEADLINE_"+Phase,stage="preflight",modelPromptSent=false,rawUIExported=false});
+                    Environment.Exit(90);
+                }});watchdog.IsBackground=true;watchdog.Start();
+            }
+            Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
+            Enter("OFFICIAL_EXE_LAUNCH");Launch();Enter("OFFICIAL_EXE_STARTED");
+            Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,40),"APP_WINDOW_TIMEOUT");Enter("OFFICIAL_WINDOW_FOUND");
             Require(Until(()=>Buttons("暂不配置，进入应用").Count==1||Buttons("登录").Count==1,25),"CHINESE_UI_MISSING");
             if(Buttons("暂不配置，进入应用").Count==1)Button("暂不配置，进入应用");
             Event("OFFICIAL_CHINESE_UI_READY");
@@ -364,6 +376,7 @@ class QaDriver {
             SignOut();status="PASS";code="REQUESTED_STAGE_COMPLETED";return 0;
         }catch(Exception ex){code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
         finally{
+            Finished=true;
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}
