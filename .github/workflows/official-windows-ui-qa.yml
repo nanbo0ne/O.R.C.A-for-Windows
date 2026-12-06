@@ -200,3 +200,11 @@ jobs:
             ${{ runner.temp }}/orca-official-ci/public/cleanup.json
           retention-days: 3
           if-no-files-found: warn
+      - name: Upload fresh unauthenticated window only
+        if: always() && env.QA_STAGE == 'preflight'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-prelogin-window-${{ github.run_id }}
+          path: ${{ runner.temp }}/orca-official-ci/public/prelogin-window.png
+          retention-days: 1
+          if-no-files-found: warn

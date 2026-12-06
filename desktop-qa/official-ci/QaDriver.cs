@@ -61,6 +61,8 @@ class QaDriver {
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int command);
+    [StructLayout(LayoutKind.Sequential)] struct RECT {public int left,top,right,bottom;}
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out RECT rect);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f,uint x,uint y,uint d,UIntPtr e);
     [DllImport("user32.dll")] static extern uint SendInput(uint n,INPUT[] i,int size);
@@ -155,6 +157,7 @@ class QaDriver {
         foreach(var k in new[]{"SystemRoot","WINDIR","SystemDrive","ProgramFiles","ProgramFiles(x86)","ProgramW6432","OS","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS"}){var v=Environment.GetEnvironmentVariable(k);if(v!=null)env[k]=v;}
         foreach(var k in new[]{"APPDATA","LOCALAPPDATA","HOME","USERPROFILE","TEMP","TMP","WEBVIEW2_USER_DATA_FOLDER"}){var p=Path.Combine(Root,"profile",k);Directory.CreateDirectory(p);env[k]=p;}
         env["PATH"]=Environment.GetEnvironmentVariable("WINDIR")+"\\System32";
+        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]="--force-renderer-accessibility";
         var cfg=Path.Combine(env["APPDATA"],"orca");Directory.CreateDirectory(cfg);
         File.WriteAllText(Path.Combine(cfg,"config.toml"),"language = \"zh\"\n[desktop]\nlanguage = \"zh\"\nui_style = \"modern\"\nclose_behavior = \"quit\"\ncheck_updates = false\nassistant_auto_memory_enabled = false\nassistant_memory_recall_enabled = false\n[permissions]\nmode = \"ask\"\nask = [\"read_file\"]\ndeny = [\"bash\", \"write_file\", \"edit_file\", \"multi_edit\", \"web_fetch\", \"web_search\", \"task\", \"run_skill\"]\n",new UTF8Encoding(false));
         var block=String.Join("\0",env.Select(p=>p.Key+"="+p.Value))+"\0\0";var ptr=Marshal.StringToHGlobalUni(block);
@@ -343,7 +346,6 @@ class QaDriver {
             Require(Regex.IsMatch(Repo,"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")&&Regex.IsMatch(Run,"^[0-9]+$")&&Regex.IsMatch(Attempt,"^[0-9]+$"),"RUN_IDENTITY");
             if(S(C,"stage")=="preflight"){
                 var watchdog=new Thread(()=>{Thread.Sleep(150000);if(!Finished){
-                    if(Job!=IntPtr.Zero)TerminateJobObject(Job,90);
                     Save(Path.Combine(Pub,"done.json"),new {status="FAIL",code="PHASE_DEADLINE_"+Phase,stage="preflight",modelPromptSent=false,rawUIExported=false});
                     Environment.Exit(90);
                 }});watchdog.IsBackground=true;watchdog.Start();
@@ -351,6 +353,17 @@ class QaDriver {
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
             Enter("OFFICIAL_EXE_LAUNCH");Launch();Enter("OFFICIAL_EXE_STARTED");
             Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,40),"APP_WINDOW_TIMEOUT");Enter("OFFICIAL_WINDOW_FOUND");
+            if(S(C,"stage")=="preflight"){
+                Thread.Sleep(5000);ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);Thread.Sleep(300);
+                RECT r;Require(GetWindowRect(App.MainWindowHandle,out r),"WINDOW_RECT");
+                int width=r.right-r.left,height=r.bottom-r.top;
+                Require(width>100&&height>100&&width<5000&&height<5000,"WINDOW_DIMENSIONS");
+                using(var bitmap=new Bitmap(width,height))using(var g=Graphics.FromImage(bitmap)){
+                    g.CopyFromScreen(r.left,r.top,0,0,bitmap.Size);
+                    bitmap.Save(Path.Combine(Pub,"prelogin-window.png"),System.Drawing.Imaging.ImageFormat.Png);
+                }
+                Event("UNAUTHENTICATED_WINDOW_CAPTURED");
+            }
             Require(Until(()=>Buttons("暂不配置，进入应用").Count==1||Buttons("登录").Count==1,25),"CHINESE_UI_MISSING");
             if(Buttons("暂不配置，进入应用").Count==1)Button("暂不配置，进入应用");
             Event("OFFICIAL_CHINESE_UI_READY");
