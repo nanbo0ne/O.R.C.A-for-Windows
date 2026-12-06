@@ -145,6 +145,16 @@ class QaDriver {
         using(var h=new HMACSHA256(material.Skip(32).ToArray()))mac=h.ComputeHash(Bytes(c+"."+i+"."+ct));
         return new {context=c,iv=i,ciphertext=ct,wrapped=B64(PublicKey.Encrypt(material,RSAEncryptionPadding.OaepSHA256)),mac=B64(mac)};
     }
+    static void ExportSyntheticBody(){
+        if(BrowserProbe==null||!BrowserProbe.SyntheticOnly||BrowserProbe.SyntheticCapturedBody==null||String.IsNullOrWhiteSpace(S(C,"publicKey")))return;
+        var file=Path.Combine(Root,"handoff","synthetic-body.json");if(File.Exists(file))return;
+        var old=PublicKey;PublicKey=LoadPublic(S(C,"publicKey"));
+        try{
+            var ctx=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","synthetic-body"},{"expires",Epoch()+600}};
+            Save(file,Encrypt("SYNTHETIC",B64(BrowserProbe.SyntheticCapturedBody),ctx));
+            Receipt["syntheticBodyEncryptedExport"]=true;
+        }finally{PublicKey=old;}
+    }
     static byte[] Get(string url){
         Require(url.StartsWith("https://api.github.com/repos/"+Repo+"/",StringComparison.Ordinal),"API_ORIGIN");
         var q=(HttpWebRequest)WebRequest.Create(url);q.UserAgent="Orca-Official-QA";q.Timeout=10000;q.ReadWriteTimeout=10000;
@@ -493,12 +503,7 @@ class QaDriver {
                         systemBytes=messages.Where(x=>S(x,"role")=="system").Sum(x=>Bytes(S(x,"content")).Length),
                         modelExecuted=false,source="unmodified formal EXE outbound body",notTokenCount=true};
                     File.WriteAllBytes(Path.Combine(Root,"private","synthetic-formal-body.json"),raw);
-                    if(!String.IsNullOrWhiteSpace(S(C,"publicKey"))){
-                        var captureKey=PublicKey;PublicKey=LoadPublic(S(C,"publicKey"));
-                        var ctx=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","synthetic-body"},{"expires",Epoch()+600}};
-                        Save(Path.Combine(Root,"handoff","synthetic-body.json"),Encrypt("SYNTHETIC",B64(raw),ctx));PublicKey=captureKey;
-                        Receipt["syntheticBodyEncryptedExport"]=true;
-                    }
+                    ExportSyntheticBody();
                     Thread.Sleep(1500);
                     try{SignOut();}catch{Receipt["syntheticLogoutVerified"]=false;}
                 }
@@ -538,6 +543,7 @@ class QaDriver {
         }catch(Exception ex){Receipt["failureType"]=ex.GetType().Name;Receipt["failurePhase"]=Phase;code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
         finally{
             Finished=true;
+            try{ExportSyntheticBody();}catch{Receipt["syntheticBodyEncryptedExport"]=false;}
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
             if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,modelPosts=BrowserProbe.ModelPosts,modelDenied=BrowserProbe.ModelDenied,loginOpaqueTLS=!BrowserProbe.SyntheticOnly,syntheticOnly=BrowserProbe.SyntheticOnly,catalogTLSInspection=S(C,"stage")!="browser",inferenceRouteEnabled=BrowserProbe.AgentEnabled};BrowserProbe.Dispose();}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
