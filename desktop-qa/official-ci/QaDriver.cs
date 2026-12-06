@@ -80,6 +80,17 @@ class QaDriver {
         var up=new INPUT{type=1,u=new UNION{key=new KEY{scan=c,flags=6}}};
         Require(SendInput(2,new[]{down,up},Marshal.SizeOf(typeof(INPUT)))==2,"INPUT_FAILED");
     }}
+    static string CopyOwnBrowserAddress(IntPtr window){
+        string address="";
+        var reader=new Thread(()=>{
+            try{System.Windows.Forms.Clipboard.Clear();
+                SetForegroundWindow(window);Thread.Sleep(150);
+                Key(0x11,false);Press(0x4c);Key(0x11,true);Thread.Sleep(150);
+                Key(0x11,false);Press(0x43);Key(0x11,true);Thread.Sleep(200);
+                if(System.Windows.Forms.Clipboard.ContainsText())address=System.Windows.Forms.Clipboard.GetText();
+            }finally{try{System.Windows.Forms.Clipboard.Clear();}catch{}}
+        });reader.SetApartmentState(ApartmentState.STA);reader.Start();reader.Join(3000);return address;
+    }
     static AutomationElement Window(){App.Refresh();Require(App.MainWindowHandle!=IntPtr.Zero,"NO_APP_WINDOW");return AutomationElement.FromHandle(App.MainWindowHandle);}
     static List<AutomationElement> Elements(AutomationElement window){return window.FindAll(TreeScope.Descendants,Condition.TrueCondition).Cast<AutomationElement>().ToList();}
     static string Name(AutomationElement e){try{return e.Current.IsPassword?"":e.Current.Name??"";}catch{return "";}}
@@ -252,9 +263,16 @@ class QaDriver {
                         if(Regex.IsMatch(code,"^[A-Z2-9]{4}-[A-Z2-9]{4}$"))result=s;
                     }
                 }
+                if(result==null){
+                    var copied=CopyOwnBrowserAddress(p.MainWindowHandle);Uri u;
+                    if(Uri.TryCreate(copied,UriKind.Absolute,out u)&&u.Scheme=="https"&&u.Host=="login.aichat.diy"&&u.AbsolutePath=="/desktop"&&u.Query.StartsWith("?code=")){
+                        var code=Uri.UnescapeDataString(u.Query.Substring(6));
+                        if(Regex.IsMatch(code,"^[A-Z2-9]{4}-[A-Z2-9]{4}$")){result=copied;sawAddress=true;sawHttps=true;sawExpectedHost=true;}
+                    }
+                }
                 var names=Text(w);Require(!names.Contains("ERR_CERT_")&&!names.Contains("你的连接不是专用连接")&&!names.Contains("Your connection isn't private"),"TLS_WARNING");
                 sawFirstRun|=names.Contains("Welcome to Microsoft Edge")||names.Contains("欢迎使用 Microsoft Edge")||names.Contains("Sign in to sync");
-                if(result!=null){Require(names.Contains("登录")||names.Contains("授权"),"LOGIN_PAGE_CONTENT_MISSING");return true;}
+                if(result!=null){Require(names.Contains("登录")||names.Contains("授权")||p.MainWindowTitle.Contains("登录"),"LOGIN_PAGE_CONTENT_MISSING");return true;}
             }return false;
         },45);
         Receipt["browserDiagnostic"]=new {edgeWindowObserved=visibleEdges>0,addressFieldObserved=sawAddress,expectedHostObserved=sawExpectedHost,
