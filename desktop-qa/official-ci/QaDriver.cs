@@ -40,7 +40,12 @@ class QaDriver {
     static string S(Dictionary<string,object> d,string k){return Convert.ToString(d[k]);}
     static long Epoch(){return (long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalSeconds;}
     static void Require(bool ok,string code){if(!ok)throw new Exception(code);}
-    static void Save(string path,object value){File.WriteAllText(path,Json.Serialize(value),new UTF8Encoding(false));}
+    static void Save(string path,object value){
+        string temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        File.WriteAllText(temporary,Json.Serialize(value),new UTF8Encoding(false));
+        if(File.Exists(path))File.Delete(path);
+        File.Move(temporary,path);
+    }
     static void Event(string code){File.AppendAllText(Path.Combine(Pub,"events.jsonl"),Json.Serialize(new { code=code,time=DateTime.UtcNow.ToString("o") })+"\n");}
     static void Enter(string code){Phase=code;Event(code);}
     static void Bound(){Require(DateTime.UtcNow<End,"RUN_DEADLINE");if(App!=null)Require(!App.HasExited,"APP_EXITED");}
@@ -403,7 +408,8 @@ class QaDriver {
         var allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&e.Current.IsEnabled&&Name(e).EndsWith("允许一次")).ToList();
         Require(allowed.Count==1,"SYNTHETIC_ALLOW_NOT_UNIQUE");
         Click(allowed[0],App.MainWindowHandle);Event("SYNTHETIC_READ_FILE_ALLOWED");
-        Require(Until(()=>exchange.ToolReturnVerified||BrowserProbe.Broker!=null&&BrowserProbe.Broker.ToolReturn||BrowserProbe.SyntheticFailure!=null,BrowserProbe.Broker!=null?480:40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        Require(Until(()=>exchange.ToolReturnVerified||BrowserProbe.Broker!=null&&(BrowserProbe.Broker.ToolReturn||BrowserProbe.Broker.Failure!=null)||BrowserProbe.SyntheticFailure!=null,BrowserProbe.Broker!=null?480:40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        if(BrowserProbe.Broker!=null)Require(BrowserProbe.Broker.Failure==null,BrowserProbe.Broker.Failure??"BROKER_UNKNOWN_FAILURE");
         Require(BrowserProbe.SyntheticFailure==null,BrowserProbe.SyntheticFailure??"SYNTHETIC_UNKNOWN_FAILURE");
         Require(Until(()=>{
             if(ActiveToolApproval())return false;
@@ -533,6 +539,7 @@ class QaDriver {
     }
     static int Main(string[] args){
         SetProcessDPIAware();
+        if(args.Length==1&&args[0]=="--broker-gate-test")return BrokerGate.SelfTest();
         if(args.Length==1&&args[0]=="--synthetic-exchange-test")return SyntheticExchange.SelfTest();
         if(args.Length==1&&args[0]=="--tool-observation-test")return ToolObservation.SelfTest();
         if(args.Length==1&&args[0]=="--trial-guard-test")return TrialGuard.SelfTest();
@@ -679,7 +686,8 @@ class QaDriver {
                 var begin=WaitControl("broker-begin",240);
                 Require(S(begin,"account_ui_hash")==AccountUiHash,"BROKER_ACCOUNT");
                 string label=S(begin,"model_label");
-                Require(Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Button&&Name(e)==label),"BROKER_SELECTED_MODEL");
+                var selectedModels=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&Name(e)==label).ToList();
+                Require(selectedModels.Count>=1,"BROKER_SELECTED_MODEL");
                 RunSyntheticExchange();
                 Receipt["brokerSettledRounds"]=BrowserProbe.Broker.Settled;
                 Require(BrowserProbe.Broker.Settled>=2,"BROKER_REAL_ROUNDS_MISSING");

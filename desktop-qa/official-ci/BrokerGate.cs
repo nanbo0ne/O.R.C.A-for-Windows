@@ -90,6 +90,7 @@ class BrokerGate : IDisposable {
             var selected=((System.Collections.IEnumerable)prepared["tools"]).Cast<Dictionary<string,object>>().ToList();
             Need(selected.Count==1&&S((Dictionary<string,object>)selected[0]["function"],"name")=="read_file","BROKER_TOOL_SCOPE");
             Need(Canonical(prepared["messages"])==Canonical(body["messages"]),"BROKER_HISTORY_CHANGED");
+            foreach(var k in body.Keys.Where(k=>k!="tools"&&k!="max_tokens"))Need(prepared.ContainsKey(k)&&Canonical(prepared[k])==Canonical(body[k]),"BROKER_ORIGINAL_FIELD_CHANGED");
             var originalTools=((System.Collections.IEnumerable)body["tools"]).Cast<Dictionary<string,object>>().Where(t=>S((Dictionary<string,object>)t["function"],"name")=="read_file").ToList();
             Need(originalTools.Count==1&&Canonical(selected[0])==Canonical(originalTools[0]),"BROKER_TOOL_SCHEMA_CHANGED");
             Need(Convert.ToBoolean(permit["identity_verified"]),"BROKER_IDENTITY_UNVERIFIED");
@@ -114,4 +115,34 @@ class BrokerGate : IDisposable {
         finally{System.Threading.Monitor.Exit(sync);}
     }
     public void Dispose(){stopped=true;receiver.Dispose();}
+    public static int SelfTest(){
+        foreach(string failure in new[]{"none","identity","hash","history","mode","expired","overbudget"})using(var gate=new BrokerGate()){
+            var j=new JavaScriptSerializer();string original="{\"model\":\"lens-main\",\"messages\":[{\"role\":\"user\",\"content\":\"synthetic\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]}";
+            gate.Context=new Dictionary<string,object>{{"repo","test/qa"},{"run_id","123456"},{"attempt","1"},{"version","3.0.20"},{"challenge",new string('a',64)}};
+            gate.Prompt="synthetic";gate.Offline=true;Dictionary<string,object> offer=null;bool sent=false;
+            gate.Encrypt=(value,context)=>value;
+            gate.Publish=(name,value)=>{if(name.StartsWith("request-"))offer=j.Deserialize<Dictionary<string,object>>(j.Serialize(value));};
+            gate.Wait=(kind,seconds)=>{
+                var body=j.Deserialize<Dictionary<string,object>>(original);body["max_tokens"]=128;
+                if(failure=="history")body["messages"]=new[]{new {role="user",content="changed"}};
+                byte[] wire=Bytes(j.Serialize(body));
+                var payload=new Dictionary<string,object>{{"offer",offer["offer"]},{"ordinal",1},{"wire_sha256",failure=="hash"?new string('0',64):Sha(wire)},
+                    {"original_sha256",Sha(Bytes(original))},{"offline",failure!="mode"},{"identity_verified",failure!="identity"},{"generation",901},
+                    {"wire",B64(wire)},{"reserved_micros",failure=="overbudget"?10001:100},{"send_before",DateTimeOffset.UtcNow.ToUnixTimeSeconds()+(failure=="expired"?-1:30)},
+                    {"idempotency","synthetic-id"},{"request_id","synthetic-id"},{"balanced",true},{"charged_micros",50}};
+                var context=new Dictionary<string,object>(gate.Context);context["stage"]=kind;context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+60;
+                var material=new byte[64];var iv=new byte[16];using(var rng=RandomNumberGenerator.Create()){rng.GetBytes(material);rng.GetBytes(iv);}
+                byte[] encrypted;using(var aes=Aes.Create()){aes.Key=material.Take(32).ToArray();aes.IV=iv;using(var transform=aes.CreateEncryptor()){byte[] raw=Bytes(j.Serialize(payload));encrypted=transform.TransformFinalBlock(raw,0,raw.Length);}}
+                var envelope=new Dictionary<string,object>{{"context",B64(Bytes(j.Serialize(context)))},{"iv",B64(iv)},{"ciphertext",B64(encrypted)},
+                    {"wrapped",B64(gate.receiver.Encrypt(material,RSAEncryptionPadding.OaepSHA256))}};
+                using(var h=new HMACSHA256(material.Skip(32).ToArray()))envelope["mac"]=B64(h.ComputeHash(Bytes(S(envelope,"context")+"."+S(envelope,"iv")+"."+S(envelope,"ciphertext"))));
+                return envelope;
+            };
+            try{
+                gate.Forward(Bytes(original),"synthetic-key",(wire,idem)=>{sent=true;return Tuple.Create(200,idem,Bytes("done"));});
+                if(failure!="none"||!sent||gate.Settled!=1)return 71;
+            }catch(InvalidOperationException){if(failure=="none"||sent)return 72;}
+        }
+        return 0;
+    }
 }

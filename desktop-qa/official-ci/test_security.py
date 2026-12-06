@@ -86,6 +86,7 @@ class Security(unittest.TestCase):
         subprocess.run([str(exe),'--tool-observation-test'],check=True,timeout=10)
         subprocess.run([str(exe),'--trial-guard-test'],check=True,timeout=10)
         subprocess.run([str(exe),'--synthetic-exchange-test'],check=True,timeout=10)
+        subprocess.run([str(exe),'--broker-gate-test'],check=True,timeout=30)
     def test_restart_preserves_profile(self):
         code=(ROOT/'QaDriver.cs').read_text(encoding='utf-8')
         self.assertIn('Launch(true)',code)
