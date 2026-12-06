@@ -65,7 +65,7 @@ jobs:
           p=json.loads(base64.b64decode(v['payload'],validate=True))
           assert p['run_id']==os.environ['TARGET'] and p['kind']==os.environ['KIND']
           common={'repo','run_id','attempt','version','challenge','kind','expires','nonce'}
-          extra={'identity':{'account_ui_hash'},'go':{'generation','max_micros','account_ui_hash','model','model_label'},'stop':set(),'settled':{'settlement'}}[p['kind']]
+          extra={'identity':{'account_ui_hash'},'go':{'generation','max_micros','account_ui_hash','model','model_label','model_id','max_requests','max_output_tokens','context_length','not_after','input_rate','cache_rate','output_rate','multiplier','price_sha256','parent_window_sha256'},'stop':set(),'settled':{'settlement'}}[p['kind']]
           assert set(p)==common|extra
           assert re.fullmatch(r'[a-f0-9]{64}',p['challenge'])
           if 'account_ui_hash' in p: assert re.fullmatch(r'[a-f0-9]{64}',p['account_ui_hash'])

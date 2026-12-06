@@ -84,6 +84,7 @@ class Security(unittest.TestCase):
         if not exe.exists():self.skipTest('C# helper not compiled on this OS')
         subprocess.run([str(exe),'--url-policy-test'],check=True,timeout=10)
         subprocess.run([str(exe),'--tool-observation-test'],check=True,timeout=10)
+        subprocess.run([str(exe),'--trial-guard-test'],check=True,timeout=10)
     def test_restart_preserves_profile(self):
         code=(ROOT/'QaDriver.cs').read_text(encoding='utf-8')
         self.assertIn('Launch(true)',code)

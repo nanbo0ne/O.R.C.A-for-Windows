@@ -327,9 +327,13 @@ class QaDriver {
     static void Agent(){
         var go=WaitControl("go",240);Require(S(go,"account_ui_hash")==AccountUiHash&&S(go,"model")=="local-slot-main","GO_ACCOUNT_MODEL");
         long generation=Convert.ToInt64(go["generation"]),budget=Convert.ToInt64(go["max_micros"]);
-        Require(generation>0&&budget>0&&budget<=100000,"GO_BUDGET");
+        Require(generation>0&&budget>0&&budget<=10000,"GO_BUDGET");
         string label=S(go,"model_label");Require(label.Length>0&&label.Length<180,"GO_MODEL_LABEL");
-        Require(BrowserProbe!=null,"AGENT_EGRESS_REQUIRED");BrowserProbe.ExpectedModel="lens-main";BrowserProbe.AgentEnabled=true;
+        Require(S(go,"model_id")=="lens-main"&&Convert.ToInt32(go["max_requests"])<=3&&Convert.ToInt32(go["max_output_tokens"])<=128,"GO_SCOPE");
+        long notAfter=Convert.ToInt64(go["not_after"]);Require(notAfter>Epoch()&&notAfter<=Epoch()+1200,"GO_WINDOW_EXPIRED");
+        var guard=new TrialGuard{Generation=generation,Label=label,NotAfter=notAfter,MaxMicros=budget,MaxRequests=Convert.ToInt32(go["max_requests"]),MaxOutput=Convert.ToInt32(go["max_output_tokens"]),Context=Convert.ToInt32(go["context_length"]),
+            InputRate=Decimal.Parse(S(go,"input_rate"),System.Globalization.CultureInfo.InvariantCulture),CacheRate=Decimal.Parse(S(go,"cache_rate"),System.Globalization.CultureInfo.InvariantCulture),OutputRate=Decimal.Parse(S(go,"output_rate"),System.Globalization.CultureInfo.InvariantCulture),Multiplier=Decimal.Parse(S(go,"multiplier"),System.Globalization.CultureInfo.InvariantCulture)};
+        Require(BrowserProbe!=null,"AGENT_EGRESS_REQUIRED");BrowserProbe.Guard=guard;BrowserProbe.ExpectedModel="lens-main";BrowserProbe.AgentEnabled=true;
         var selected=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e)==label&&!e.Current.IsOffscreen).ToList();
         Require(selected.Count>=1,"SELECTED_MODEL_DIFFERS_FROM_HOST");
         var root=Window();Require(Text(root).Contains("需要批准"),"APPROVAL_MODE_REQUIRED");
@@ -393,6 +397,7 @@ class QaDriver {
     }
     static int Main(string[] args){
         if(args.Length==1&&args[0]=="--tool-observation-test")return ToolObservation.SelfTest();
+        if(args.Length==1&&args[0]=="--trial-guard-test")return TrialGuard.SelfTest();
         if(args.Length==1&&args[0]=="--url-policy-test"){
             if(!OwnedBrowser.ExactDesktop("https://login.aichat.diy/desktop?code=ABCD-EFGH"))return 6;
             foreach(var value in new[]{"http://login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy.evil/desktop?code=ABCD-EFGH","https://login.aichat.diy/admin?code=ABCD-EFGH","https://user@login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy/desktop?code=ABCD-EFGH&x=1","https://login.aichat.diy/desktop?code=ABCD-EFGH#x"})if(OwnedBrowser.ExactDesktop(value))return 7;
@@ -507,7 +512,7 @@ class QaDriver {
         finally{
             Finished=true;
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
-            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,modelPosts=BrowserProbe.ModelPosts,loginOpaqueTLS=true,catalogTLSInspection=S(C,"stage")!="browser",inferenceRouteEnabled=BrowserProbe.AgentEnabled};BrowserProbe.Dispose();}
+            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,modelPosts=BrowserProbe.ModelPosts,modelDenied=BrowserProbe.ModelDenied,loginOpaqueTLS=!BrowserProbe.SyntheticOnly,syntheticOnly=BrowserProbe.SyntheticOnly,catalogTLSInspection=S(C,"stage")!="browser",inferenceRouteEnabled=BrowserProbe.AgentEnabled};BrowserProbe.Dispose();}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}
         }

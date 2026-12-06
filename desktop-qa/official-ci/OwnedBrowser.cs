@@ -22,6 +22,8 @@ class OwnedBrowser : IDisposable {
     public bool AgentEnabled;
     public string ExpectedModel;
     public int ModelPosts;
+    public TrialGuard Guard;
+    public long ModelDenied;
     public bool SyntheticOnly, SyntheticApproved;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
@@ -75,13 +77,26 @@ class OwnedBrowser : IDisposable {
                 int count; if(!headers.TryGetValue("Content-Length",out length)||!Int32.TryParse(length,out count)||count<1||count>262144)throw new Exception("BODY_BOUND");
                 var body=new byte[count];int got=0;while(got<count){int n=tls.Read(body,got,count-got);if(n==0)throw new Exception("BODY_TRUNCATED");got+=n;}
                 var value=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(body));
-                if(!value.ContainsKey("model")||Convert.ToString(value["model"])!=ExpectedModel||Interlocked.Increment(ref ModelPosts)>3)throw new Exception("MODEL_REFUSED");
+                if(!value.ContainsKey("model")||Convert.ToString(value["model"])!=ExpectedModel||Guard==null){Interlocked.Increment(ref ModelDenied);throw new Exception("MODEL_REFUSED");}
+                // Recheck authenticated catalog before EVERY forwarded model request.
+                var check=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");check.Proxy=null;check.AllowAutoRedirect=false;check.Timeout=10000;
+                check.Headers["Authorization"]=headers["Authorization"];
+                using(var catalogResponse=check.GetResponse())using(var reader=new StreamReader(catalogResponse.GetResponseStream())){
+                    var bounded=new char[2097153];int countRead=reader.ReadBlock(bounded,0,bounded.Length);if(countRead==bounded.Length)throw new Exception("CATALOG_BOUND");
+                    var data=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(new string(bounded,0,countRead));
+                    var models=((System.Collections.IEnumerable)data["data"]).Cast<Dictionary<string,object>>().Where(x=>Convert.ToString(x["id"])==ExpectedModel).ToList();
+                    if(models.Count!=1||!Guard.Reserve(DateTimeOffset.UtcNow.ToUnixTimeSeconds(),Convert.ToInt64(models[0]["generation"]),Convert.ToString(models[0]["display_name"]),Convert.ToInt32(models[0]["context_length"]))){Interlocked.Increment(ref ModelDenied);throw new Exception("TRIAL_LIMIT_REFUSED");}
+                }
+                if(value.ContainsKey("max_completion_tokens"))throw new Exception("AMBIGUOUS_OUTPUT_LIMIT");
+                value["max_tokens"]=Guard.MaxOutput;
+                body=Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(value));count=body.Length;
+                Interlocked.Increment(ref ModelPosts);
                 q.ContentType="application/json";q.ContentLength=count;using(var output=q.GetRequestStream())output.Write(body,0,body.Length);
             }
             HttpWebResponse response;try{response=(HttpWebResponse)q.GetResponse();}catch(WebException ex){response=ex.Response as HttpWebResponse;if(response==null)throw;}
             using(response)using(var body=response.GetResponseStream())using(var output=new MemoryStream()){
                 var buffer=new byte[8192];int n;while((n=body.Read(buffer,0,buffer.Length))>0){output.Write(buffer,0,n);if(output.Length>2097152)throw new Exception("CATALOG_BOUND");}
-                var raw=output.ToArray();Interlocked.Increment(ref CatalogReads);
+                var raw=output.ToArray();if(first[0]=="GET")Interlocked.Increment(ref CatalogReads);
                 var type=first[0]=="POST"?"text/event-stream":"application/json";
                 var prefix=Encoding.ASCII.GetBytes("HTTP/1.1 "+(int)response.StatusCode+" Response\r\nContent-Type: "+type+"\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(prefix,0,prefix.Length);tls.Write(raw,0,raw.Length);
             }

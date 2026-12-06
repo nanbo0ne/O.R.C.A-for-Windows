@@ -36,7 +36,13 @@ are sent by login stage. Agent stage starts catalog-only and enables only the
 exact chat-completions route after the signed model/budget control. It permits
 at most three model POSTs, requires the expected relay model ID, and buffers
 responses. This is not streaming timing or performance evidence. The budget
-is reconciled externally, not an enforced server-side spend cap.
+is conservatively reserved from full context and the signed fee schedule before
+each request, then reconciled externally; it is not a server-side spend cap.
+GO requires a fresh generation, model identity, explicit deadline, context,
+at most three requests, at most 128 output tokens and at most 0.01 CNY.
+The proxy rechecks the authenticated catalog before each model request and
+refuses identity changes or an expired deadline. These are QA-only controls,
+not production controller changes. Old controls lacking these fields fail closed.
 
 Push defaults are enforced twice: workflow expressions and `resolve-context.ps1`.
 The latter uses QA_RUN_ID with GITHUB_RUN_ID fallback; absent/malformed run IDs,

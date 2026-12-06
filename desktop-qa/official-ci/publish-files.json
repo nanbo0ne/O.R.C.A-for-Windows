@@ -5,6 +5,7 @@
   "desktop-qa/official-ci/QaDriver.cs",
   "desktop-qa/official-ci/OwnedBrowser.cs",
   "desktop-qa/official-ci/ToolObservation.cs",
+  "desktop-qa/official-ci/TrialGuard.cs",
   "desktop-qa/official-ci/bridge_crypto.py",
   "desktop-qa/official-ci/cleanup.ps1",
   "desktop-qa/official-ci/resolve-context.ps1",
