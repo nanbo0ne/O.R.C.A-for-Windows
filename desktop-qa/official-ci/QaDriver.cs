@@ -215,7 +215,8 @@ class QaDriver {
         using(var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")){
             Require(key!=null&&Convert.ToString(key.GetValue("ProgId"))=="MSEdgeHTM","DEFAULT_NOT_EDGE");
         }
-        string result=null;Require(Until(()=>{
+        int visibleEdges=0;bool sawAddress=false,sawExpectedHost=false,sawHttps=false,sawFirstRun=false;
+        string result=null;bool found=Until(()=>{
             var ownedEdges=new List<object>();
             foreach(var edge in Process.GetProcessesByName("msedge"))if(!InitialEdges.Contains(edge.Id)){
                 try{ownedEdges.Add(new{pid=edge.Id,exe=edge.MainModule.FileName,startTicks=edge.StartTime.ToUniversalTime().Ticks});}catch{}
@@ -223,19 +224,31 @@ class QaDriver {
             Save(Path.Combine(Root,"private","edge-processes.json"),ownedEdges);
             foreach(var p in Process.GetProcessesByName("msedge")){
                 if(InitialEdges.Contains(p.Id)||p.SessionId!=Process.GetCurrentProcess().SessionId||p.MainWindowHandle==IntPtr.Zero)continue;
+                visibleEdges++;
                 var w=AutomationElement.FromHandle(p.MainWindowHandle);
                 var edits=Elements(w).Where(e=>e.Current.ControlType==ControlType.Edit&&!e.Current.IsPassword);
                 foreach(var e in edits){object value;if(!e.TryGetCurrentPattern(ValuePattern.Pattern,out value))continue;
-                    var s=((ValuePattern)value).Current.Value;Uri u;
+                    sawAddress=true;var s=((ValuePattern)value).Current.Value;Uri u;
+                    if(s.StartsWith("login.aichat.diy/",StringComparison.Ordinal)){sawExpectedHost=true;
+                        SetForegroundWindow(p.MainWindowHandle);Key(0x12,false);Press(0x44);Key(0x12,true);Thread.Sleep(100);
+                        s=((ValuePattern)value).Current.Value;
+                    }
+                    if(s.StartsWith("https://",StringComparison.Ordinal))sawHttps=true;
+                    if(s.Contains("login.aichat.diy"))sawExpectedHost=true;
                     if(Uri.TryCreate(s,UriKind.Absolute,out u)&&u.Scheme=="https"&&u.Host=="login.aichat.diy"&&u.AbsolutePath=="/desktop"&&u.Query.StartsWith("?code=")){
                         var code=Uri.UnescapeDataString(u.Query.Substring(6));
                         if(Regex.IsMatch(code,"^[A-Z2-9]{4}-[A-Z2-9]{4}$"))result=s;
                     }
                 }
                 var names=Text(w);Require(!names.Contains("ERR_CERT_")&&!names.Contains("你的连接不是专用连接")&&!names.Contains("Your connection isn't private"),"TLS_WARNING");
+                sawFirstRun|=names.Contains("Welcome to Microsoft Edge")||names.Contains("欢迎使用 Microsoft Edge")||names.Contains("Sign in to sync");
                 if(result!=null){Require(names.Contains("登录")||names.Contains("授权"),"LOGIN_PAGE_CONTENT_MISSING");return true;}
             }return false;
-        },45),"DEFAULT_EDGE_NOT_OBSERVED");
+        },45);
+        Receipt["browserDiagnostic"]=new {edgeWindowObserved=visibleEdges>0,addressFieldObserved=sawAddress,expectedHostObserved=sawExpectedHost,
+            explicitHttpsObserved=sawHttps,firstRunObserved=sawFirstRun,appWaiting=Text(Window()).Contains("等待授权"),
+            appNetworkError=Text(Window()).Contains("登录网络不可用"),loginResponseError=Text(Window()).Contains("登录服务响应异常")};
+        Require(found,"DEFAULT_EDGE_NOT_OBSERVED");
         var edges=new List<object>();foreach(var p in Process.GetProcessesByName("msedge"))if(!InitialEdges.Contains(p.Id)){
             try{edges.Add(new{pid=p.Id,exe=p.MainModule.FileName,startTicks=p.StartTime.ToUniversalTime().Ticks});}catch{}
         }
@@ -365,7 +378,7 @@ class QaDriver {
                 Event("UNAUTHENTICATED_WINDOW_CAPTURED");
             }
             Require(Until(()=>Buttons("暂不配置，进入应用").Count==1||Buttons("登录").Count==1,25),"CHINESE_UI_MISSING");
-            if(Buttons("暂不配置，进入应用").Count==1)Button("暂不配置，进入应用");
+            if(Buttons("暂不配置，进入应用").Count==1){Button("暂不配置，进入应用");Require(Until(()=>Buttons("暂不配置，进入应用").Count==0,10),"ONBOARDING_NOT_DISMISSED");}
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
             PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
