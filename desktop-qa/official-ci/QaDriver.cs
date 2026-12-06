@@ -356,7 +356,8 @@ class QaDriver {
         string expectedPath=Path.Combine(Root,"workspace","ticket.txt");
         Require(scope.Split('\n').Any(s=>s.Trim()=="ticket.txt"||String.Equals(s.Trim(),expectedPath,StringComparison.OrdinalIgnoreCase)),"TOOL_PATH_NOT_EXACT");
         var allowed=Buttons("允许一次");if(allowed.Count==0)allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次")).ToList();
-        Require(allowed.Count==1,"TOOL_ALLOW_NOT_UNIQUE");Click(allowed[0],App.MainWindowHandle);Event("READ_FILE_ALLOWED_ONCE");
+        Require(allowed.Count==1,"TOOL_ALLOW_NOT_UNIQUE");FocusPress(allowed[0]);Event("READ_FILE_ALLOWED_ONCE");
+        Require(Until(()=>!Text(Window()).Contains("允许工具调用"),8),"FIRST_TOOL_DIALOG_DID_NOT_DISMISS");
         bool correct=false;var deadline=DateTime.UtcNow.AddSeconds(180);bool executionObserved=false;
         while(DateTime.UtcNow<deadline){Bound();string view=Text(Window());
             Require(!view.Contains("允许工具调用"),"SECOND_TOOL_REFUSED");
