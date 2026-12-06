@@ -102,6 +102,11 @@ class QaDriver {
     static bool ActiveToolApproval(){return Elements(Window()).Any(e=>!e.Current.IsOffscreen&&e.Current.IsEnabled&&e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次",StringComparison.Ordinal));}
     static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");FocusPress(matches[0]);}
     static void FocusPress(AutomationElement e){
+        for(int i=0;i<5;i++){
+            ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);
+            e.SetFocus();Thread.Sleep(200);
+            if(e.Current.HasKeyboardFocus){Press(0x20);Thread.Sleep(350);return;}
+        }
         Click(e,App.MainWindowHandle);
     }
     static void Click(AutomationElement e,IntPtr window){
@@ -341,10 +346,12 @@ class QaDriver {
     }
     static void SignOut(){
         if(!LoggedIn)return;
+        Enter("SIGNOUT_ACCOUNT_MENU");
         AccountButton();Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
+        Enter("SIGNOUT_CONFIRMATION");
         Require(Until(()=>Text(Window()).Contains("确认仅退出此设备？"),10),"SIGNOUT_CONFIRM");
         var b=Buttons("仅退出此设备");Require(b.Count==2,"SIGNOUT_BUTTON");
-        Click(b.OrderBy(e=>e.Current.BoundingRectangle.Top).Last(),App.MainWindowHandle);
+        FocusPress(b.OrderBy(e=>e.Current.BoundingRectangle.Top).Last());
         Require(Until(()=>Buttons("登录").Count==1&&AccountButtons().Count==0,20),"SIGNOUT_NOT_OBSERVED");
         LoggedOut=true;Receipt["authenticatedLogout"]=true;Event("SIGNED_OUT_UI");
     }

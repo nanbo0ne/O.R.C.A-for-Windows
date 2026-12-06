@@ -101,5 +101,15 @@ class Security(unittest.TestCase):
         self.assertIn("if($context.stage -in @('login','agent','contract'))",start)
         self.assertIn('AddHours(1)',start)
         self.assertIn('catalog-cert-thumbprint.txt',(ROOT/'cleanup.ps1').read_text())
+    def test_real_forwarding_blocked_until_exact_transport(self):
+        code=(ROOT/'OwnedBrowser.cs').read_text()
+        self.assertIn('throw new InvalidOperationException("EXACT_LOCAL_QUOTE_TRANSPORT_NOT_ATTACHED")',code)
+        self.assertLess(code.index('EXACT_LOCAL_QUOTE_TRANSPORT_NOT_ATTACHED'),code.index('Guard.Reserve'))
+    def test_user_marker_and_tool_return_are_not_auxiliary(self):
+        code=(ROOT/'SyntheticExchange.cs').read_text(encoding='utf-8')
+        self.assertIn('Get(m,"role")=="user"&&Get(m,"content")==Prompt',code)
+        self.assertIn('Get(returned[0],"tool_call_id")!=CallId',code)
+        self.assertIn('ACTUAL_FILE_CONTENT_MISSING',code)
+        self.assertIn('Bodies.Count>=2',code)
 
 if __name__=='__main__':unittest.main()
