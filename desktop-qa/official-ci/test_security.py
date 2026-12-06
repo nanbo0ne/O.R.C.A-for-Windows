@@ -90,7 +90,7 @@ class Security(unittest.TestCase):
         self.assertIn('!headers.ContainsKey("Transfer-Encoding")',code)
         self.assertNotIn('ServerCertificateValidationCallback',code)
         start=(ROOT/'start.ps1').read_text()
-        self.assertIn("if($context.stage -eq 'login')",start)
+        self.assertIn("if($context.stage -in @('login','agent'))",start)
         self.assertIn('AddHours(1)',start)
         self.assertIn('catalog-cert-thumbprint.txt',(ROOT/'cleanup.ps1').read_text())
 
