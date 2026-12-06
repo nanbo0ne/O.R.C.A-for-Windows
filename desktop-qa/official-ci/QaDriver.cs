@@ -234,7 +234,11 @@ class QaDriver {
             mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(300);
             foreground=GetForegroundWindow()==handle;
             form.Invoke((Action)(()=>focused=box.Focused));
-            if(foreground&&focused){Type("QA\u4e2d\u6587");Thread.Sleep(400);form.Invoke((Action)(()=>typed=box.Text=="QA\u4e2d\u6587"));}
+            for(int attempt=0;attempt<3&&!typed;attempt++){
+                form.Invoke((Action)(()=>{form.Activate();box.Focus();}));SetForegroundWindow(handle);Thread.Sleep(400);
+                foreground=GetForegroundWindow()==handle;form.Invoke((Action)(()=>focused=box.Focused));
+                if(foreground&&focused){Key(0x11,false);Press(0x41);Key(0x11,true);Type("QA\u4e2d\u6587");Thread.Sleep(600);form.Invoke((Action)(()=>typed=box.Text=="QA\u4e2d\u6587"));}
+            }
             Save(Path.Combine(Pub,"preflight.json"),new {interactive=true,session=Process.GetCurrentProcess().SessionId,
                 visibleWindow=true,foreground=foreground,textboxFocused=focused,unicodeInput=typed,passwordsPresent=false});
             Require(typed,"VISIBLE_INPUT_PROBE_FAILED");
