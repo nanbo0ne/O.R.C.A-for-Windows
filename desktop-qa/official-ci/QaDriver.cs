@@ -56,6 +56,7 @@ class QaDriver {
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f,uint x,uint y,uint d,UIntPtr e);
     [DllImport("user32.dll")] static extern uint SendInput(uint n,INPUT[] i,int size);
@@ -169,16 +170,37 @@ class QaDriver {
         Require(Process.GetProcessesByName("Orca").Length==0,"EXISTING_ORCA");
         foreach(var p in Process.GetProcessesByName("msedge"))InitialEdges.Add(p.Id);
         Require(InitialEdges.Count==0,"EXISTING_EDGE");
-        // Self-contained harmless native window: confirms visible window, screen pixels,
-        // mouse and Unicode SendInput before any login challenge is created.
-        using(var form=new System.Windows.Forms.Form())using(var box=new System.Windows.Forms.TextBox()){
-            form.Text="ORCA_QA_INTERACTIVE_PROBE";form.Width=360;form.Height=180;form.StartPosition=System.Windows.Forms.FormStartPosition.CenterScreen;
-            box.Left=30;box.Top=30;box.Width=260;form.Controls.Add(box);form.Show();System.Windows.Forms.Application.DoEvents();
-            var p=box.PointToScreen(new Point(20,10));SetForegroundWindow(form.Handle);SetCursorPos(p.X,p.Y);mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);
-            Type("QA\u4e2d\u6587");System.Windows.Forms.Application.DoEvents();Thread.Sleep(300);System.Windows.Forms.Application.DoEvents();Require(box.Text=="QA\u4e2d\u6587","VISIBLE_INPUT_PROBE_FAILED");
-            using(var image=new Bitmap(80,40))using(var g=Graphics.FromImage(image)){g.CopyFromScreen(form.Left,form.Top,0,0,image.Size);Require(image.GetPixel(5,5).ToArgb()!=image.GetPixel(70,35).ToArgb(),"BLANK_SCREEN_PROBE");}
-            form.Close();
-        }
+        // Pump the window on its own STA thread. Input stays real SendInput;
+        // no text setter or synthetic control event can make this test pass.
+        System.Windows.Forms.Form form=null;System.Windows.Forms.TextBox box=null;
+        var ready=new ManualResetEvent(false);
+        var ui=new Thread(()=>{
+            form=new System.Windows.Forms.Form();box=new System.Windows.Forms.TextBox();
+            form.Text="ORCA_QA_INTERACTIVE_PROBE";form.Width=360;form.Height=180;form.TopMost=true;
+            form.StartPosition=System.Windows.Forms.FormStartPosition.CenterScreen;
+            box.Left=30;box.Top=30;box.Width=260;form.Controls.Add(box);
+            form.Shown+=(sender,args)=>ready.Set();
+            System.Windows.Forms.Application.Run(form);form.Dispose();
+        });
+        ui.SetApartmentState(ApartmentState.STA);ui.IsBackground=true;ui.Start();
+        Require(ready.WaitOne(10000),"PROBE_WINDOW_TIMEOUT");
+        bool foreground=false,focused=false,typed=false;Point point=Point.Empty;IntPtr handle=IntPtr.Zero;
+        try{
+            form.Invoke((Action)(()=>{handle=form.Handle;point=box.PointToScreen(new Point(20,10));}));
+            SetForegroundWindow(handle);Thread.Sleep(300);SetCursorPos(point.X,point.Y);
+            mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(300);
+            foreground=GetForegroundWindow()==handle;
+            form.Invoke((Action)(()=>focused=box.Focused));
+            if(foreground&&focused){Type("QA\u4e2d\u6587");Thread.Sleep(400);form.Invoke((Action)(()=>typed=box.Text=="QA\u4e2d\u6587"));}
+            Save(Path.Combine(Pub,"preflight.json"),new {interactive=true,session=Process.GetCurrentProcess().SessionId,
+                visibleWindow=true,foreground=foreground,textboxFocused=focused,unicodeInput=typed,passwordsPresent=false});
+            Require(typed,"VISIBLE_INPUT_PROBE_FAILED");
+            using(var image=new Bitmap(160,80))using(var g=Graphics.FromImage(image)){
+                g.CopyFromScreen(point.X-20,point.Y-10,0,0,image.Size);
+                var colors=new HashSet<int>();for(int x=0;x<160;x+=8)for(int y=0;y<80;y+=8)colors.Add(image.GetPixel(x,y).ToArgb());
+                Require(colors.Count>1,"BLANK_SCREEN_PROBE");
+            }
+        }finally{form.BeginInvoke((Action)(()=>form.Close()));ui.Join(3000);ready.Dispose();}
         Save(Path.Combine(Pub,"preflight.json"),new {interactive=true,session=Process.GetCurrentProcess().SessionId,visibleWindow=true,mouseAndUnicodeInput=true,screenNonblank=true,passwordsPresent=false});
     }
     static string VerifyBrowser(){
