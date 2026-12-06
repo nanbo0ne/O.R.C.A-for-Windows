@@ -347,7 +347,8 @@ class QaDriver {
     static void SignOut(){
         if(!LoggedIn)return;
         Enter("SIGNOUT_ACCOUNT_MENU");
-        AccountButton();Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
+        if(Buttons("仅退出此设备").Count==0)AccountButton();
+        Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
         Enter("SIGNOUT_CONFIRMATION");
         Require(Until(()=>Text(Window()).Contains("确认仅退出此设备？"),10),"SIGNOUT_CONFIRM");
         var b=Buttons("仅退出此设备");Require(b.Count==2,"SIGNOUT_BUTTON");
