@@ -27,6 +27,43 @@ class BrokerGate : IDisposable {
     static byte[] Bytes(string s){return Encoding.UTF8.GetBytes(s);}
     static string Sha(byte[] raw){using(var h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(raw)).Replace("-","").ToLowerInvariant();}
     static string S(Dictionary<string,object> d,string k){return Convert.ToString(d[k]);}
+    static long TokenCount(object value){Need(value is int||value is long,"BROKER_TOKEN_NOT_INTEGER");long n=Convert.ToInt64(value);Need(n>=0,"BROKER_TOKEN_NEGATIVE");return n;}
+    public static Dictionary<string,object> ReturnProof(int status,string requestId,byte[] raw){
+        // Called only after the owned HTTP callback has read EOF and disposed
+        // response/body. Project metadata only, never content or tool arguments.
+        bool done=false;string finish=null,model=null;long input=-1,output=-1,cache=-1;
+        var j=new JavaScriptSerializer {MaxJsonLength=2097152};
+        foreach(string line in new UTF8Encoding(false,true).GetString(raw).Split('\n')){
+            string text=line.Trim();if(text.Length==0)continue;
+            Need(text.StartsWith("data:",StringComparison.Ordinal)&&!done,"BROKER_SSE_INVALID");
+            text=text.Substring(5).Trim();if(text=="[DONE]"){done=true;continue;}
+            var e=j.Deserialize<Dictionary<string,object>>(text);Need(!e.ContainsKey("error"),"BROKER_RESPONSE_ERROR");
+            object v;if(e.TryGetValue("model",out v)){
+                string m=Convert.ToString(v);Need(model==null||model==m,"BROKER_RESPONSE_MODEL_CHANGED");model=m;
+            }
+            if(e.TryGetValue("choices",out v))foreach(var choice in ((System.Collections.IEnumerable)v).Cast<Dictionary<string,object>>()){
+                object f;if(choice.TryGetValue("finish_reason",out f)&&f!=null){
+                    string current=Convert.ToString(f);Need(finish==null||finish==current,"BROKER_RESPONSE_FINISH_CHANGED");finish=current;
+                }
+            }
+            if(e.TryGetValue("usage",out v)&&v is Dictionary<string,object>){
+                var u=(Dictionary<string,object>)v;
+                Need(u.ContainsKey("prompt_tokens")&&u.ContainsKey("completion_tokens"),"BROKER_RESPONSE_USAGE_MISSING");
+                long nextInput=TokenCount(u["prompt_tokens"]),nextOutput=TokenCount(u["completion_tokens"]);
+                Need(nextInput>=0&&nextOutput>=0&&(input<0||input==nextInput&&output==nextOutput),"BROKER_RESPONSE_USAGE_CHANGED");
+                input=nextInput;output=nextOutput;
+                object details;if(u.TryGetValue("prompt_tokens_details",out details)&&details is Dictionary<string,object>){
+                    var d=(Dictionary<string,object>)details;object cached;
+                    if(d.TryGetValue("cached_tokens",out cached)){
+                        long nextCache=TokenCount(cached);Need(cache<0||cache==nextCache,"BROKER_CACHE_CHANGED");cache=nextCache;
+                    }
+                }
+            }
+        }
+        Need(done&&(finish=="tool_calls"||finish=="stop")&&input>=0&&output>=0&&cache>=0&&cache<=input&&model=="lens-main","BROKER_COMPLETE_RETURN_UNPROVEN");
+        return new Dictionary<string,object>{{"method","owned-http-eof-close-sse-v1"},{"status",status},{"request_id",requestId},
+            {"response_sha256",Sha(raw)},{"completion",new {done=true,finish_reason=finish,model=model,input=input,output=output,cacheRead=cache}}};
+    }
     static void Need(bool value,string code){if(!value)throw new InvalidOperationException(code);}
     string Canonical(object value){
         var map=value as Dictionary<string,object>;
@@ -103,9 +140,10 @@ class BrokerGate : IDisposable {
             SendBefore=expires;
             var response=send(wire,S(permit,"idempotency"));
             Need(response.Item2==S(permit,"request_id"),"BROKER_RESPONSE_ID");
+            object transport=Offline?null:ReturnProof(response.Item1,response.Item2,response.Item3);
             context=new Dictionary<string,object>(Context);context["stage"]="broker-result";context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;
             Publish("result-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,wire_sha256=Sha(wire),status=response.Item1,
-                request_id=response.Item2,response_sha256=Sha(response.Item3),offline=Offline},context));
+                request_id=response.Item2,response_sha256=Sha(response.Item3),offline=Offline,transport=transport},context));
             var settled=Open(Wait("broker-settled",180),"broker-settled");
             Need(Convert.ToBoolean(settled["offline"])==Offline,"BROKER_SETTLEMENT_MODE");
             Need(S(settled,"offer")==offer&&Convert.ToInt32(settled["ordinal"])==ordinal&&S(settled,"wire_sha256")==Sha(wire)&&
@@ -118,6 +156,11 @@ class BrokerGate : IDisposable {
     }
     public void Dispose(){stopped=true;receiver.Dispose();}
     public static int SelfTest(){
+        string terminal="data: {\"model\":\"lens-main\",\"choices\":[{\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":2731,\"completion_tokens\":47,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n";
+        ReturnProof(200,"request:synthetic",Bytes(terminal));
+        foreach(string broken in new[]{terminal.Replace("[DONE]","{}"),terminal.Replace("tool_calls","length"),terminal.Replace("cached_tokens","unknown"),terminal.Replace("lens-main","other"),terminal.Replace(":2731",":2731.1")}){
+            try{ReturnProof(200,"request:synthetic",Bytes(broken));return 73;}catch(InvalidOperationException){}
+        }
         foreach(string failure in new[]{"none","identity","hash","history","mode","expired","overbudget"})using(var gate=new BrokerGate()){
             var j=new JavaScriptSerializer();string original="{\"model\":\"lens-main\",\"messages\":[{\"role\":\"user\",\"content\":\"synthetic\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]}";
             gate.Context=new Dictionary<string,object>{{"repo","test/qa"},{"run_id","123456"},{"attempt","1"},{"version","3.0.20"},{"challenge",new string('a',64)}};

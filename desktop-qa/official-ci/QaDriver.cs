@@ -679,7 +679,8 @@ class QaDriver {
             var labels=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&(Name(e).Contains("Qwen")||Name(e).Contains("Chimera")||Name(e).Contains("本地")))
                 .Select(Name).Where(n=>n.Length<180&&!n.Contains("\n")).Distinct().Take(12).ToArray();
             Save(Path.Combine(Pub,"ready.json"),new {run_id=Run,attempt=Attempt,version=Version,approvedAccountMatched=true,signedIn=true,
-                defaultBrowserObserved=true,origin="https://login.aichat.diy/desktop",catalogObserved=true,modelLabelCandidates=labels,modelPromptSent=false});
+                defaultBrowserObserved=true,origin="https://login.aichat.diy/desktop",catalogObserved=true,modelLabelCandidates=labels,modelPromptSent=false,
+                brokerReturnProof="owned-http-eof-close-sse-v1"});
             if(S(C,"stage")=="broker"){
                 SetupBroker(false);
                 // This control is identity/model only. It is not a send permit.
