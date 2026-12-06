@@ -60,6 +60,9 @@ class QaDriver {
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a,uint b,bool attach);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int command);
     [StructLayout(LayoutKind.Sequential)] struct RECT {public int left,top,right,bottom;}
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out RECT rect);
@@ -85,7 +88,10 @@ class QaDriver {
     static List<AutomationElement> AccountButtons(){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&e.Current.IsEnabled&&!e.Current.IsOffscreen&&Sha(Bytes(Challenge+"\0"+Name(e)))==AccountUiHash).ToList();}
     static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");Click(matches[0],App.MainWindowHandle);}
     static void Click(AutomationElement e,IntPtr window){
-        SetForegroundWindow(window);Thread.Sleep(150);var r=e.Current.BoundingRectangle;
+        ShowWindow(window,5);uint pid;uint foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
+        bool attached=foregroundThread!=0&&foregroundThread!=current&&AttachThreadInput(current,foregroundThread,true);
+        try{SetForegroundWindow(window);}finally{if(attached)AttachThreadInput(current,foregroundThread,false);}
+        Thread.Sleep(200);Require(GetForegroundWindow()==window,"TARGET_FOREGROUND_REFUSED");var r=e.Current.BoundingRectangle;
         Require(!r.IsEmpty&&r.Width>0&&r.Height>0,"ELEMENT_NO_BOUNDS");
         SetCursorPos((int)(r.Left+r.Width/2),(int)(r.Top+r.Height/2));
         mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(350);
@@ -382,7 +388,10 @@ class QaDriver {
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
             PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
-            Button("登录");string url=VerifyBrowser();
+            Button("登录");
+            Require(Until(()=>Text(Window()).Contains("等待授权")||Text(Window()).Contains("登录网络不可用")||Text(Window()).Contains("登录服务响应异常"),35),"LOGIN_CLICK_NO_STATE_CHANGE");
+            Require(!Text(Window()).Contains("登录网络不可用")&&!Text(Window()).Contains("登录服务响应异常"),"LOGIN_START_FAILED");
+            string url=VerifyBrowser();
             Require(Until(()=>Text(Window()).Contains("等待授权"),20),"DEVICE_UI_MISSING");
             var codes=Elements(Window()).Select(Name).Where(n=>Regex.IsMatch(n,"^[A-Z2-9]{4}-[A-Z2-9]{4}$")).Distinct().ToList();
             Require(codes.Count==1&&url=="https://login.aichat.diy/desktop?code="+codes[0],"CODE_URL_MISMATCH");
