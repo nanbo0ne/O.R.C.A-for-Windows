@@ -438,9 +438,10 @@ class QaDriver {
         var add=Elements(Window()).FirstOrDefault(e=>e.Current.ControlType==ControlType.Button&&Name(e)=="添加供应商");
         if(add!=null&&add.Current.IsOffscreen){object scroll;if(add.TryGetCurrentPattern(ScrollItemPattern.Pattern,out scroll))((ScrollItemPattern)scroll).ScrollIntoView();Thread.Sleep(300);}
         Require(Buttons("添加供应商").Count==1,"LEGACY_EMPTY_KEY_ADD_DISABLED");
-        Button("添加供应商");
+        Enter("LEGACY_CONFIRM_EMPTY_KEY");FocusPress(Buttons("添加供应商")[0]);
         Require(Until(()=>Buttons("添加供应商").Count==0,10),"LEGACY_ADD_NOT_COMPLETED");
         Receipt["legacyEmptyKeyUiAdded"]=true;
+        Enter("LEGACY_EMPTY_KEY_ADDED");
         Press(0x1b);Thread.Sleep(400);
     }
     static void Agent(){
