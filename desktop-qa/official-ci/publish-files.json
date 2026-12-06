@@ -1,0 +1,14 @@
+[
+  ".github/workflows/official-windows-ui-qa.yml",
+  "desktop-qa/official-ci/.gitignore",
+  "desktop-qa/official-ci/PUBLIC.md",
+  "desktop-qa/official-ci/QaDriver.cs",
+  "desktop-qa/official-ci/bridge_crypto.py",
+  "desktop-qa/official-ci/cleanup.ps1",
+  "desktop-qa/official-ci/resolve-context.ps1",
+  "desktop-qa/official-ci/start.ps1",
+  "desktop-qa/official-ci/test-context.ps1",
+  "desktop-qa/official-ci/test_security.py",
+  "desktop-qa/official-ci/test_publication.py",
+  "desktop-qa/official-ci/publish-files.json"
+]

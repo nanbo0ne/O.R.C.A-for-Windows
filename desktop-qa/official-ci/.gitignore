@@ -1,0 +1,11 @@
+private/
+local-evidence/
+*.exe
+__pycache__/
+/host.py
+/README.md
+/verify_local.py
+/local-verification.json
+/publication-audit.json
+/.local-only/
+/*config*.json

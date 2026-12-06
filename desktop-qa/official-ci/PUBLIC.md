@@ -1,0 +1,60 @@
+# Official binary Windows UI preflight
+
+This QA harness downloads pinned public release ZIPs. It does not build or patch
+the product. A push to `codex/official-windows-ui-qa` runs only version3.0.20
+preflight: native window/input/screen checks and Chinese startup UI, no device
+authorization and no model prompt. Other branches do not trigger this workflow.
+
+Manual dispatch supports `preflight`, `login`, and `agent`. Start with preflight.
+A hosted runner without an interactive input desktop reports a failure instead
+of substituting headless browser or DOM actions. Installation success alone is
+not UI evidence. No current hosted UI result is asserted by this source package.
+
+Push defaults are enforced twice: workflow expressions and `resolve-context.ps1`.
+The latter uses QA_RUN_ID with GITHUB_RUN_ID fallback; absent/malformed run IDs,
+unsupported events and push branches are refused. Manual login/agent stages
+require an ephemeral RSA public key; private keys and account configuration stay
+with the local operator, outside this publishable file set.
+
+## Manual-stage protocol
+
+The real EXE login button starts a new device request and its normal default
+browser action. The driver observes the expected HTTPS origin and matching
+one-time code in the EXE/browser. It never types a password. It uploads only an
+authenticated encrypted challenge; no unencrypted code, cookie or token.
+
+The local operator decrypts and approves through their existing authorized
+account workflow. A signed `identity` control carries only a challenge-salted
+hash of the approved account's expected UI label. CI compares it to visible
+account elements without writing the label or user ID to receipts.
+
+`agent` additionally waits for a signed `go` bound to repository, run ID,
+attempt, version, challenge and expiry. The signal specifies the observed model
+label, generation and operator-approved budget. One synthetic file task is sent;
+read_file must be explicitly approved once, its output checked, and the final
+product matched. A signed `settled` control conveys only numeric reconciled
+results. The UI then signs out. These controls do not constitute a server-side
+spend limit. No retrying model request or automatic model change is implemented.
+
+The default Edge page observation, external device approval, Agent outcome,
+settlement and logout are separate evidence fields. External approval does not
+prove a human submitted the browser's login form.
+
+## Public artifacts
+
+Only explicit files under the run's public receipt directory and an encrypted
+challenge are uploaded. No raw UI, screenshots, chat text, profiles, credentials,
+private host instructions or local filesystem paths belong in public artifacts.
+Challenge retention is one day. Private runtime files are deleted during cleanup;
+forced runner cancellation additionally relies on disposal of the hosted VM.
+
+Local tests are offline and synthetic, not product login or inference evidence:
+
+```powershell
+python -m unittest discover -s desktop-qa/official-ci -p 'test_*.py' -v
+pwsh -NoProfile -File desktop-qa/official-ci/test-context.ps1
+```
+
+`publish-files.json` is the exact review/staging allowlist. Internal host tooling,
+operator documentation, generated binaries and local verification records are
+intentionally ignored and must not be included by broad directory staging.

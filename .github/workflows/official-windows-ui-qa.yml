@@ -1,0 +1,202 @@
+name: Official Windows UI QA
+run-name: Official UI QA ${{ github.event_name == 'push' && 'preflight' || inputs.stage }} ${{ inputs.version || '3.0.20' }}
+
+on:
+  push:
+    branches: [codex/official-windows-ui-qa]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [run, signal]
+        default: run
+      version:
+        type: choice
+        options: ['3.0.20', '3.0.19']
+        default: '3.0.20'
+      public_key:
+        description: 'Base64 UTF-8 JSON {n,e}, one-use RSA public key only'
+        type: string
+      target_run:
+        description: 'signal only: target numeric workflow run id'
+        type: string
+      signal_name:
+        description: 'signal only: identity, go, stop, or settled'
+        type: choice
+        options: [identity, go, stop, settled]
+        default: stop
+      signed_signal:
+        description: 'signal only: base64 signed public control, never username/code/token'
+        type: string
+      stage:
+        description: 'preflight has no login network; login stops before model; agent requires signed go'
+        type: choice
+        options: [preflight, login, agent]
+        default: preflight
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: official-windows-qa-${{ inputs.mode }}-${{ inputs.target_run || github.run_id }}-${{ inputs.signal_name }}
+  cancel-in-progress: false
+
+jobs:
+  signal:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'signal'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate public signal envelope only
+        env:
+          SIGNAL: ${{ inputs.signed_signal }}
+          TARGET: ${{ inputs.target_run }}
+          KIND: ${{ inputs.signal_name }}
+        run: |
+          python3 - <<'PY'
+          import base64,json,os,pathlib,re
+          assert re.fullmatch(r'[0-9]{5,20}',os.environ['TARGET'])
+          assert os.environ['KIND'] in ('identity','go','stop','settled')
+          raw=base64.b64decode(os.environ['SIGNAL'],validate=True)
+          assert len(raw)<8192
+          v=json.loads(raw)
+          assert set(v)=={'payload','signature'}
+          p=json.loads(base64.b64decode(v['payload'],validate=True))
+          assert p['run_id']==os.environ['TARGET'] and p['kind']==os.environ['KIND']
+          common={'repo','run_id','attempt','version','challenge','kind','expires','nonce'}
+          extra={'identity':{'account_ui_hash'},'go':{'generation','max_micros','account_ui_hash','model','model_label'},'stop':set(),'settled':{'settlement'}}[p['kind']]
+          assert set(p)==common|extra
+          assert re.fullmatch(r'[a-f0-9]{64}',p['challenge'])
+          if 'account_ui_hash' in p: assert re.fullmatch(r'[a-f0-9]{64}',p['account_ui_hash'])
+          if p['kind']=='settled':
+            assert set(p['settlement'])=={'balanced','held','generation','charged_micros','max_micros','request_count'}
+            assert all(type(x) in (bool,int) for x in p['settlement'].values())
+          pathlib.Path('control').mkdir()
+          pathlib.Path('control/signal.json').write_bytes(raw)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-control-${{ inputs.target_run }}-${{ inputs.signal_name }}-${{ github.run_id }}
+          path: control/signal.json
+          retention-days: 1
+          if-no-files-found: error
+
+  windows:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/codex/official-windows-ui-qa') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'run')
+    runs-on: windows-2025
+    timeout-minutes: 28
+    env:
+      QA_VERSION: ${{ github.event_name == 'push' && '3.0.20' || inputs.version || '3.0.20' }}
+      QA_STAGE: ${{ github.event_name == 'push' && 'preflight' || inputs.stage || 'preflight' }}
+      QA_PUBLIC_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.public_key || '' }}
+      QA_EVENT_NAME: ${{ github.event_name }}
+      QA_REF: ${{ github.ref }}
+      QA_RUN_ID: ${{ github.run_id }}
+      QA_ATTEMPT: ${{ github.run_attempt }}
+      QA_REPOSITORY: ${{ github.repository }}
+      QA_CONTROL_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Public test dependency
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check cryptography==46.0.3 PyYAML==6.0.3
+      - name: Offline security tests
+        shell: pwsh
+        run: python -m unittest discover -s desktop-qa/official-ci -p 'test_*.py' -v
+      - name: Push and dispatch context tests
+        shell: pwsh
+        run: ./desktop-qa/official-ci/test-context.ps1
+      - name: Prepare fixed release and launch interactive probe
+        shell: pwsh
+        run: ./desktop-qa/official-ci/start.ps1
+      - name: Await safe preflight or encrypted handoff
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'orca-official-ci'
+          $end=(Get-Date).AddMinutes(4)
+          while((Get-Date) -lt $end){
+            if(Test-Path "$root/public/done.json"){break}
+            if(Test-Path "$root/handoff/challenge.json"){break}
+            Start-Sleep -Seconds 1
+          }
+          if(!(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){throw 'No bounded UI handoff'}
+      - name: Upload encrypted challenge only
+        if: env.QA_STAGE != 'preflight'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-challenge-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/orca-official-ci/handoff/challenge.json
+          retention-days: 1
+          if-no-files-found: warn
+      - name: Await bounded UI completion
+        if: env.QA_STAGE == 'preflight'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'orca-official-ci'
+          $end=(Get-Date).AddMinutes(20)
+          while((Get-Date) -lt $end -and !(Test-Path "$root/public/done.json")){Start-Sleep -Seconds 2}
+          if(!(Test-Path "$root/public/done.json")){throw 'UI job timed out; cleanup will stop the owned job'}
+          $r=Get-Content -Raw "$root/public/done.json" | ConvertFrom-Json
+          if($r.status -ne 'PASS'){throw "QA ended without pass: $($r.code)"}
+      - name: Await login result without model requests
+        if: env.QA_STAGE != 'preflight'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'orca-official-ci'
+          $end=(Get-Date).AddMinutes(4)
+          while((Get-Date) -lt $end -and !(Test-Path "$root/public/ready.json") -and !(Test-Path "$root/public/done.json")){Start-Sleep -Seconds 1}
+          if(!(Test-Path "$root/public/ready.json") -and !(Test-Path "$root/public/done.json")){throw 'Login receipt timed out'}
+      - uses: actions/upload-artifact@v4
+        if: env.QA_STAGE != 'preflight'
+        with:
+          name: qa-ready-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/orca-official-ci/public/ready.json
+          retention-days: 1
+          if-no-files-found: warn
+      - name: Await product result
+        if: env.QA_STAGE == 'agent'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'orca-official-ci'
+          $end=(Get-Date).AddMinutes(10)
+          while((Get-Date) -lt $end -and !(Test-Path "$root/public/product.json") -and !(Test-Path "$root/public/done.json")){Start-Sleep -Seconds 1}
+          if(!(Test-Path "$root/public/product.json") -and !(Test-Path "$root/public/done.json")){throw 'Product receipt timed out'}
+      - uses: actions/upload-artifact@v4
+        if: env.QA_STAGE == 'agent'
+        with:
+          name: qa-product-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/orca-official-ci/public/product.json
+          retention-days: 1
+          if-no-files-found: warn
+      - name: Await settlement and logout
+        if: env.QA_STAGE != 'preflight'
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'orca-official-ci'
+          $end=(Get-Date).AddMinutes(4)
+          while((Get-Date) -lt $end -and !(Test-Path "$root/public/done.json")){Start-Sleep -Seconds 1}
+          if(!(Test-Path "$root/public/done.json")){throw 'UI completion timeout'}
+          $r=Get-Content -Raw "$root/public/done.json" | ConvertFrom-Json
+          if($r.status -ne 'PASS'){throw "QA ended without pass: $($r.code)"}
+      - name: Cleanup exact owned harness
+        if: always()
+        shell: pwsh
+        run: ./desktop-qa/official-ci/cleanup.ps1
+      - name: Upload allowlisted redacted receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/orca-official-ci/public/preflight.json
+            ${{ runner.temp }}/orca-official-ci/public/identity.json
+            ${{ runner.temp }}/orca-official-ci/public/events.jsonl
+            ${{ runner.temp }}/orca-official-ci/public/ready.json
+            ${{ runner.temp }}/orca-official-ci/public/product.json
+            ${{ runner.temp }}/orca-official-ci/public/done.json
+            ${{ runner.temp }}/orca-official-ci/public/cleanup.json
+          retention-days: 3
+          if-no-files-found: warn
