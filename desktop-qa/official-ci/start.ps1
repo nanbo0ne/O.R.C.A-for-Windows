@@ -40,7 +40,7 @@ $source=Join-Path $PSScriptRoot 'QaDriver.cs'
 $uiAutomation=Join-Path $wpf 'UIAutomationClient.dll'
 $uiTypes=Join-Path $wpf 'UIAutomationTypes.dll'
 $windowsBase=Join-Path $wpf 'WindowsBase.dll'
-$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') (Join-Path $PSScriptRoot 'ToolObservation.cs') (Join-Path $PSScriptRoot 'TrialGuard.cs') 2>&1
+$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') (Join-Path $PSScriptRoot 'ToolObservation.cs') (Join-Path $PSScriptRoot 'TrialGuard.cs') (Join-Path $PSScriptRoot 'SyntheticExchange.cs') 2>&1
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}

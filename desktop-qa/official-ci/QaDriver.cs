@@ -122,9 +122,11 @@ class QaDriver {
                 ShowWindow(App.MainWindowHandle,5);uint pid;uint previous=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
                 bool attached=previous!=0&&previous!=current&&AttachThreadInput(current,previous,true);
                 try{SetForegroundWindow(App.MainWindowHandle);}finally{if(attached)AttachThreadInput(current,previous,false);}
-                b[0].SetFocus();Thread.Sleep(150);Require(b[0].Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");
+                // Pointer activation does not depend on WebView exposing
+                // HasKeyboardFocus for a HTML button. Bounds and foreground
+                // are checked before sending one real mouse click.
+                Click(b[0],App.MainWindowHandle);return;
             }catch(ElementNotAvailableException){Thread.Sleep(200);continue;}
-            Press(0x20);Thread.Sleep(350);return;
         }
         throw new Exception("BUTTON_ELEMENT_STALE");
     }
@@ -151,7 +153,8 @@ class QaDriver {
         var old=PublicKey;PublicKey=LoadPublic(S(C,"publicKey"));
         try{
             var ctx=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","synthetic-body"},{"expires",Epoch()+600}};
-            Save(file,Encrypt("SYNTHETIC",B64(BrowserProbe.SyntheticCapturedBody),ctx));
+            var bodies=BrowserProbe.Exchange.Bodies.Select(b=>B64(b)).ToArray();
+            Save(file,Encrypt("SYNTHETIC",B64(Bytes(Json.Serialize(new {format="exact-bodies-base64-v1",bodies=bodies}))),ctx));
             Receipt["syntheticBodyEncryptedExport"]=true;
         }finally{PublicKey=old;}
     }
@@ -335,9 +338,53 @@ class QaDriver {
         AccountButton();Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
         Require(Until(()=>Text(Window()).Contains("确认仅退出此设备？"),10),"SIGNOUT_CONFIRM");
         var b=Buttons("仅退出此设备");Require(b.Count==2,"SIGNOUT_BUTTON");
-        FocusPress(b.OrderBy(e=>e.Current.BoundingRectangle.Top).Last());
+        Click(b.OrderBy(e=>e.Current.BoundingRectangle.Top).Last(),App.MainWindowHandle);
         Require(Until(()=>Buttons("登录").Count==1&&AccountButtons().Count==0,20),"SIGNOUT_NOT_OBSERVED");
         LoggedOut=true;Receipt["authenticatedLogout"]=true;Event("SIGNED_OUT_UI");
+    }
+    static void RunSyntheticExchange(){
+        var exchange=new SyntheticExchange(Hex(12),Hex(16),137);
+        BrowserProbe.Exchange=exchange;
+        Require(Text(Window()).Contains("需要批准"),"SYNTHETIC_APPROVAL_MODE");
+        File.WriteAllText(Path.Combine(Root,"workspace",exchange.FileName),"票据："+exchange.Nonce+"\n数量："+exchange.Quantity+"\n",new UTF8Encoding(false));
+        var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
+        Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");
+        Click(editors[0],App.MainWindowHandle);Type(exchange.Prompt);Press(0x0d);
+        Event("SYNTHETIC_MARKED_USER_SENT");
+        Require(Until(()=>ActiveToolApproval(),40),"SYNTHETIC_NO_TOOL_APPROVAL");
+        if(Buttons("详情").Count==1)Button("详情");
+        string scope=null;
+        foreach(var label in Elements(Window()).Where(e=>Name(e)=="read_file")){
+            var parent=label;
+            for(int i=0;i<6&&parent!=null;i++,parent=TreeWalker.ControlViewWalker.GetParent(parent)){
+                string text=Text(parent);
+                if(text.Contains("允许一次")&&!text.Contains("给 O.R.C.A.")){scope=text;break;}
+            }
+            if(scope!=null)break;
+        }
+        Require(scope!=null&&!Regex.IsMatch(scope,@"(?:\.\.[\\/]|powershell|cmd\.exe|https?://|bash|write_file|edit_file)",RegexOptions.IgnoreCase),"SYNTHETIC_UNSAFE_TOOL");
+        string full=Path.Combine(Root,"workspace",exchange.FileName);
+        Require(scope.Split('\n').Any(s=>s.Trim()==exchange.FileName||String.Equals(s.Trim(),full,StringComparison.OrdinalIgnoreCase)),"SYNTHETIC_PATH_NOT_EXACT");
+        var allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&e.Current.IsEnabled&&Name(e).EndsWith("允许一次")).ToList();
+        Require(allowed.Count==1,"SYNTHETIC_ALLOW_NOT_UNIQUE");
+        Click(allowed[0],App.MainWindowHandle);Event("SYNTHETIC_READ_FILE_ALLOWED");
+        Require(Until(()=>exchange.ToolReturnVerified,40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        Require(Until(()=>{
+            if(ActiveToolApproval())return false;
+            foreach(Match m in Regex.Matches(Text(Window()),@"\{[^{}]{0,1000}\}"))try{
+                var p=Obj(m.Value);if(p.Count==2&&S(p,"ticket")==exchange.Nonce&&Convert.ToInt32(p["quantity"])==exchange.Quantity)return true;
+            }catch{}
+            return false;
+        },30),"SYNTHETIC_FINAL_NOT_OBSERVED");
+        Receipt["syntheticFormalRequests"]=exchange.Bodies.Select(raw=>{
+            var p=Obj(Encoding.UTF8.GetString(raw));var messages=((System.Collections.IEnumerable)p["messages"]).Cast<Dictionary<string,object>>().ToList();
+            return new {sha256=Sha(raw),bytes=raw.Length,messageCount=messages.Count,toolCount=((System.Collections.IEnumerable)p["tools"]).Cast<object>().Count(),
+                systemBytes=messages.Where(x=>S(x,"role")=="system").Sum(x=>Bytes(S(x,"content")).Length),modelExecuted=false,notTokenCount=true};
+        }).ToArray();
+        Receipt["actualUserMarkerMatched"]=true;Receipt["syntheticToolReturnVerified"]=true;
+        Receipt["syntheticFinalCorrect"]=true;Receipt["syntheticApprovedCalls"]=1;
+        Receipt["auxiliaryRequestsDenied"]=exchange.AuxiliaryDenied;
+        Event("SYNTHETIC_EXCHANGE_VERIFIED");
     }
     static void Agent(){
         var go=WaitControl("go",240);Require(S(go,"account_ui_hash")==AccountUiHash&&S(go,"model")=="local-slot-main","GO_ACCOUNT_MODEL");
@@ -411,6 +458,7 @@ class QaDriver {
         Receipt["settlement"]=sr;Event("HOST_SETTLEMENT_VERIFIED");
     }
     static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--synthetic-exchange-test")return SyntheticExchange.SelfTest();
         if(args.Length==1&&args[0]=="--tool-observation-test")return ToolObservation.SelfTest();
         if(args.Length==1&&args[0]=="--trial-guard-test")return TrialGuard.SelfTest();
         if(args.Length==1&&args[0]=="--url-policy-test"){
@@ -491,23 +539,9 @@ class QaDriver {
                 if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
                 else {
                     Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;
-                    var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
-                    Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");SetForegroundWindow(App.MainWindowHandle);editors[0].SetFocus();Thread.Sleep(200);
-                    Type("Synthetic offline QA only. Read ticket.txt exactly once and return its integer. No network or writes.");
-                    // Composer Enter is the actual UI shortcut and avoids a
-                    // rerendered send button; no binding/DOM invocation.
-                    Press(0x0d);
-                    Require(Until(()=>BrowserProbe.SyntheticCapturedBody!=null,20),"SYNTHETIC_BODY_NOT_CAPTURED");
-                    var raw=BrowserProbe.SyntheticCapturedBody;var parsed=Obj(Encoding.UTF8.GetString(raw));
-                    var messages=((System.Collections.IEnumerable)parsed["messages"]).Cast<Dictionary<string,object>>().ToList();
-                    var tools=((System.Collections.IEnumerable)parsed["tools"]).Cast<object>().ToList();
-                    Receipt["syntheticFormalRequest"]=new {sha256=Sha(raw),bytes=raw.Length,messageCount=messages.Count,toolCount=tools.Count,
-                        systemBytes=messages.Where(x=>S(x,"role")=="system").Sum(x=>Bytes(S(x,"content")).Length),
-                        modelExecuted=false,source="unmodified formal EXE outbound body",notTokenCount=true};
-                    File.WriteAllBytes(Path.Combine(Root,"private","synthetic-formal-body.json"),raw);
+                    RunSyntheticExchange();
                     ExportSyntheticBody();
-                    Thread.Sleep(1500);
-                    try{SignOut();}catch{Receipt["syntheticLogoutVerified"]=false;}
+                    SignOut();Receipt["syntheticLogoutVerified"]=true;
                 }
                 status="PASS";code="SYNTHETIC_CONTRACT_ONLY";return 0;
             }
