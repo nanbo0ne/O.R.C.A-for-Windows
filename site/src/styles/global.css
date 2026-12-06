@@ -619,7 +619,9 @@ footer { background: var(--bg); border-top: 1px solid var(--line); margin-top: 0
   .wrap { padding: 0 24px; }
   .nav-links { display: none; }
   .lang-switch { margin-left: auto; }
-  .docs-layout { grid-template-columns: 1fr; gap: 36px; padding: 110px 24px 80px; }
+  .docs-layout { grid-template-columns: minmax(0, 1fr); gap: 36px; padding: 110px 24px 80px; }
+  .docs-main, .docs-side { min-width: 0; }
+  .docs-main pre { max-width: 100%; overflow-x: auto; }
   .docs-side { position: static; }
   .doc-cards { grid-template-columns: 1fr; }
   .divider { display: none; }
