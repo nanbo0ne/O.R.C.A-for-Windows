@@ -23,7 +23,7 @@ on:
       signal_name:
         description: 'signal only: identity, go, stop, or settled'
         type: choice
-        options: [identity, go, stop, settled]
+        options: [identity, go, stop, settled, broker-begin, broker-permit, broker-settled]
         default: stop
       signed_signal:
         description: 'signal only: base64 signed public control, never username/code/token'
@@ -31,7 +31,7 @@ on:
       stage:
         description: 'preflight: no login; browser: public challenge only; login/agent require external controls'
         type: choice
-        options: [preflight, browser, login, agent, contract, legacy-contract]
+        options: [preflight, browser, login, agent, contract, legacy-contract, broker, broker-contract]
         default: preflight
 
 permissions:
@@ -57,15 +57,16 @@ jobs:
           python3 - <<'PY'
           import base64,json,os,pathlib,re
           assert re.fullmatch(r'[0-9]{5,20}',os.environ['TARGET'])
-          assert os.environ['KIND'] in ('identity','go','stop','settled')
+          assert os.environ['KIND'] in ('identity','go','stop','settled','broker-begin','broker-permit','broker-settled')
           raw=base64.b64decode(os.environ['SIGNAL'],validate=True)
-          assert len(raw)<8192
+          assert len(raw)<131072
           v=json.loads(raw)
           assert set(v)=={'payload','signature'}
           p=json.loads(base64.b64decode(v['payload'],validate=True))
           assert p['run_id']==os.environ['TARGET'] and p['kind']==os.environ['KIND']
           common={'repo','run_id','attempt','version','challenge','kind','expires','nonce'}
-          extra={'identity':{'account_ui_hash'},'go':{'generation','max_micros','account_ui_hash','model','model_label','model_id','max_requests','max_output_tokens','context_length','not_after','input_rate','cache_rate','output_rate','multiplier','price_sha256','parent_window_sha256'},'stop':set(),'settled':{'settlement'}}[p['kind']]
+          extra={'identity':{'account_ui_hash'},'go':{'generation','max_micros','account_ui_hash','model','model_label','model_id','max_requests','max_output_tokens','context_length','not_after','input_rate','cache_rate','output_rate','multiplier','price_sha256','parent_window_sha256'},'stop':set(),'settled':{'settlement'},'broker-begin':{'account_ui_hash','model_label'},'broker-permit':{'encrypted'},'broker-settled':{'encrypted'}}[p['kind']]
+          if 'encrypted' in p: assert set(p['encrypted'])=={'context','iv','ciphertext','wrapped','mac'}
           assert set(p)==common|extra
           assert re.fullmatch(r'[a-f0-9]{64}',p['challenge'])
           if 'account_ui_hash' in p: assert re.fullmatch(r'[a-f0-9]{64}',p['account_ui_hash'])
@@ -110,11 +111,11 @@ jobs:
         shell: pwsh
         run: ./desktop-qa/official-ci/test-context.ps1
       - name: Prepare fixed release and launch interactive probe
-        if: env.QA_STAGE != 'login' && env.QA_STAGE != 'agent'
+        if: env.QA_STAGE != 'login' && env.QA_STAGE != 'agent' && env.QA_STAGE != 'broker' && env.QA_STAGE != 'broker-contract'
         shell: pwsh
         run: ./desktop-qa/official-ci/start.ps1
       - name: Own login process and upload encrypted handoff
-        if: env.QA_STAGE == 'login' || env.QA_STAGE == 'agent'
+        if: env.QA_STAGE == 'login' || env.QA_STAGE == 'agent' || env.QA_STAGE == 'broker' || env.QA_STAGE == 'broker-contract'
         uses: actions/github-script@v7
         with:
           script: |
@@ -141,8 +142,9 @@ jobs:
                 if(r.status!==0){child.kill(); throw new Error('ENCRYPTED_UPLOAD_FAILED');}
                 uploaded=true;
               }
-              for(const name of ['ready','product']){
-                const file=path.join(root,'public',name+'.json');
+              for(const name of ['ready','product','broker-identity','broker-request-1','broker-result-1','broker-request-2','broker-result-2','broker-request-3','broker-result-3']){
+                const encrypted=name.startsWith('broker-');
+                const file=path.join(root,encrypted?'handoff':'public',name+'.json');
                 if(fs.existsSync(file)&&!milestones.has(name)){
                   const action=path.join(path.dirname(process.env.RUNNER_WORKSPACE),'_actions','actions','upload-artifact','v4','dist','upload','index.js');
                   const r=cp.spawnSync(process.execPath,[action],{stdio:['ignore','inherit','inherit'],env:{...process.env,

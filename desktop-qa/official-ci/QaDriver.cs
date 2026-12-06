@@ -164,8 +164,11 @@ class QaDriver {
         var rsa=new RSACng();rsa.ImportParameters(new RSAParameters{Modulus=n,Exponent=e});return rsa;
     }
     static object Encrypt(string code,string url,Dictionary<string,object> context){
+        return EncryptValue(new {user_code=code,verify_url=url,challenge=Challenge,context=context},context);
+    }
+    static object EncryptValue(object value,Dictionary<string,object> context){
         var material=new byte[64];var iv=new byte[16];using(var rng=RandomNumberGenerator.Create()){rng.GetBytes(material);rng.GetBytes(iv);}
-        var plain=Bytes(Json.Serialize(new {user_code=code,verify_url=url,challenge=Challenge,context=context}));
+        var plain=Bytes(Json.Serialize(value));
         byte[] cipher;
         using(var aes=Aes.Create()){aes.Key=material.Take(32).ToArray();aes.IV=iv;aes.Mode=CipherMode.CBC;aes.Padding=PaddingMode.PKCS7;using(var t=aes.CreateEncryptor())cipher=t.TransformFinalBlock(plain,0,plain.Length);}
         var c=B64(Bytes(Json.Serialize(context)));var i=B64(iv);var ct=B64(cipher);byte[] mac;
@@ -209,7 +212,7 @@ class QaDriver {
             var id=S(artifact,"id");if(UsedSignals.Contains(id))continue;UsedSignals.Add(id);
             var zip=Get("https://api.github.com/repos/"+Repo+"/actions/artifacts/"+id+"/zip");
             using(var z=new ZipArchive(new MemoryStream(zip))){
-                if(z.Entries.Count!=1||z.Entries[0].FullName!="signal.json"||z.Entries[0].Length>8192)continue;
+                if(z.Entries.Count!=1||z.Entries[0].FullName!="signal.json"||z.Entries[0].Length>131072)continue;
                 string raw;using(var reader=new StreamReader(z.Entries[0].Open()))raw=reader.ReadToEnd();
                 var env=Obj(raw);var payload=Convert.FromBase64String(S(env,"payload"));var sig=Convert.FromBase64String(S(env,"signature"));
                 if(!PublicKey.VerifyData(payload,sig,HashAlgorithmName.SHA256,RSASignaturePadding.Pss))continue;
@@ -374,13 +377,14 @@ class QaDriver {
         var exchange=new SyntheticExchange(Hex(12),Hex(16),137);
         exchange.ToolPath=Path.Combine(Root,"workspace",exchange.FileName);
         BrowserProbe.Exchange=exchange;
+        if(BrowserProbe.Broker!=null)BrowserProbe.Broker.Prompt=exchange.Prompt;
         Require(Text(Window()).Contains("需要批准"),"SYNTHETIC_APPROVAL_MODE");
         File.WriteAllText(exchange.ToolPath,"票据："+exchange.Nonce+"\n数量："+exchange.Quantity+"\n",new UTF8Encoding(false));
         var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
         Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");
         Click(editors[0],App.MainWindowHandle);Type(exchange.Prompt);Press(0x0d);
         Event("SYNTHETIC_MARKED_USER_SENT");
-        Require(Until(()=>ActiveToolApproval(),40),"SYNTHETIC_NO_TOOL_APPROVAL");
+        Require(Until(()=>ActiveToolApproval(),BrowserProbe.Broker!=null?480:40),"SYNTHETIC_NO_TOOL_APPROVAL");
         if(Buttons("详情").Count==1)Button("详情");
         string scope=null;
         foreach(var label in Elements(Window()).Where(e=>Name(e)=="read_file")){
@@ -397,7 +401,7 @@ class QaDriver {
         var allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&e.Current.IsEnabled&&Name(e).EndsWith("允许一次")).ToList();
         Require(allowed.Count==1,"SYNTHETIC_ALLOW_NOT_UNIQUE");
         Click(allowed[0],App.MainWindowHandle);Event("SYNTHETIC_READ_FILE_ALLOWED");
-        Require(Until(()=>exchange.ToolReturnVerified||BrowserProbe.SyntheticFailure!=null,40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        Require(Until(()=>exchange.ToolReturnVerified||BrowserProbe.Broker!=null&&BrowserProbe.Broker.ToolReturn||BrowserProbe.SyntheticFailure!=null,BrowserProbe.Broker!=null?480:40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
         Require(BrowserProbe.SyntheticFailure==null,BrowserProbe.SyntheticFailure??"SYNTHETIC_UNKNOWN_FAILURE");
         Require(Until(()=>{
             if(ActiveToolApproval())return false;
@@ -415,6 +419,11 @@ class QaDriver {
         Receipt["syntheticFinalCorrect"]=true;Receipt["syntheticApprovedCalls"]=1;
         Receipt["auxiliaryRequestsDenied"]=exchange.AuxiliaryDenied;
         Event("SYNTHETIC_EXCHANGE_VERIFIED");
+    }
+    static void SetupBroker(bool offline){
+        BrowserProbe.Broker=new BrokerGate{Offline=offline,Context=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"challenge",Challenge}},
+            Encrypt=EncryptValue,Publish=(name,value)=>Save(Path.Combine(Root,"handoff","broker-"+name+".json"),value),
+            Wait=(kind,seconds)=>{var control=WaitControl(kind,seconds);return (Dictionary<string,object>)control["encrypted"];}};
     }
     static void AddLegacyEmptyKey(){
         Enter("LEGACY_EMPTY_KEY_UI");
@@ -562,8 +571,8 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
-            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"||S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract"){
-                BrowserProbe=new OwnedBrowser();BrowserProbe.SyntheticOnly=S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract";BrowserProbe.Start(Root);
+            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"||S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract"||S(C,"stage")=="broker"||S(C,"stage")=="broker-contract"){
+                BrowserProbe=new OwnedBrowser();BrowserProbe.SyntheticOnly=S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract"||S(C,"stage")=="broker-contract";BrowserProbe.Start(Root);
                 if(S(C,"stage")!="browser")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
                 Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
                 Event("NEUTRAL_EDGE_CDP_READY");
@@ -595,7 +604,7 @@ class QaDriver {
                 Require(Buttons("暂不配置，进入应用").Count==0,"LEGACY_ONBOARDING_REOPENED");
             }
             if(S(C,"stage")=="legacy-contract")AddLegacyEmptyKey();
-            if(!BrowserProbe.SyntheticOnly)PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
+            if(!BrowserProbe.SyntheticOnly||S(C,"stage")=="broker-contract")PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
             Button("登录");
             Require(Until(()=>Text(Window()).Contains("等待授权")||Text(Window()).Contains("登录网络不可用")||Text(Window()).Contains("登录服务响应异常"),35),"LOGIN_CLICK_NO_STATE_CHANGE");
             Require(!Text(Window()).Contains("登录网络不可用")&&!Text(Window()).Contains("登录服务响应异常"),"LOGIN_START_FAILED");
@@ -617,9 +626,15 @@ class QaDriver {
                 else if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
                 else {
                     Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;
+                    if(S(C,"stage")=="broker-contract"){
+                        SetupBroker(true);
+                        var ctx=new Dictionary<string,object>(BrowserProbe.Broker.Context);ctx["stage"]="broker-identity";ctx["expires"]=Epoch()+300;
+                        Save(Path.Combine(Root,"handoff","broker-identity.json"),EncryptValue(new {receiver_public=BrowserProbe.Broker.ReceiverPublic(),offline=true},ctx));
+                    }
                     RunSyntheticExchange();
                     ExportSyntheticBody();
-                    SignOut();Receipt["syntheticLogoutVerified"]=true;
+                    try{SignOut();Receipt["syntheticLogoutVerified"]=true;}catch{Receipt["syntheticLogoutVerified"]=false;if(S(C,"stage")!="broker-contract")throw;}
+                    if(BrowserProbe.Broker!=null){Receipt["brokerSettledRounds"]=BrowserProbe.Broker.Settled;Require(BrowserProbe.Broker.Settled==2,"BROKER_ROUNDS_NOT_SETTLED");}
                 }
                 status="PASS";code="SYNTHETIC_CONTRACT_ONLY";return 0;
             }
@@ -652,6 +667,17 @@ class QaDriver {
                 .Select(Name).Where(n=>n.Length<180&&!n.Contains("\n")).Distinct().Take(12).ToArray();
             Save(Path.Combine(Pub,"ready.json"),new {run_id=Run,attempt=Attempt,version=Version,approvedAccountMatched=true,signedIn=true,
                 defaultBrowserObserved=true,origin="https://login.aichat.diy/desktop",catalogObserved=true,modelLabelCandidates=labels,modelPromptSent=false});
+            if(S(C,"stage")=="broker"){
+                SetupBroker(false);
+                // This control is identity/model only. It is not a send permit.
+                var begin=WaitControl("broker-begin",240);
+                Require(S(begin,"account_ui_hash")==AccountUiHash,"BROKER_ACCOUNT");
+                string label=S(begin,"model_label");
+                Require(Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Button&&Name(e)==label),"BROKER_SELECTED_MODEL");
+                RunSyntheticExchange();
+                Receipt["brokerSettledRounds"]=BrowserProbe.Broker.Settled;
+                Require(BrowserProbe.Broker.Settled>=2,"BROKER_REAL_ROUNDS_MISSING");
+            }
             if(S(C,"stage")=="agent")Agent();
             SignOut();status="PASS";code="REQUESTED_STAGE_COMPLETED";return 0;
         }catch(Exception ex){

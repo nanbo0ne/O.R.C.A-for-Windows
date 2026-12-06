@@ -40,14 +40,14 @@ $source=Join-Path $PSScriptRoot 'QaDriver.cs'
 $uiAutomation=Join-Path $wpf 'UIAutomationClient.dll'
 $uiTypes=Join-Path $wpf 'UIAutomationTypes.dll'
 $windowsBase=Join-Path $wpf 'WindowsBase.dll'
-$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') (Join-Path $PSScriptRoot 'ToolObservation.cs') (Join-Path $PSScriptRoot 'TrialGuard.cs') (Join-Path $PSScriptRoot 'SyntheticExchange.cs') 2>&1
+$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') (Join-Path $PSScriptRoot 'ToolObservation.cs') (Join-Path $PSScriptRoot 'TrialGuard.cs') (Join-Path $PSScriptRoot 'SyntheticExchange.cs') (Join-Path $PSScriptRoot 'BrokerGate.cs') 2>&1
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
-if($context.stage -in @('login','agent','contract','legacy-contract')){
+if($context.stage -in @('login','agent','contract','legacy-contract','broker','broker-contract')){
  if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable runner required for certificate'}
  Write-Output 'Preparing disposable catalog TLS identity'
- $dns=if($context.stage -in @('contract','legacy-contract')){@('router.aichat.diy','login.aichat.diy')}else{@('router.aichat.diy')}
+ $dns=if($context.stage -in @('contract','legacy-contract','broker-contract')){@('router.aichat.diy','login.aichat.diy')}else{@('router.aichat.diy')}
  $cert=New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
  $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
  [IO.File]::WriteAllBytes("$root/private/catalog.cer",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
@@ -72,7 +72,7 @@ if($context.stage -in @('preflight','browser','contract','legacy-contract')){
  }elseif(!(Test-Path "$root/public/done.json")){
   @{status='FAIL';code='DRIVER_EXIT_WITHOUT_RECEIPT';exitCode=$driver.ExitCode;stage=$context.stage;modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
  }
-}elseif($context.stage -in @('login','agent')){
+}elseif($context.stage -in @('login','agent','broker','broker-contract')){
  # Wait for the actual initialized UI before yielding to artifact upload.
  $end=(Get-Date).AddSeconds(160)
  while((Get-Date) -lt $end -and !(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){

@@ -98,7 +98,7 @@ class Security(unittest.TestCase):
         self.assertIn('!headers.ContainsKey("Transfer-Encoding")',code)
         self.assertNotIn('ServerCertificateValidationCallback',code)
         start=(ROOT/'start.ps1').read_text()
-        self.assertIn("if($context.stage -in @('login','agent','contract','legacy-contract'))",start)
+        self.assertIn("if($context.stage -in @('login','agent','contract','legacy-contract','broker','broker-contract'))",start)
         self.assertIn('AddHours(1)',start)
         self.assertIn('catalog-cert-thumbprint.txt',(ROOT/'cleanup.ps1').read_text())
     def test_real_forwarding_blocked_until_exact_transport(self):

@@ -28,6 +28,7 @@ class OwnedBrowser : IDisposable {
     public byte[] SyntheticCapturedBody;
     public SyntheticExchange Exchange;
     public string SyntheticFailure;
+    public BrokerGate Broker;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
     public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
@@ -56,7 +57,17 @@ class OwnedBrowser : IDisposable {
             }else if(first.Length==3&&first[0]=="POST"&&first[1]=="/v1/chat/completions"){
                 Interlocked.Increment(ref ModelPosts);
                 string scripted=null;
-                try{scripted=Exchange==null?null:Exchange.Reply(captured);}
+                try{
+                    if(Broker!=null){
+                        var reply=Broker.Forward(captured,"synthetic-only-not-a-real-key",(wire,idem)=>{
+                            var text=Exchange.Reply(wire);
+                            if(text==null)throw new InvalidOperationException("BROKER_SCRIPT_NOT_MATCHED");
+                            return Tuple.Create(200,idem,Encoding.UTF8.GetBytes(text));
+                        });
+                        scripted=Encoding.UTF8.GetString(reply);
+                    }else scripted=Exchange==null?null:Exchange.Reply(captured);
+                }
+                catch(ArgumentException){Interlocked.Increment(ref ModelDenied);}
                 catch(InvalidOperationException error){SyntheticFailure=error.Message;}
                 catch{SyntheticFailure="SYNTHETIC_PARSE_FAILURE";}
                 if(scripted!=null){SyntheticCapturedBody=captured;status=200;body=scripted;contentType="text/event-stream";}
@@ -75,16 +86,41 @@ class OwnedBrowser : IDisposable {
             while(bytes.Count<32768){int c=tls.ReadByte();if(c<0)return;bytes.Add((byte)c);int n=bytes.Count;
                 if(n>=4&&bytes[n-4]==13&&bytes[n-3]==10&&bytes[n-2]==13&&bytes[n-1]==10)break;}
             var lines=Encoding.ASCII.GetString(bytes.ToArray()).Split(new[]{"\r\n"},StringSplitOptions.None);
-            var first=lines[0].Split(' ');var headers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);bool valid=first.Length==3&&first[2]=="HTTP/1.1"&&(CatalogAllowed(first[0],first[1])||(AgentEnabled&&first[0]=="POST"&&first[1]=="/v1/chat/completions"));
+            var first=lines[0].Split(' ');var headers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);bool valid=first.Length==3&&first[2]=="HTTP/1.1"&&(CatalogAllowed(first[0],first[1])||((AgentEnabled||Broker!=null)&&first[0]=="POST"&&first[1]=="/v1/chat/completions"));
             foreach(var line in lines.Skip(1).Where(x=>x!="")){int i=line.IndexOf(':');if(i<=0||char.IsWhiteSpace(line[0])||headers.ContainsKey(line.Substring(0,Math.Max(0,i)))){valid=false;continue;}headers[line.Substring(0,i)]=line.Substring(i+1).Trim();}
             string host,auth,length;
             valid=valid&&headers.TryGetValue("Host",out host)&&host=="router.aichat.diy"&&
-                !headers.ContainsKey("Transfer-Encoding")&&(AgentEnabled||!headers.TryGetValue("Content-Length",out length)||length=="0")&&
+                !headers.ContainsKey("Transfer-Encoding")&&(AgentEnabled||Broker!=null||!headers.TryGetValue("Content-Length",out length)||length=="0")&&
                 headers.TryGetValue("Authorization",out auth)&&auth.StartsWith("Bearer ",StringComparison.Ordinal)&&auth.Length<4096;
             if(!valid){Interlocked.Increment(ref CatalogDenials);var deny=Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");tls.Write(deny,0,deny.Length);return;}
             var q=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy"+first[1]);q.Proxy=null;q.Method=first[0];q.AllowAutoRedirect=false;q.Timeout=180000;q.ReadWriteTimeout=180000;
             q.Headers["Authorization"]=headers["Authorization"];q.Accept="application/json";
             if(first[0]=="POST"){
+                if(Broker!=null){
+                    int size; if(!headers.TryGetValue("Content-Length",out length)||!Int32.TryParse(length,out size)||size<1||size>262144)throw new Exception("BROKER_BODY_BOUND");
+                    byte[] captured=new byte[size];int offset=0;
+                    while(offset<size){int n=tls.Read(captured,offset,size-offset);if(n==0)throw new Exception("BROKER_TRUNCATED");offset+=n;}
+                    var answer=Broker.Forward(captured,headers["Authorization"].Substring(7),(wire,idem)=>{
+                        var proof=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");proof.Proxy=null;proof.AllowAutoRedirect=false;proof.Timeout=8000;
+                        proof.Headers["Authorization"]=headers["Authorization"];
+                        using(var r=proof.GetResponse())using(var reader=new StreamReader(r.GetResponseStream())){
+                            var catalog=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
+                            string model=Convert.ToString(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(wire))["model"]);
+                            var rows=((System.Collections.IEnumerable)catalog["data"]).Cast<Dictionary<string,object>>().Where(row=>Convert.ToString(row["id"])==model).ToList();
+                            if(rows.Count!=1||!rows[0].ContainsKey("generation")||Convert.ToInt64(rows[0]["generation"])!=Broker.Generation)throw new InvalidOperationException("BROKER_DISPATCH_GENERATION_UNPROVEN");
+                        }
+                        q.Headers["Idempotency-Key"]=idem;q.ContentType="application/json";q.ContentLength=wire.Length;
+                        // No retry or redirect: any ambiguous dispatch stops this run.
+                        Interlocked.Increment(ref ModelPosts);
+                        using(var target=q.GetRequestStream())target.Write(wire,0,wire.Length);
+                        HttpWebResponse r;try{r=(HttpWebResponse)q.GetResponse();}catch(WebException ex){r=ex.Response as HttpWebResponse;if(r==null)throw;}
+                        using(r)using(var source=r.GetResponseStream())using(var output=new MemoryStream()){
+                            var buf=new byte[8192];int n;while((n=source.Read(buf,0,buf.Length))>0){output.Write(buf,0,n);if(output.Length>2097152)throw new Exception("BROKER_RESPONSE_BOUND");}
+                            return Tuple.Create((int)r.StatusCode,r.Headers["X-Request-Id"]??"",output.ToArray());
+                        }
+                    });
+                    var prefix=Encoding.ASCII.GetBytes("HTTP/1.1 200 Response\r\nContent-Type: text/event-stream\r\nContent-Length: "+answer.Length+"\r\nConnection: close\r\n\r\n");tls.Write(prefix,0,prefix.Length);tls.Write(answer,0,answer.Length);return;
+                }
                 // The historical full-context hold is not an exact input quote.
                 // No real request may use it while the local count/settlement
                 // transport is not wired into this hosted runner.
@@ -171,5 +207,5 @@ class OwnedBrowser : IDisposable {
             return rows.Cast<Dictionary<string,object>>().Where(x=>Convert.ToString(x["type"])=="page").Select(x=>Convert.ToString(x["url"])).ToArray();
         }
     }
-    public void Dispose(){stopping=true;if(proxy!=null)proxy.Stop();lock(connections)foreach(var c in connections)c.Close();}
+    public void Dispose(){stopping=true;if(proxy!=null)proxy.Stop();lock(connections)foreach(var c in connections)c.Close();if(Broker!=null)Broker.Dispose();}
 }

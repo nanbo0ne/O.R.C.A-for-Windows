@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Web.Script.Serialization;
+
+// No production transport. Request bytes remain pending until a one-use permit
+// signed by this run's operator key is decrypted and bound to this exact offer.
+class BrokerGate : IDisposable {
+    readonly JavaScriptSerializer json=new JavaScriptSerializer {MaxJsonLength=2097152};
+    readonly RSA receiver=new RSACng(3072);
+    public Func<object,Dictionary<string,object>,object> Encrypt;
+    public Action<string,object> Publish;
+    public Func<string,int,Dictionary<string,object>> Wait;
+    public Dictionary<string,object> Context;
+    public string Prompt;
+    public bool Offline;
+    readonly object sync=new object();
+    int ordinal;long reserved;bool stopped;
+    public int Settled;public bool ToolReturn;
+    public long Generation;
+    static string B64(byte[] b){return Convert.ToBase64String(b);}
+    static byte[] Bytes(string s){return Encoding.UTF8.GetBytes(s);}
+    static string Sha(byte[] raw){using(var h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(raw)).Replace("-","").ToLowerInvariant();}
+    static string S(Dictionary<string,object> d,string k){return Convert.ToString(d[k]);}
+    static void Need(bool value,string code){if(!value)throw new InvalidOperationException(code);}
+    string Canonical(object value){
+        var map=value as Dictionary<string,object>;
+        if(map!=null)return "{"+String.Join(",",map.Keys.OrderBy(k=>k,StringComparer.Ordinal).Select(k=>json.Serialize(k)+":"+Canonical(map[k])))+"}";
+        var list=value as System.Collections.IEnumerable;
+        if(list!=null&&!(value is string))return "["+String.Join(",",list.Cast<object>().Select(Canonical))+"]";
+        return json.Serialize(value);
+    }
+    public string ReceiverPublic(){var p=receiver.ExportParameters(false);return B64(Bytes(json.Serialize(new {n=B64(p.Modulus),e=B64(p.Exponent)})));}
+    public Dictionary<string,object> Open(Dictionary<string,object> e){
+        var ctx=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(Convert.FromBase64String(S(e,"context"))));
+        foreach(var k in new[]{"repo","run_id","attempt","version","challenge"})Need(S(ctx,k)==S(Context,k),"BROKER_CONTEXT");
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds(),expires=Convert.ToInt64(ctx["expires"]);
+        Need(expires>now&&expires<=now+300,"BROKER_EXPIRED");
+        byte[] material=receiver.Decrypt(Convert.FromBase64String(S(e,"wrapped")),RSAEncryptionPadding.OaepSHA256);
+        Need(material.Length==64,"BROKER_KEY");
+        using(var h=new HMACSHA256(material.Skip(32).ToArray())){
+            var expected=h.ComputeHash(Bytes(S(e,"context")+"."+S(e,"iv")+"."+S(e,"ciphertext")));
+            var observed=Convert.FromBase64String(S(e,"mac"));
+            Need(expected.Length==observed.Length&&expected.Zip(observed,(a,b)=>a^b).Aggregate(0,(a,b)=>a|b)==0,"BROKER_MAC");
+        }
+        using(var aes=Aes.Create()){
+            aes.Key=material.Take(32).ToArray();aes.IV=Convert.FromBase64String(S(e,"iv"));
+            using(var decrypt=aes.CreateDecryptor()){
+                byte[] raw=Convert.FromBase64String(S(e,"ciphertext"));
+                return json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(decrypt.TransformFinalBlock(raw,0,raw.Length)));
+            }
+        }
+    }
+    public byte[] Forward(byte[] original,string credential,Func<byte[],string,Tuple<int,string,byte[]>> send){
+        if(!System.Threading.Monitor.TryEnter(sync))throw new InvalidOperationException("BROKER_CONCURRENT");
+        try{
+            Need(!stopped&&ordinal<3,"BROKER_STOPPED");
+            var body=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(original));
+            var messages=((System.Collections.IEnumerable)body["messages"]).Cast<Dictionary<string,object>>().ToList();
+            if(messages.Count(m=>S(m,"role")=="user"&&Convert.ToString(m["content"])==Prompt)!=1)throw new ArgumentException("BROKER_AUXILIARY");
+            ordinal++;string offer=Guid.NewGuid().ToString("N"),originalHash=Sha(original);
+            var context=new Dictionary<string,object>(Context);context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;context["stage"]="broker-request";
+            Publish("request-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,original_sha256=originalHash,body=B64(original),
+                credential_sha256=Sha(Bytes(credential)),prompt=Prompt,receiver_public=ReceiverPublic(),offline=Offline},context));
+            var permit=Open(Wait("broker-permit",200));
+            Need(S(permit,"offer")==offer&&Convert.ToInt32(permit["ordinal"])==ordinal&&S(permit,"original_sha256")==originalHash,"BROKER_OFFER_BINDING");
+            Need(Convert.ToBoolean(permit["offline"])==Offline,"BROKER_MODE");
+            var wire=Convert.FromBase64String(S(permit,"wire"));
+            Need(wire.Length>0&&wire.Length<=262144&&Sha(wire)==S(permit,"wire_sha256"),"BROKER_WIRE_HASH");
+            var prepared=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(wire));
+            Need(Convert.ToString(prepared["model"])==Convert.ToString(body["model"])&&Convert.ToInt32(prepared["max_tokens"])<=128&&Convert.ToInt32(prepared["max_tokens"])>0,"BROKER_WIRE_SCOPE");
+            var selected=((System.Collections.IEnumerable)prepared["tools"]).Cast<Dictionary<string,object>>().ToList();
+            Need(selected.Count==1&&S((Dictionary<string,object>)selected[0]["function"],"name")=="read_file","BROKER_TOOL_SCOPE");
+            Need(Canonical(prepared["messages"])==Canonical(body["messages"]),"BROKER_HISTORY_CHANGED");
+            var originalTools=((System.Collections.IEnumerable)body["tools"]).Cast<Dictionary<string,object>>().Where(t=>S((Dictionary<string,object>)t["function"],"name")=="read_file").ToList();
+            Need(originalTools.Count==1&&Canonical(selected[0])==Canonical(originalTools[0]),"BROKER_TOOL_SCHEMA_CHANGED");
+            Need(Convert.ToBoolean(permit["identity_verified"]),"BROKER_IDENTITY_UNVERIFIED");
+            Generation=Convert.ToInt64(permit["generation"]);Need(Generation>0,"BROKER_GENERATION");
+            long amount=Convert.ToInt64(permit["reserved_micros"]);
+            Need(amount>0&&reserved+amount<=10000,"BROKER_CENT_LIMIT");reserved+=amount;
+            long expires=Convert.ToInt64(permit["send_before"]),now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            Need(now<expires&&expires<=now+90,"BROKER_SEND_EXPIRED");
+            var response=send(wire,S(permit,"idempotency"));
+            Need(response.Item2==S(permit,"request_id"),"BROKER_RESPONSE_ID");
+            context=new Dictionary<string,object>(Context);context["stage"]="broker-result";context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;
+            Publish("result-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,wire_sha256=Sha(wire),status=response.Item1,
+                request_id=response.Item2,response_sha256=Sha(response.Item3),offline=Offline},context));
+            var settled=Open(Wait("broker-settled",180));
+            Need(S(settled,"offer")==offer&&Convert.ToInt32(settled["ordinal"])==ordinal&&S(settled,"wire_sha256")==Sha(wire)&&
+                S(settled,"request_id")==response.Item2&&Convert.ToBoolean(settled["balanced"])&&Convert.ToInt64(settled["charged_micros"])<=amount&&Convert.ToInt64(settled["charged_micros"])>=0,"BROKER_SETTLEMENT");
+            Need(response.Item1==200,"BROKER_RESPONSE_STATUS");Settled++;
+            ToolReturn=messages.Any(m=>S(m,"role")=="tool");
+            return response.Item3;
+        }catch(ArgumentException){throw;}catch{stopped=true;throw;}
+        finally{System.Threading.Monitor.Exit(sync);}
+    }
+    public void Dispose(){stopped=true;receiver.Dispose();}
+}
