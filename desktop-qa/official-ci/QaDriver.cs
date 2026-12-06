@@ -571,6 +571,15 @@ class QaDriver {
             if(Buttons("暂不配置，进入应用").Count==1){Button("暂不配置，进入应用");Require(Until(()=>Buttons("暂不配置，进入应用").Count==0,10),"ONBOARDING_NOT_DISMISSED");}
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
+            if(S(C,"stage")=="legacy-contract"){
+                // 3019 can remount onboarding after the empty provider catalog
+                // resolves. Do not navigate through that overlay into hidden UI.
+                Thread.Sleep(2500);
+                if(Buttons("暂不配置，进入应用").Count==1){
+                    Button("暂不配置，进入应用");Thread.Sleep(1500);
+                }
+                Require(Buttons("暂不配置，进入应用").Count==0,"LEGACY_ONBOARDING_REOPENED");
+            }
             if(S(C,"stage")=="legacy-contract")AddLegacyEmptyKey();
             if(!BrowserProbe.SyntheticOnly)PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
             Button("登录");
