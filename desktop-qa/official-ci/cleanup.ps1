@@ -36,7 +36,7 @@ if(Test-Path $record){
  $diagnostic.driverObserved=$true
  $diagnostic.driverAlive=[bool]$p
  if($p){
-  if($p.Path -ne $id.exe -or $p.StartTime.ToUniversalTime().Ticks -ne $id.startTicks){throw 'Driver identity changed'}
+  if([IO.Path]::GetFullPath($p.Path) -ine [IO.Path]::GetFullPath($id.exe) -or $p.StartTime.ToUniversalTime().Ticks -ne [long]$id.startTicks){throw 'Driver identity changed'}
   # Closing the sole Job owner kills its descendants before private files are removed.
   Stop-Process -Id $p.Id -Force
   Wait-Process -Id $p.Id -Timeout 15 -ErrorAction SilentlyContinue

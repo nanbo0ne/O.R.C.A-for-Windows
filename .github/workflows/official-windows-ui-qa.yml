@@ -136,7 +136,7 @@ jobs:
                 const r=cp.spawnSync(process.execPath,[action],{stdio:['ignore','inherit','inherit'],env:{...process.env,
                   INPUT_NAME:`qa-challenge-${process.env.QA_RUN_ID}-${process.env.QA_ATTEMPT}`,
                   INPUT_PATH:challenge,'INPUT_RETENTION-DAYS':'1','INPUT_IF-NO-FILES-FOUND':'error',
-                  'INPUT_INCLUDE-HIDDEN-FILES':'false','INPUT_COMPRESSION-LEVEL':'6'}});
+                  'INPUT_INCLUDE-HIDDEN-FILES':'false','INPUT_COMPRESSION-LEVEL':'6','INPUT_OVERWRITE':'false'}});
                 if(r.status!==0){child.kill(); throw new Error('ENCRYPTED_UPLOAD_FAILED');}
                 uploaded=true;
               }
