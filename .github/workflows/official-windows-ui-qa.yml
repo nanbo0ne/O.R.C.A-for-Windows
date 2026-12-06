@@ -110,11 +110,11 @@ jobs:
         shell: pwsh
         run: ./desktop-qa/official-ci/test-context.ps1
       - name: Prepare fixed release and launch interactive probe
-        if: env.QA_STAGE != 'login'
+        if: env.QA_STAGE != 'login' && env.QA_STAGE != 'agent'
         shell: pwsh
         run: ./desktop-qa/official-ci/start.ps1
       - name: Own login process and upload encrypted handoff
-        if: env.QA_STAGE == 'login'
+        if: env.QA_STAGE == 'login' || env.QA_STAGE == 'agent'
         uses: actions/github-script@v7
         with:
           script: |
@@ -128,7 +128,7 @@ jobs:
             let ended = false;
             const result = new Promise(resolve => child.on('exit', code => { ended=true; resolve(code); }));
             let uploaded=false;
-            const deadline=Date.now()+420000;
+            const deadline=Date.now()+780000;
             while(!ended && Date.now()<deadline){
               const challenge=path.join(root,'handoff','challenge.json');
               if(!uploaded && fs.existsSync(challenge)){
@@ -156,7 +156,7 @@ jobs:
           }
           if(!(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){throw 'No bounded UI handoff'}
       - name: Upload encrypted challenge only
-        if: env.QA_STAGE != 'preflight' && env.QA_STAGE != 'login'
+        if: env.QA_STAGE == 'browser'
         uses: actions/upload-artifact@v4
         with:
           name: qa-challenge-${{ github.run_id }}-${{ github.run_attempt }}

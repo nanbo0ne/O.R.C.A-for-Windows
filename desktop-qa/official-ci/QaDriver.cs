@@ -315,10 +315,8 @@ class QaDriver {
         if(!LoggedIn)return;
         AccountButton();Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
         Require(Until(()=>Text(Window()).Contains("确认仅退出此设备？"),10),"SIGNOUT_CONFIRM");
-        var b=Buttons("仅退出此设备").Where(e=>{
-            var parent=TreeWalker.ControlViewWalker.GetParent(e);if(parent==null)return false;
-            return Elements(parent).Any(x=>x.Current.ControlType==ControlType.Button&&Name(x)=="取消");
-        }).ToList();Require(b.Count==1,"SIGNOUT_BUTTON");FocusPress(b[0]);
+        var b=Buttons("仅退出此设备");Require(b.Count==2,"SIGNOUT_BUTTON");
+        FocusPress(b.OrderBy(e=>e.Current.BoundingRectangle.Top).Last());
         Require(Until(()=>Buttons("登录").Count==1&&AccountButtons().Count==0,20),"SIGNOUT_NOT_OBSERVED");
         LoggedOut=true;Receipt["authenticatedLogout"]=true;Event("SIGNED_OUT_UI");
     }
@@ -327,6 +325,7 @@ class QaDriver {
         long generation=Convert.ToInt64(go["generation"]),budget=Convert.ToInt64(go["max_micros"]);
         Require(generation>0&&budget>0&&budget<=100000,"GO_BUDGET");
         string label=S(go,"model_label");Require(label.Length>0&&label.Length<180,"GO_MODEL_LABEL");
+        Require(BrowserProbe!=null,"AGENT_EGRESS_REQUIRED");BrowserProbe.ExpectedModel=label;BrowserProbe.AgentEnabled=true;
         var selected=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e)==label&&!e.Current.IsOffscreen).ToList();
         Require(selected.Count>=1,"SELECTED_MODEL_DIFFERS_FROM_HOST");
         var root=Window();Require(Text(root).Contains("需要批准"),"APPROVAL_MODE_REQUIRED");
@@ -430,9 +429,9 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
-            if(S(C,"stage")=="browser"||S(C,"stage")=="login"){
+            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"){
                 BrowserProbe=new OwnedBrowser();BrowserProbe.Start(Root);
-                if(S(C,"stage")=="login")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
+                if(S(C,"stage")!="browser")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
                 Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
                 Event("NEUTRAL_EDGE_CDP_READY");
             }
@@ -485,7 +484,7 @@ class QaDriver {
         finally{
             Finished=true;
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
-            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,loginOpaqueTLS=true,catalogTLSInspection=S(C,"stage")=="login",inferenceRouteEnabled=false};BrowserProbe.Dispose();}
+            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,modelPosts=BrowserProbe.ModelPosts,loginOpaqueTLS=true,catalogTLSInspection=S(C,"stage")!="browser",inferenceRouteEnabled=BrowserProbe.AgentEnabled};BrowserProbe.Dispose();}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}
         }

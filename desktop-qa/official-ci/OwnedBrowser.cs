@@ -19,6 +19,9 @@ class OwnedBrowser : IDisposable {
     public int DebugPort,ProxyPort; public long LoginTunnels,DeniedTunnels;
     public Process Browser;
     X509Certificate2 catalogCertificate;
+    public bool AgentEnabled;
+    public string ExpectedModel;
+    public int ModelPosts;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
     public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
@@ -31,20 +34,28 @@ class OwnedBrowser : IDisposable {
             while(bytes.Count<32768){int c=tls.ReadByte();if(c<0)return;bytes.Add((byte)c);int n=bytes.Count;
                 if(n>=4&&bytes[n-4]==13&&bytes[n-3]==10&&bytes[n-2]==13&&bytes[n-1]==10)break;}
             var lines=Encoding.ASCII.GetString(bytes.ToArray()).Split(new[]{"\r\n"},StringSplitOptions.None);
-            var first=lines[0].Split(' ');var headers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);bool valid=first.Length==3&&first[2]=="HTTP/1.1"&&CatalogAllowed(first[0],first[1]);
+            var first=lines[0].Split(' ');var headers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);bool valid=first.Length==3&&first[2]=="HTTP/1.1"&&(CatalogAllowed(first[0],first[1])||(AgentEnabled&&first[0]=="POST"&&first[1]=="/v1/chat/completions"));
             foreach(var line in lines.Skip(1).Where(x=>x!="")){int i=line.IndexOf(':');if(i<=0||char.IsWhiteSpace(line[0])||headers.ContainsKey(line.Substring(0,Math.Max(0,i)))){valid=false;continue;}headers[line.Substring(0,i)]=line.Substring(i+1).Trim();}
             string host,auth,length;
             valid=valid&&headers.TryGetValue("Host",out host)&&host=="router.aichat.diy"&&
-                !headers.ContainsKey("Transfer-Encoding")&&(!headers.TryGetValue("Content-Length",out length)||length=="0")&&
+                !headers.ContainsKey("Transfer-Encoding")&&(AgentEnabled||!headers.TryGetValue("Content-Length",out length)||length=="0")&&
                 headers.TryGetValue("Authorization",out auth)&&auth.StartsWith("Bearer ",StringComparison.Ordinal)&&auth.Length<4096;
             if(!valid){Interlocked.Increment(ref CatalogDenials);var deny=Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");tls.Write(deny,0,deny.Length);return;}
-            var q=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");q.Proxy=null;q.Method="GET";q.AllowAutoRedirect=false;q.Timeout=15000;q.ReadWriteTimeout=15000;
+            var q=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy"+first[1]);q.Proxy=null;q.Method=first[0];q.AllowAutoRedirect=false;q.Timeout=180000;q.ReadWriteTimeout=180000;
             q.Headers["Authorization"]=headers["Authorization"];q.Accept="application/json";
+            if(first[0]=="POST"){
+                int count; if(!headers.TryGetValue("Content-Length",out length)||!Int32.TryParse(length,out count)||count<1||count>262144)throw new Exception("BODY_BOUND");
+                var body=new byte[count];int got=0;while(got<count){int n=tls.Read(body,got,count-got);if(n==0)throw new Exception("BODY_TRUNCATED");got+=n;}
+                var value=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(body));
+                if(!value.ContainsKey("model")||Convert.ToString(value["model"])!=ExpectedModel||Interlocked.Increment(ref ModelPosts)>3)throw new Exception("MODEL_REFUSED");
+                q.ContentType="application/json";q.ContentLength=count;using(var output=q.GetRequestStream())output.Write(body,0,body.Length);
+            }
             HttpWebResponse response;try{response=(HttpWebResponse)q.GetResponse();}catch(WebException ex){response=ex.Response as HttpWebResponse;if(response==null)throw;}
             using(response)using(var body=response.GetResponseStream())using(var output=new MemoryStream()){
                 var buffer=new byte[8192];int n;while((n=body.Read(buffer,0,buffer.Length))>0){output.Write(buffer,0,n);if(output.Length>2097152)throw new Exception("CATALOG_BOUND");}
                 var raw=output.ToArray();Interlocked.Increment(ref CatalogReads);
-                var prefix=Encoding.ASCII.GetBytes("HTTP/1.1 "+(int)response.StatusCode+" Response\r\nContent-Type: application/json\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(prefix,0,prefix.Length);tls.Write(raw,0,raw.Length);
+                var type=first[0]=="POST"?"text/event-stream":"application/json";
+                var prefix=Encoding.ASCII.GetBytes("HTTP/1.1 "+(int)response.StatusCode+" Response\r\nContent-Type: "+type+"\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(prefix,0,prefix.Length);tls.Write(raw,0,raw.Length);
             }
         }
     }
