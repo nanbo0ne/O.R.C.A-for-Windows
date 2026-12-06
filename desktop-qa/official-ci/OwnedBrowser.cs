@@ -27,6 +27,7 @@ class OwnedBrowser : IDisposable {
     public bool SyntheticOnly, SyntheticApproved;
     public byte[] SyntheticCapturedBody;
     public SyntheticExchange Exchange;
+    public string SyntheticFailure;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
     public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
@@ -54,7 +55,10 @@ class OwnedBrowser : IDisposable {
                 Interlocked.Increment(ref CatalogReads);status=200;body="{\"data\":[{\"id\":\"lens-main\",\"display_name\":\"Synthetic Qwen local\",\"generation\":901,\"context_length\":4096,\"vision\":false}]}";
             }else if(first.Length==3&&first[0]=="POST"&&first[1]=="/v1/chat/completions"){
                 Interlocked.Increment(ref ModelPosts);
-                string scripted=Exchange==null?null:Exchange.Reply(captured);
+                string scripted=null;
+                try{scripted=Exchange==null?null:Exchange.Reply(captured);}
+                catch(InvalidOperationException error){SyntheticFailure=error.Message;}
+                catch{SyntheticFailure="SYNTHETIC_PARSE_FAILURE";}
                 if(scripted!=null){SyntheticCapturedBody=captured;status=200;body=scripted;contentType="text/event-stream";}
                 else {Interlocked.Increment(ref ModelDenied);status=400;body="{\"error\":{\"message\":\"Auxiliary request refused; synthetic peer only\"}}";}
             }

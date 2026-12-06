@@ -371,7 +371,8 @@ class QaDriver {
         var allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&e.Current.IsEnabled&&Name(e).EndsWith("允许一次")).ToList();
         Require(allowed.Count==1,"SYNTHETIC_ALLOW_NOT_UNIQUE");
         Click(allowed[0],App.MainWindowHandle);Event("SYNTHETIC_READ_FILE_ALLOWED");
-        Require(Until(()=>exchange.ToolReturnVerified,40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        Require(Until(()=>exchange.ToolReturnVerified||BrowserProbe.SyntheticFailure!=null,40),"SYNTHETIC_REAL_TOOL_RETURN_MISSING");
+        Require(BrowserProbe.SyntheticFailure==null,BrowserProbe.SyntheticFailure??"SYNTHETIC_UNKNOWN_FAILURE");
         Require(Until(()=>{
             if(ActiveToolApproval())return false;
             foreach(Match m in Regex.Matches(Text(Window()),@"\{[^{}]{0,1000}\}"))try{
