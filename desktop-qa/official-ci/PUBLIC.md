@@ -28,7 +28,11 @@ validates the upstream public TLS certificate normally, forbids redirects,
 request bodies and all other paths/methods, and exports counts only. Login TLS
 stays opaque. This is an explicit QA transport difference, not native end-to-end
 TLS evidence. Cleanup removes the certificate and its private file. No prompts
-are sent by login stage. Do not use this catalog-only proxy for Agent testing.
+are sent by login stage. Agent stage starts catalog-only and enables only the
+exact chat-completions route after the signed model/budget control. It permits
+at most three model POSTs, requires the expected relay model ID, and buffers
+responses. This is not streaming timing or performance evidence. The budget
+is reconciled externally, not an enforced server-side spend cap.
 
 Push defaults are enforced twice: workflow expressions and `resolve-context.ps1`.
 The latter uses QA_RUN_ID with GITHUB_RUN_ID fallback; absent/malformed run IDs,
