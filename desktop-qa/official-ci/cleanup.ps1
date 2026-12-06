@@ -5,9 +5,12 @@ if(!(Test-Path -LiteralPath $root)){exit 0}
 if((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse root refused'}
 $record=Join-Path $root 'private/driver.json'
 $stopped=$true
+$diagnostic=@{driverObserved=$false;driverAlive=$false;ownedAppCount=0}
 if(Test-Path $record){
  $id=Get-Content -Raw $record | ConvertFrom-Json
  $p=Get-Process -Id $id.pid -ErrorAction SilentlyContinue
+ $diagnostic.driverObserved=$true
+ $diagnostic.driverAlive=[bool]$p
  if($p){
   if($p.Path -ne $id.exe -or $p.StartTime.ToUniversalTime().Ticks -ne $id.startTicks){throw 'Driver identity changed'}
   # Closing the sole Job owner kills its descendants before private files are removed.
@@ -24,6 +27,9 @@ foreach($recordName in @('edge-processes.json')){
 }
 $expectedExe=[IO.Path]::GetFullPath((Join-Path $root 'app/Orca.exe'))
 $residual=@(Get-Process Orca -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $expectedExe})
+$diagnostic.ownedAppCount=$residual.Count
+if($residual.Count){$diagnostic.appResponding=@($residual|ForEach-Object {$_.Responding})}
+@{diagnostic=$diagnostic} | ConvertTo-Json -Depth 4 | Set-Content "$root/public/phase-diagnostic.json"
 foreach($p in $residual){Stop-Process -Id $p.Id -Force}
 Start-Sleep -Milliseconds 300
 $stillAlive=@(Get-Process Orca -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $expectedExe})
