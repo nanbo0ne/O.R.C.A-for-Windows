@@ -40,11 +40,12 @@ $source=Join-Path $PSScriptRoot 'QaDriver.cs'
 $uiAutomation=Join-Path $wpf 'UIAutomationClient.dll'
 $uiTypes=Join-Path $wpf 'UIAutomationTypes.dll'
 $windowsBase=Join-Path $wpf 'WindowsBase.dll'
-$compile=& $compiler /nologo /target:exe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source 2>&1
+$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source 2>&1
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
 $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/config.json" -Encoding utf8
 # Driver is external QA code; release is never built, patched or injected.
-$driver=Start-Process -FilePath "$root/QaDriver.exe" -ArgumentList @("`"$root/private/config.json`"") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root/private/driver.stdout" -RedirectStandardError "$root/private/driver.stderr"
+# This task explicitly tests visible Windows UI; do not suppress its first window.
+$driver=Start-Process -FilePath "$root/QaDriver.exe" -ArgumentList @("`"$root/private/config.json`"") -PassThru -WindowStyle Normal -RedirectStandardOutput "$root/private/driver.stdout" -RedirectStandardError "$root/private/driver.stderr"
 @{pid=$driver.Id;exe="$root/QaDriver.exe";startTicks=$driver.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content "$root/private/driver.json"

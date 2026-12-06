@@ -57,6 +57,7 @@ class QaDriver {
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr h);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int command);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f,uint x,uint y,uint d,UIntPtr e);
     [DllImport("user32.dll")] static extern uint SendInput(uint n,INPUT[] i,int size);
@@ -187,6 +188,7 @@ class QaDriver {
         bool foreground=false,focused=false,typed=false;Point point=Point.Empty;IntPtr handle=IntPtr.Zero;
         try{
             form.Invoke((Action)(()=>{handle=form.Handle;point=box.PointToScreen(new Point(20,10));}));
+            form.Invoke((Action)(()=>{ShowWindow(form.Handle,5);form.Activate();}));
             SetForegroundWindow(handle);Thread.Sleep(300);SetCursorPos(point.X,point.Y);
             mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(300);
             foreground=GetForegroundWindow()==handle;
