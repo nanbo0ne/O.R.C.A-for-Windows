@@ -382,6 +382,12 @@ class QaDriver {
         Receipt["settlement"]=sr;Event("HOST_SETTLEMENT_VERIFIED");
     }
     static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--url-policy-test"){
+            if(!OwnedBrowser.ExactDesktop("https://login.aichat.diy/desktop?code=ABCD-EFGH"))return 6;
+            foreach(var value in new[]{"http://login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy.evil/desktop?code=ABCD-EFGH","https://login.aichat.diy/admin?code=ABCD-EFGH","https://user@login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy/desktop?code=ABCD-EFGH&x=1","https://login.aichat.diy/desktop?code=ABCD-EFGH#x"})if(OwnedBrowser.ExactDesktop(value))return 7;
+            if(!OwnedBrowser.Allowed("login.aichat.diy:443")||OwnedBrowser.Allowed("router.aichat.diy:443")||OwnedBrowser.Allowed("login.aichat.diy.evil:443"))return 8;
+            return 0;
+        }
         if(args.Length==3&&args[0]=="--crypto-test"){
             try{
                 PublicKey=LoadPublic(File.ReadAllText(args[1]).Trim());Challenge=new String('a',64);

@@ -8,6 +8,15 @@ authorization and no model prompt. Other branches do not trigger this workflow.
 Manual dispatch supports `preflight`, `browser`, `login`, and `agent`. Start with preflight.
 The browser stage only verifies a public challenge, cancels the pending login,
 and exits. It never approves an account or sends a model prompt.
+
+In that stage, the disposable hosted user's Edge is first initialized at
+about:blank with a private profile policy, RemoteDebuggingAllowed and loopback
+CDP. The official EXE's system URL action then opens its own authorization URL
+in that browser. This is preinitialized default-Edge reuse, not a claim of a
+cold default-browser launch. The driver only projects the CDP page URL in memory;
+query values are never public receipts. An owned opaque CONNECT proxy permits
+only the login host and rejects model/other hosts. It does not decrypt TLS or
+claim visibility into server response bodies. No personal machine policy changes.
 A hosted runner without an interactive input desktop reports a failure instead
 of substituting headless browser or DOM actions. Installation success alone is
 not UI evidence. No current hosted UI result is asserted by this source package.

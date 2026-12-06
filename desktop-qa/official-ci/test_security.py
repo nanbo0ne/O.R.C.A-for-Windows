@@ -79,5 +79,9 @@ class Security(unittest.TestCase):
             self.assertEqual(value['challenge'],'a'*64)
             (tmp/'signed').write_bytes(host.dump(host.sign(self.key,{'kind':'stop','run_id':'123456'})))
             subprocess.run([str(exe),'--signature-test',str(tmp/'public'),str(tmp/'signed')],check=True,timeout=10)
+    def test_compiled_url_and_proxy_policy(self):
+        exe=ROOT/'QaDriver.exe'
+        if not exe.exists():self.skipTest('C# helper not compiled on this OS')
+        subprocess.run([str(exe),'--url-policy-test'],check=True,timeout=10)
 
 if __name__=='__main__':unittest.main()
