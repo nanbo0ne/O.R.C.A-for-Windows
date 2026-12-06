@@ -17,6 +17,7 @@ using Microsoft.Win32;
 
 // This is a CI-only external UI harness. Never injects code or writes auth state.
 class QaDriver {
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     static JavaScriptSerializer Json=new JavaScriptSerializer { MaxJsonLength=2097152 };
     static Dictionary<string,object> C;
     static string Root,Pub,Run,Attempt,Repo,Version,Challenge,AccountUiHash;
@@ -110,6 +111,8 @@ class QaDriver {
         try{SetForegroundWindow(window);}finally{if(attached)AttachThreadInput(current,foregroundThread,false);}
         Thread.Sleep(200);Require(GetForegroundWindow()==window,"TARGET_FOREGROUND_REFUSED");var r=e.Current.BoundingRectangle;
         Require(!r.IsEmpty&&r.Width>0&&r.Height>0,"ELEMENT_NO_BOUNDS");
+        var hit=AutomationElement.FromPoint(new System.Windows.Point(r.Left+r.Width/2,r.Top+r.Height/2));
+        Require(hit!=null&&Name(hit)==Name(e),"POINTER_HIT_TEST_MISMATCH");
         SetCursorPos((int)(r.Left+r.Width/2),(int)(r.Top+r.Height/2));
         mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(350);
     }
@@ -458,6 +461,7 @@ class QaDriver {
         Receipt["settlement"]=sr;Event("HOST_SETTLEMENT_VERIFIED");
     }
     static int Main(string[] args){
+        SetProcessDPIAware();
         if(args.Length==1&&args[0]=="--synthetic-exchange-test")return SyntheticExchange.SelfTest();
         if(args.Length==1&&args[0]=="--tool-observation-test")return ToolObservation.SelfTest();
         if(args.Length==1&&args[0]=="--trial-guard-test")return TrialGuard.SelfTest();
