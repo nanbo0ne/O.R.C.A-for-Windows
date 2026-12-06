@@ -602,7 +602,7 @@ class QaDriver {
                 if(Buttons("暂不配置，进入应用").Count==1){
                     Button("暂不配置，进入应用");Thread.Sleep(1500);
                 }
-                Require(Buttons("暂不配置，进入应用").Count==0,"LEGACY_ONBOARDING_REOPENED");
+            Require(Buttons("暂不配置，进入应用").Count==0,"LEGACY_ONBOARDING_REOPENED");
             }
             if(S(C,"stage")=="legacy-contract")AddLegacyEmptyKey();
             if(!BrowserProbe.SyntheticOnly||S(C,"stage")=="broker-contract")PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);

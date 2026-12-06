@@ -89,6 +89,7 @@ class BrokerGate : IDisposable {
             Publish("result-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,wire_sha256=Sha(wire),status=response.Item1,
                 request_id=response.Item2,response_sha256=Sha(response.Item3),offline=Offline},context));
             var settled=Open(Wait("broker-settled",180));
+            Need(Convert.ToBoolean(settled["offline"])==Offline,"BROKER_SETTLEMENT_MODE");
             Need(S(settled,"offer")==offer&&Convert.ToInt32(settled["ordinal"])==ordinal&&S(settled,"wire_sha256")==Sha(wire)&&
                 S(settled,"request_id")==response.Item2&&Convert.ToBoolean(settled["balanced"])&&Convert.ToInt64(settled["charged_micros"])<=amount&&Convert.ToInt64(settled["charged_micros"])>=0,"BROKER_SETTLEMENT");
             Need(response.Item1==200,"BROKER_RESPONSE_STATUS");Settled++;
