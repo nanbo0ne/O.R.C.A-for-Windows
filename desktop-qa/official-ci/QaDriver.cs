@@ -428,12 +428,15 @@ class QaDriver {
         Require(Until(()=>Buttons("接入").Count==1,8),"LEGACY_ACCESS_TAB_MISSING");Button("接入");
         Require(Until(()=>Buttons("+ 添加模型服务").Count==1,10),"LEGACY_ADD_PROVIDER_MISSING");
         Button("+ 添加模型服务");
-        Require(Until(()=>Buttons("官方供应商").Count==1,10),"LEGACY_OFFICIAL_TAB_MISSING");
-        Button("官方供应商");
+        Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.TabItem&&Name(e)=="官方供应商")||Buttons("官方供应商").Count==1,10),"LEGACY_OFFICIAL_TAB_MISSING");
+        var official=Elements(Window()).Where(e=>(e.Current.ControlType==ControlType.Button||e.Current.ControlType==ControlType.TabItem)&&Name(e)=="官方供应商"&&!e.Current.IsOffscreen).ToList();
+        Require(official.Count==1,"LEGACY_OFFICIAL_NOT_UNIQUE");Click(official[0],App.MainWindowHandle);
         Require(Until(()=>Elements(Window()).Any(e=>Name(e).Contains("DeepSeek 官方")),10),"LEGACY_DEEPSEEK_MISSING");
         var deep=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e).StartsWith("DeepSeek 官方")).ToList();
         Require(deep.Count==1,"LEGACY_DEEPSEEK_NOT_UNIQUE");Click(deep[0],App.MainWindowHandle);
         // Newly constructed form; never type, read, export, or prefill a key.
+        var add=Elements(Window()).FirstOrDefault(e=>e.Current.ControlType==ControlType.Button&&Name(e)=="添加供应商");
+        if(add!=null&&add.Current.IsOffscreen){object scroll;if(add.TryGetCurrentPattern(ScrollItemPattern.Pattern,out scroll))((ScrollItemPattern)scroll).ScrollIntoView();Thread.Sleep(300);}
         Require(Buttons("添加供应商").Count==1,"LEGACY_EMPTY_KEY_ADD_DISABLED");
         Button("添加供应商");
         Require(Until(()=>Buttons("添加供应商").Count==0,10),"LEGACY_ADD_NOT_COMPLETED");
