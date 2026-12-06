@@ -20,6 +20,15 @@ if($env:GITHUB_ACTIONS -eq 'true'){
  $edgeTree=@($edgeRows|Where-Object {$ids -contains $_.ProcessId})
  foreach($row in $edgeTree){Stop-Process -Id $row.ProcessId -Force -ErrorAction SilentlyContinue}
  foreach($row in $edgeTree){Wait-Process -Id $row.ProcessId -Timeout 8 -ErrorAction SilentlyContinue}
+ # Preflight rejects any pre-existing Edge; the hosted VM is this job's only desktop.
+ # Policy-selected profiles may omit --user-data-dir from their process arguments.
+ $session=(Get-Process -Id $PID).SessionId
+ $remaining=@(Get-Process msedge -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)
+ foreach($p in $remaining){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue}
+ foreach($p in $remaining){Wait-Process -Id $p.Id -Timeout 8 -ErrorAction SilentlyContinue}
+ if(Test-Path 'HKCU:/Software/Policies/Microsoft/Edge'){
+  Remove-ItemProperty 'HKCU:/Software/Policies/Microsoft/Edge' -Name RemoteDebuggingAllowed,UserDataDir -ErrorAction SilentlyContinue
+ }
 }
 if(Test-Path $record){
  $id=Get-Content -Raw $record | ConvertFrom-Json
@@ -54,7 +63,7 @@ foreach($relative in @('profile','private','workspace','release.zip','app','QaDr
  if(!$target.StartsWith([IO.Path]::GetFullPath($root)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Cleanup target escaped'}
  if(Test-Path -LiteralPath $target){
   for($i=0;$i -lt 5;$i++){
-   try{Remove-Item -LiteralPath $target -Force -Recurse;break}catch{if($i -eq 4){throw};Start-Sleep -Seconds 1}
+   try{Remove-Item -LiteralPath $target -Force -Recurse;break}catch{if($i -eq 4){throw 'PRIVATE_CLEANUP_FAILED'};Start-Sleep -Seconds 1}
   }
  }
 }

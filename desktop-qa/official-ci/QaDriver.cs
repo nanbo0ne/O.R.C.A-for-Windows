@@ -110,9 +110,12 @@ class QaDriver {
     }
     static void Button(string label){
         var b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");
-        ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);
-        b[0].SetFocus();Thread.Sleep(120);
-        Require(b[0].Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");
+        ShowWindow(App.MainWindowHandle,5);uint pid;uint previous=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
+        bool attached=previous!=0&&previous!=current&&AttachThreadInput(current,previous,true);
+        try{SetForegroundWindow(App.MainWindowHandle);}finally{if(attached)AttachThreadInput(current,previous,false);}
+        bool focused=false;
+        for(int n=0;n<5&&!focused;n++){b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");b[0].SetFocus();Thread.Sleep(150);focused=b[0].Current.HasKeyboardFocus;}
+        Require(focused,"BUTTON_FOCUS_REFUSED");
         Press(0x20);Thread.Sleep(350);
     }
     static bool Until(Func<bool> predicate,int seconds){var until=DateTime.UtcNow.AddSeconds(seconds);while(DateTime.UtcNow<until){Bound();try{if(predicate())return true;}catch(ElementNotAvailableException){}Thread.Sleep(700);}return false;}
