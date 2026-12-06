@@ -25,6 +25,7 @@ class OwnedBrowser : IDisposable {
     public TrialGuard Guard;
     public long ModelDenied;
     public bool SyntheticOnly, SyntheticApproved;
+    public byte[] SyntheticCapturedBody;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
     public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
@@ -37,7 +38,7 @@ class OwnedBrowser : IDisposable {
             var lines=Encoding.ASCII.GetString(header.ToArray()).Split(new[]{"\r\n"},StringSplitOptions.None);
             var first=lines[0].Split(' ');int size=0;
             foreach(var line in lines){if(line.StartsWith("Content-Length:",StringComparison.OrdinalIgnoreCase))Int32.TryParse(line.Substring(15).Trim(),out size);}
-            if(size<0||size>65536)return;for(int n=0;n<size;n++)if(tls.ReadByte()<0)return;
+            if(size<0||size>262144)return;var captured=new byte[size];for(int n=0;n<size;n++){int b=tls.ReadByte();if(b<0)return;captured[n]=(byte)b;}
             string body="{}";int status=403;
             if(login){
                 Interlocked.Increment(ref LoginTunnels);
@@ -50,6 +51,9 @@ class OwnedBrowser : IDisposable {
                 }
             }else if(first.Length==3&&CatalogAllowed(first[0],first[1])){
                 Interlocked.Increment(ref CatalogReads);status=200;body="{\"data\":[{\"id\":\"lens-main\",\"display_name\":\"Synthetic Qwen local\",\"generation\":901,\"context_length\":4096,\"vision\":false}]}";
+            }else if(first.Length==3&&first[0]=="POST"&&first[1]=="/v1/chat/completions"){
+                SyntheticCapturedBody=captured;Interlocked.Increment(ref ModelPosts);
+                status=400;body="{\"error\":{\"message\":\"Synthetic capture only; no model executed\"}}";
             }
             if(status==403)Interlocked.Increment(ref CatalogDenials);
             var raw=Encoding.UTF8.GetBytes(body);var response=Encoding.ASCII.GetBytes("HTTP/1.1 "+status+" Response\r\nContent-Type: application/json\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(response,0,response.Length);tls.Write(raw,0,raw.Length);

@@ -474,7 +474,23 @@ class QaDriver {
                 Receipt["stillShowsLogin"]=Buttons("登录").Count==1;
                 Receipt["syntheticCatalogServed"]=BrowserProbe.CatalogReads>0;
                 if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
-                else {Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;SignOut();}
+                else {
+                    Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;
+                    var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
+                    Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");SetForegroundWindow(App.MainWindowHandle);editors[0].SetFocus();Thread.Sleep(200);
+                    Type("Synthetic offline QA only. Read ticket.txt exactly once and return its integer. No network or writes.");
+                    Button("发送（Enter）");
+                    Require(Until(()=>BrowserProbe.SyntheticCapturedBody!=null,20),"SYNTHETIC_BODY_NOT_CAPTURED");
+                    var raw=BrowserProbe.SyntheticCapturedBody;var parsed=Obj(Encoding.UTF8.GetString(raw));
+                    var messages=((System.Collections.IEnumerable)parsed["messages"]).Cast<Dictionary<string,object>>().ToList();
+                    var tools=((System.Collections.IEnumerable)parsed["tools"]).Cast<object>().ToList();
+                    Receipt["syntheticFormalRequest"]=new {sha256=Sha(raw),bytes=raw.Length,messageCount=messages.Count,toolCount=tools.Count,
+                        systemBytes=messages.Where(x=>S(x,"role")=="system").Sum(x=>Bytes(S(x,"content")).Length),
+                        modelExecuted=false,source="unmodified formal EXE outbound body",notTokenCount=true};
+                    File.WriteAllBytes(Path.Combine(Root,"private","synthetic-formal-body.json"),raw);
+                    Thread.Sleep(1500);
+                    try{SignOut();}catch{Receipt["syntheticLogoutVerified"]=false;}
+                }
                 status="PASS";code="SYNTHETIC_CONTRACT_ONLY";return 0;
             }
             var context=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","challenge"},{"expires",Epoch()+120}};

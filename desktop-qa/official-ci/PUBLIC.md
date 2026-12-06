@@ -10,6 +10,9 @@ The additional `contract` stage uses the same pinned formal EXE but all device
 and catalog responses are synthetic in the disposable VM. Its proxy has no
 upstream forwarding branch. It needs no account or public key, sends no model
 request, and cannot establish production login. Do not count it as live login.
+Its 3.0.20 case may capture one actual formal-client request containing only
+synthetic content and return an intentional local error. Only byte counts and
+digests are exported; the body is private and deleted, and no inference occurs.
 The browser stage only verifies a public challenge, cancels the pending login,
 and exits. It never approves an account or sends a model prompt.
 
