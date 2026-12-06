@@ -413,6 +413,8 @@ class QaDriver {
     }
     static void AddLegacyEmptyKey(){
         Enter("LEGACY_EMPTY_KEY_UI");
+        var composer=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
+        Require(composer.Count==1,"LEGACY_COMPOSER_MISSING");Click(composer[0],App.MainWindowHandle);
         SetForegroundWindow(App.MainWindowHandle);Key(0x11,false);Press(0x4b);Key(0x11,true);
         Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Edit&&e.Current.HasKeyboardFocus),8),"LEGACY_PALETTE_NOT_OPEN");
         Type("设置");Thread.Sleep(350);Press(0x0d);
@@ -629,7 +631,17 @@ class QaDriver {
                 defaultBrowserObserved=true,origin="https://login.aichat.diy/desktop",catalogObserved=true,modelLabelCandidates=labels,modelPromptSent=false});
             if(S(C,"stage")=="agent")Agent();
             SignOut();status="PASS";code="REQUESTED_STAGE_COMPLETED";return 0;
-        }catch(Exception ex){Receipt["failureType"]=ex.GetType().Name;Receipt["failurePhase"]=Phase;code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
+        }catch(Exception ex){
+            if(C!=null&&S(C,"stage")=="legacy-contract"&&BrowserProbe!=null&&BrowserProbe.LoginTunnels==0&&App!=null){
+                try{
+                    RECT r;Require(GetWindowRect(App.MainWindowHandle,out r),"WINDOW_RECT");
+                    using(var bitmap=new Bitmap(r.right-r.left,r.bottom-r.top))using(var g=Graphics.FromImage(bitmap)){
+                        g.CopyFromScreen(r.left,r.top,0,0,bitmap.Size);bitmap.Save(Path.Combine(Pub,"legacy-prelogin.png"),System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }catch{}
+            }
+            Receipt["failureType"]=ex.GetType().Name;Receipt["failurePhase"]=Phase;code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;
+        }
         finally{
             Finished=true;
             try{ExportSyntheticBody();}catch{Receipt["syntheticBodyEncryptedExport"]=false;}

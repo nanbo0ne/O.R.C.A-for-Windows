@@ -251,6 +251,7 @@ jobs:
             ${{ runner.temp }}/orca-official-ci/public/done.json
             ${{ runner.temp }}/orca-official-ci/public/cleanup.json
             ${{ runner.temp }}/orca-official-ci/public/phase-diagnostic.json
+            ${{ runner.temp }}/orca-official-ci/public/legacy-prelogin.png
           retention-days: 3
           if-no-files-found: warn
       - name: Upload fresh unauthenticated window only
