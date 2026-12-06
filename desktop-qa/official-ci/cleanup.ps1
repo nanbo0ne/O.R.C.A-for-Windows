@@ -50,6 +50,8 @@ if($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path $thumbFile)){
   $target="Cert:\CurrentUser\$store\$thumb"
   if(Test-Path $target){Remove-Item -LiteralPath $target -Force}
  }
+ $machine="Cert:\LocalMachine\Root\$thumb"
+ if(Test-Path $machine){Remove-Item -LiteralPath $machine -Force}
 }
 foreach($recordName in @('edge-processes.json')){
  $file=Join-Path $root "private/$recordName"

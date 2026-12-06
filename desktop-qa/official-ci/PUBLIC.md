@@ -22,8 +22,8 @@ of substituting headless browser or DOM actions. Installation success alone is
 not UI evidence. No current hosted UI result is asserted by this source package.
 
 Login stage uses the same isolated Edge. Only the router catalog connection is
-TLS-inspected using a one-hour certificate in the disposable user's certificate
-stores. The proxy forwards only exact GET /v1/models with a bearer header,
+TLS-inspected using a one-hour certificate in the disposable VM's machine trust
+store (private key in its test user's store). The proxy forwards only exact GET /v1/models with a bearer header,
 validates the upstream public TLS certificate normally, forbids redirects,
 request bodies and all other paths/methods, and exports counts only. Login TLS
 stays opaque. This is an explicit QA transport difference, not native end-to-end

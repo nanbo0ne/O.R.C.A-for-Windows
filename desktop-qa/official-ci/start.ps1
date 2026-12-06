@@ -50,7 +50,9 @@ if($context.stage -eq 'login'){
  $cert=New-SelfSignedCertificate -DnsName 'router.aichat.diy' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
  $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
  [IO.File]::WriteAllBytes("$root/private/catalog.cer",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
- $install=Start-Process -FilePath "$env:WINDIR/System32/certutil.exe" -ArgumentList @('-user','-f','-addstore','Root',"`"$root/private/catalog.cer`"") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root/private/cert.stdout" -RedirectStandardError "$root/private/cert.stderr"
+ # CurrentUser Root prompts for interactive trust. The disposable hosted VM's
+ # machine store avoids that modal; never run this on a personal workstation.
+ $install=Start-Process -FilePath "$env:WINDIR/System32/certutil.exe" -ArgumentList @('-f','-addstore','Root',"`"$root/private/catalog.cer`"") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root/private/cert.stdout" -RedirectStandardError "$root/private/cert.stderr"
  if(!$install.WaitForExit(15000)){Stop-Process -Id $install.Id -Force;throw 'CATALOG_TRUST_TIMEOUT'}
  if($install.ExitCode -ne 0){throw 'CATALOG_TRUST_FAILED'}
  Write-Output 'Disposable catalog identity prepared'
