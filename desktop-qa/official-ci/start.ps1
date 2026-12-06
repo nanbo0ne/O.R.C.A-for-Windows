@@ -44,10 +44,10 @@ $compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
-if($context.stage -in @('login','agent','contract')){
+if($context.stage -in @('login','agent','contract','legacy-contract')){
  if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable runner required for certificate'}
  Write-Output 'Preparing disposable catalog TLS identity'
- $dns=if($context.stage -eq 'contract'){@('router.aichat.diy','login.aichat.diy')}else{@('router.aichat.diy')}
+ $dns=if($context.stage -in @('contract','legacy-contract')){@('router.aichat.diy','login.aichat.diy')}else{@('router.aichat.diy')}
  $cert=New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
  $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
  [IO.File]::WriteAllBytes("$root/private/catalog.cer",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
@@ -64,7 +64,7 @@ $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/con
 # This task explicitly tests visible Windows UI; do not suppress its first window.
 $driver=Start-Process -FilePath "$root/QaDriver.exe" -ArgumentList @("`"$root/private/config.json`"") -PassThru -WindowStyle Normal -RedirectStandardOutput "$root/private/driver.stdout" -RedirectStandardError "$root/private/driver.stderr"
 @{pid=$driver.Id;exe="$root/QaDriver.exe";startTicks=$driver.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content "$root/private/driver.json"
-if($context.stage -in @('preflight','browser','contract')){
+if($context.stage -in @('preflight','browser','contract','legacy-contract')){
  # Keep the UI driver owned by this step until its bounded preflight ends.
  $completed=$driver.WaitForExit(180000)
  if(!$completed){

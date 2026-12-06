@@ -411,6 +411,25 @@ class QaDriver {
         Receipt["auxiliaryRequestsDenied"]=exchange.AuxiliaryDenied;
         Event("SYNTHETIC_EXCHANGE_VERIFIED");
     }
+    static void AddLegacyEmptyKey(){
+        Enter("LEGACY_EMPTY_KEY_UI");
+        Button("设置");
+        Require(Until(()=>Buttons("模型服务").Count==1||Buttons("模型").Count==1,10),"LEGACY_SETTINGS_NOT_OPEN");
+        if(Buttons("模型").Count==1)Button("模型");else Button("模型服务");
+        Require(Until(()=>Buttons("+ 添加模型服务").Count==1,10),"LEGACY_ADD_PROVIDER_MISSING");
+        Button("+ 添加模型服务");
+        Require(Until(()=>Buttons("官方供应商").Count==1,10),"LEGACY_OFFICIAL_TAB_MISSING");
+        Button("官方供应商");
+        Require(Until(()=>Elements(Window()).Any(e=>Name(e).Contains("DeepSeek 官方")),10),"LEGACY_DEEPSEEK_MISSING");
+        var deep=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e).StartsWith("DeepSeek 官方")).ToList();
+        Require(deep.Count==1,"LEGACY_DEEPSEEK_NOT_UNIQUE");Click(deep[0],App.MainWindowHandle);
+        // Newly constructed form; never type, read, export, or prefill a key.
+        Require(Buttons("添加供应商").Count==1,"LEGACY_EMPTY_KEY_ADD_DISABLED");
+        Button("添加供应商");
+        Require(Until(()=>Buttons("添加供应商").Count==0,10),"LEGACY_ADD_NOT_COMPLETED");
+        Receipt["legacyEmptyKeyUiAdded"]=true;
+        Press(0x1b);Thread.Sleep(400);
+    }
     static void Agent(){
         var go=WaitControl("go",240);Require(S(go,"account_ui_hash")==AccountUiHash&&S(go,"model")=="local-slot-main","GO_ACCOUNT_MODEL");
         long generation=Convert.ToInt64(go["generation"]),budget=Convert.ToInt64(go["max_micros"]);
@@ -524,8 +543,8 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
-            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"||S(C,"stage")=="contract"){
-                BrowserProbe=new OwnedBrowser();BrowserProbe.SyntheticOnly=S(C,"stage")=="contract";BrowserProbe.Start(Root);
+            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"||S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract"){
+                BrowserProbe=new OwnedBrowser();BrowserProbe.SyntheticOnly=S(C,"stage")=="contract"||S(C,"stage")=="legacy-contract";BrowserProbe.Start(Root);
                 if(S(C,"stage")!="browser")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
                 Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
                 Event("NEUTRAL_EDGE_CDP_READY");
@@ -547,7 +566,8 @@ class QaDriver {
             if(Buttons("暂不配置，进入应用").Count==1){Button("暂不配置，进入应用");Require(Until(()=>Buttons("暂不配置，进入应用").Count==0,10),"ONBOARDING_NOT_DISMISSED");}
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
-            if(S(C,"stage")!="contract")PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
+            if(S(C,"stage")=="legacy-contract")AddLegacyEmptyKey();
+            if(!BrowserProbe.SyntheticOnly)PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
             Button("登录");
             Require(Until(()=>Text(Window()).Contains("等待授权")||Text(Window()).Contains("登录网络不可用")||Text(Window()).Contains("登录服务响应异常"),35),"LOGIN_CLICK_NO_STATE_CHANGE");
             Require(!Text(Window()).Contains("登录网络不可用")&&!Text(Window()).Contains("登录服务响应异常"),"LOGIN_START_FAILED");
@@ -555,14 +575,18 @@ class QaDriver {
             Require(Until(()=>Text(Window()).Contains("等待授权"),20),"DEVICE_UI_MISSING");
             var codes=Elements(Window()).Select(Name).Where(n=>Regex.IsMatch(n,"^[A-Z2-9]{4}-[A-Z2-9]{4}$")).Distinct().ToList();
             Require(codes.Count==1&&url=="https://login.aichat.diy/desktop?code="+codes[0],"CODE_URL_MISMATCH");
-            if(S(C,"stage")=="contract"){
+            if(BrowserProbe.SyntheticOnly){
                 AccountUiHash=Sha(Bytes(Challenge+"\0synthetic-account"));BrowserProbe.SyntheticApproved=true;
                 bool contractSigned=Until(()=>AccountButtons().Count==1,20);
                 Receipt["syntheticOnly"]=true;Receipt["networkUpstreamConnections"]=0;Receipt["contractSignedIn"]=contractSigned;
                 string current=Text(Window());Receipt["unknownModelErrorObserved"]=current.Contains("unknown model");
                 Receipt["stillShowsLogin"]=Buttons("登录").Count==1;
                 Receipt["syntheticCatalogServed"]=BrowserProbe.CatalogReads>0;
-                if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
+                if(S(C,"stage")=="legacy-contract"){
+                    Require(contractSigned&&!Convert.ToBoolean(Receipt["unknownModelErrorObserved"]),"LEGACY_EMPTY_KEY_LOGIN_FAILED");
+                    Receipt["legacyWorkaroundLoginVerified"]=true;LoggedIn=true;
+                }
+                else if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
                 else {
                     Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;
                     RunSyntheticExchange();
