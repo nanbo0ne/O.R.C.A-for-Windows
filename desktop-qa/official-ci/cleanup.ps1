@@ -6,6 +6,21 @@ if((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePo
 $record=Join-Path $root 'private/driver.json'
 $stopped=$true
 $diagnostic=@{driverObserved=$false;driverAlive=$false;ownedAppCount=0}
+$edgeTree=@()
+# Match only this run's private profile in this disposable runner; never export argv.
+if($env:GITHUB_ACTIONS -eq 'true'){
+ $profile=[IO.Path]::GetFullPath((Join-Path $root 'private/edge-profile'))
+ $edgeRows=@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'")
+ $owned=@($edgeRows|Where-Object {$_.CommandLine -and $_.CommandLine.IndexOf($profile,[StringComparison]::OrdinalIgnoreCase) -ge 0})
+ $ids=@($owned.ProcessId)
+ for($i=0;$i -lt 8;$i++){
+  $children=@($edgeRows|Where-Object {$ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId})
+  if(!$children.Count){break};$ids+=@($children.ProcessId)
+ }
+ $edgeTree=@($edgeRows|Where-Object {$ids -contains $_.ProcessId})
+ foreach($row in $edgeTree){Stop-Process -Id $row.ProcessId -Force -ErrorAction SilentlyContinue}
+ foreach($row in $edgeTree){Wait-Process -Id $row.ProcessId -Timeout 8 -ErrorAction SilentlyContinue}
+}
 if(Test-Path $record){
  $id=Get-Content -Raw $record | ConvertFrom-Json
  $p=Get-Process -Id $id.pid -ErrorAction SilentlyContinue
@@ -37,6 +52,10 @@ if($stillAlive.Count){throw 'Owned app remained alive'}
 foreach($relative in @('profile','private','workspace','release.zip','app','QaDriver.exe')){
  $target=[IO.Path]::GetFullPath((Join-Path $root $relative))
  if(!$target.StartsWith([IO.Path]::GetFullPath($root)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Cleanup target escaped'}
- if(Test-Path -LiteralPath $target){Remove-Item -LiteralPath $target -Force -Recurse}
+ if(Test-Path -LiteralPath $target){
+  for($i=0;$i -lt 5;$i++){
+   try{Remove-Item -LiteralPath $target -Force -Recurse;break}catch{if($i -eq 4){throw};Start-Sleep -Seconds 1}
+  }
+ }
 }
 @{ownedDriverStopped=$true;privateFilesRemoved=$true;runnerDisposable=$true;releaseModified=$false;accountRevocationPerformed=$false} | ConvertTo-Json | Set-Content "$root/public/cleanup.json"

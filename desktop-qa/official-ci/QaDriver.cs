@@ -441,7 +441,7 @@ class QaDriver {
             Save(Path.Combine(Root,"handoff","challenge.json"),Encrypt(codes[0],url,context));Event("ENCRYPTED_CHALLENGE_READY");
             if(S(C,"stage")=="browser"){
                 Receipt["newDeviceChallengeObserved"]=true;Receipt["accountApprovalSent"]=false;
-                var cancel=Buttons("取消");Require(cancel.Count==1,"CANCEL_NOT_UNIQUE");Click(cancel[0],App.MainWindowHandle);
+                Require(Buttons("取消").Count==1,"CANCEL_NOT_UNIQUE");Button("取消");
                 Require(Until(()=>Buttons("登录").Count==1,10),"CANCEL_NOT_OBSERVED");
                 Receipt["pendingLoginCancelled"]=true;status="PASS";code="BROWSER_CHALLENGE_ONLY";return 0;
             }
