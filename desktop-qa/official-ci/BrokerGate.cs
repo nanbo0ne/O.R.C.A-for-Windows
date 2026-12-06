@@ -15,6 +15,7 @@ class BrokerGate : IDisposable {
     public Func<string,int,Dictionary<string,object>> Wait;
     public Dictionary<string,object> Context;
     public string Prompt;
+    public string TicketNonce,ExpectedPath;public int Quantity;
     public bool Offline;
     readonly object sync=new object();
     int ordinal;long reserved;bool stopped;
@@ -34,9 +35,10 @@ class BrokerGate : IDisposable {
         return json.Serialize(value);
     }
     public string ReceiverPublic(){var p=receiver.ExportParameters(false);return B64(Bytes(json.Serialize(new {n=B64(p.Modulus),e=B64(p.Exponent)})));}
-    public Dictionary<string,object> Open(Dictionary<string,object> e){
+    public Dictionary<string,object> Open(Dictionary<string,object> e,string stage){
         var ctx=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(Convert.FromBase64String(S(e,"context"))));
         foreach(var k in new[]{"repo","run_id","attempt","version","challenge"})Need(S(ctx,k)==S(Context,k),"BROKER_CONTEXT");
+        Need(S(ctx,"stage")==stage,"BROKER_STAGE");
         long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds(),expires=Convert.ToInt64(ctx["expires"]);
         Need(expires>now&&expires<=now+300,"BROKER_EXPIRED");
         byte[] material=receiver.Decrypt(Convert.FromBase64String(S(e,"wrapped")),RSAEncryptionPadding.OaepSHA256);
@@ -61,16 +63,29 @@ class BrokerGate : IDisposable {
             var body=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(original));
             var messages=((System.Collections.IEnumerable)body["messages"]).Cast<Dictionary<string,object>>().ToList();
             if(messages.Count(m=>S(m,"role")=="user"&&Convert.ToString(m["content"])==Prompt)!=1)throw new ArgumentException("BROKER_AUXILIARY");
+            var returns=messages.Where(m=>S(m,"role")=="tool").ToList();
+            if(ordinal==0)Need(returns.Count==0,"BROKER_PREEXISTING_HISTORY");
+            else {
+                var calls=messages.Where(m=>S(m,"role")=="assistant"&&m.ContainsKey("tool_calls")).SelectMany(m=>((System.Collections.IEnumerable)m["tool_calls"]).Cast<Dictionary<string,object>>()).ToList();
+                Need(calls.Count==1&&returns.Count==1&&S(calls[0],"id")==S(returns[0],"tool_call_id"),"BROKER_TOOL_PAIR");
+                var function=(Dictionary<string,object>)calls[0]["function"];
+                var args=json.Deserialize<Dictionary<string,object>>(S(function,"arguments"));
+                Need(S(function,"name")=="read_file"&&args.Count==1&&String.Equals(S(args,"path"),ExpectedPath,StringComparison.OrdinalIgnoreCase),"BROKER_TOOL_PATH");
+                string result=Convert.ToString(returns[0]["content"]);
+                Need(result.Contains("票据："+TicketNonce)&&result.Contains("数量："+Quantity),"BROKER_TOOL_CONTENT");
+            }
             ordinal++;string offer=Guid.NewGuid().ToString("N"),originalHash=Sha(original);
             var context=new Dictionary<string,object>(Context);context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;context["stage"]="broker-request";
             Publish("request-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,original_sha256=originalHash,body=B64(original),
                 credential_sha256=Sha(Bytes(credential)),prompt=Prompt,receiver_public=ReceiverPublic(),offline=Offline},context));
-            var permit=Open(Wait("broker-permit",200));
+            var permit=Open(Wait("broker-permit",200),"broker-permit");
             Need(S(permit,"offer")==offer&&Convert.ToInt32(permit["ordinal"])==ordinal&&S(permit,"original_sha256")==originalHash,"BROKER_OFFER_BINDING");
             Need(Convert.ToBoolean(permit["offline"])==Offline,"BROKER_MODE");
             var wire=Convert.FromBase64String(S(permit,"wire"));
             Need(wire.Length>0&&wire.Length<=262144&&Sha(wire)==S(permit,"wire_sha256"),"BROKER_WIRE_HASH");
             var prepared=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(wire));
+            var allowed=new[]{"model","messages","tools","stream","stream_options","max_tokens","n","reasoning_effort","chat_template_kwargs"};
+            Need(prepared.Keys.All(allowed.Contains),"BROKER_UNKNOWN_FIELD");
             Need(Convert.ToString(prepared["model"])==Convert.ToString(body["model"])&&Convert.ToInt32(prepared["max_tokens"])<=128&&Convert.ToInt32(prepared["max_tokens"])>0,"BROKER_WIRE_SCOPE");
             var selected=((System.Collections.IEnumerable)prepared["tools"]).Cast<Dictionary<string,object>>().ToList();
             Need(selected.Count==1&&S((Dictionary<string,object>)selected[0]["function"],"name")=="read_file","BROKER_TOOL_SCOPE");
@@ -88,7 +103,7 @@ class BrokerGate : IDisposable {
             context=new Dictionary<string,object>(Context);context["stage"]="broker-result";context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;
             Publish("result-"+ordinal,Encrypt(new {ordinal=ordinal,offer=offer,wire_sha256=Sha(wire),status=response.Item1,
                 request_id=response.Item2,response_sha256=Sha(response.Item3),offline=Offline},context));
-            var settled=Open(Wait("broker-settled",180));
+            var settled=Open(Wait("broker-settled",180),"broker-settled");
             Need(Convert.ToBoolean(settled["offline"])==Offline,"BROKER_SETTLEMENT_MODE");
             Need(S(settled,"offer")==offer&&Convert.ToInt32(settled["ordinal"])==ordinal&&S(settled,"wire_sha256")==Sha(wire)&&
                 S(settled,"request_id")==response.Item2&&Convert.ToBoolean(settled["balanced"])&&Convert.ToInt64(settled["charged_micros"])<=amount&&Convert.ToInt64(settled["charged_micros"])>=0,"BROKER_SETTLEMENT");

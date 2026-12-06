@@ -109,3 +109,21 @@ EXE and tool executor, not model intelligence, billing, or real account login.
 Receipts contain hashes/counts only; raw requests can be exported only through
 the optional ephemeral public-key envelope. The test uses disposable runner
 Edge and a disposable TLS proxy, never the personal browser.
+
+## Per-request Broker
+
+`broker-contract` executes the formal EXE against the scripted peer while an
+external local operator processes encrypted request/result artifacts. It tests
+the exact same one-use rendezvous as `broker`, without SSH or production egress.
+`broker` cannot use the legacy GO. It requires an authenticated new device
+challenge, salted account UI identity, and an individually signed AND encrypted
+permit for each original body hash, prepared wire hash, offer, ordinal and run.
+Only the prepared bytes are forwarded, with one read_file schema and <=128 output
+tokens. The complete system/history is retained. No next response is released
+to the EXE before a matching encrypted settlement acknowledgement arrives.
+All offers/results/permits are encrypted to one-run keys; no raw conversation,
+credential, SSH identity, or private parent window is an artifact/input.
+Real permits are generated locally only after live account/hash/count/budget
+checks and an explicit local parent window. CI independently rechecks the
+authenticated catalog generation before dispatch. Missing generation refuses.
+This is not atomic server-side budget enforcement or a performance test.

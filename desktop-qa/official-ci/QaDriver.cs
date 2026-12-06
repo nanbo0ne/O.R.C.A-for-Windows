@@ -376,8 +376,9 @@ class QaDriver {
     static void RunSyntheticExchange(){
         var exchange=new SyntheticExchange(Hex(12),Hex(16),137);
         exchange.ToolPath=Path.Combine(Root,"workspace",exchange.FileName);
+        if(BrowserProbe.Broker!=null)exchange.Prompt="["+exchange.Marker+"] 只调用一次 read_file 读取 "+exchange.ToolPath+"。禁止其他工具、网络和写文件。最终只输出 JSON：ticket 与 quantity，quantity 为整数。不要解释。";
         BrowserProbe.Exchange=exchange;
-        if(BrowserProbe.Broker!=null)BrowserProbe.Broker.Prompt=exchange.Prompt;
+        if(BrowserProbe.Broker!=null){BrowserProbe.Broker.Prompt=exchange.Prompt;BrowserProbe.Broker.TicketNonce=exchange.Nonce;BrowserProbe.Broker.Quantity=exchange.Quantity;BrowserProbe.Broker.ExpectedPath=exchange.ToolPath;}
         Require(Text(Window()).Contains("需要批准"),"SYNTHETIC_APPROVAL_MODE");
         File.WriteAllText(exchange.ToolPath,"票据："+exchange.Nonce+"\n数量："+exchange.Quantity+"\n",new UTF8Encoding(false));
         var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();

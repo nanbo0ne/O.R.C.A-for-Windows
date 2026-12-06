@@ -10,7 +10,8 @@ using System.Web.Script.Serialization;
 class SyntheticExchange {
     readonly object sync=new object();
     readonly JavaScriptSerializer json=new JavaScriptSerializer {MaxJsonLength=524288};
-    public readonly string Marker,Prompt,Nonce,FileName="ticket.txt",CallId;
+    public readonly string Marker,Nonce,FileName="ticket.txt",CallId;
+    public string Prompt;
     public readonly int Quantity;
     public string ToolPath="ticket.txt";
     public readonly List<byte[]> Bodies=new List<byte[]>();
