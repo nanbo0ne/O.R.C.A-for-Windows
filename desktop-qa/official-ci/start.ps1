@@ -46,10 +46,14 @@ $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
 if($context.stage -eq 'login'){
  if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable runner required for certificate'}
+ Write-Output 'Preparing disposable catalog TLS identity'
  $cert=New-SelfSignedCertificate -DnsName 'router.aichat.diy' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
- $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
- $store.Open('ReadWrite');try{$store.Add($cert)}finally{$store.Close()}
  $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
+ [IO.File]::WriteAllBytes("$root/private/catalog.cer",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+ $install=Start-Process -FilePath "$env:WINDIR/System32/certutil.exe" -ArgumentList @('-user','-f','-addstore','Root',"`"$root/private/catalog.cer`"") -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root/private/cert.stdout" -RedirectStandardError "$root/private/cert.stderr"
+ if(!$install.WaitForExit(15000)){Stop-Process -Id $install.Id -Force;throw 'CATALOG_TRUST_TIMEOUT'}
+ if($install.ExitCode -ne 0){throw 'CATALOG_TRUST_FAILED'}
+ Write-Output 'Disposable catalog identity prepared'
  [IO.File]::WriteAllBytes("$root/private/catalog.pfx",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx,''))
 }
 $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/config.json" -Encoding utf8
