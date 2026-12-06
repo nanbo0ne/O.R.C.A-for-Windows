@@ -114,14 +114,19 @@ class QaDriver {
         mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(350);
     }
     static void Button(string label){
-        var b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");
-        ShowWindow(App.MainWindowHandle,5);uint pid;uint previous=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
-        bool attached=previous!=0&&previous!=current&&AttachThreadInput(current,previous,true);
-        try{SetForegroundWindow(App.MainWindowHandle);}finally{if(attached)AttachThreadInput(current,previous,false);}
-        bool focused=false;
-        for(int n=0;n<5&&!focused;n++){b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");b[0].SetFocus();Thread.Sleep(150);focused=b[0].Current.HasKeyboardFocus;}
-        Require(focused,"BUTTON_FOCUS_REFUSED");
-        Press(0x20);Thread.Sleep(350);
+        // Reacquire an element replaced during first-run rendering. Never retry
+        // after sending the key: a stale completion is not authority to click twice.
+        for(int attempt=0;attempt<5;attempt++){
+            try{
+                var b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");
+                ShowWindow(App.MainWindowHandle,5);uint pid;uint previous=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
+                bool attached=previous!=0&&previous!=current&&AttachThreadInput(current,previous,true);
+                try{SetForegroundWindow(App.MainWindowHandle);}finally{if(attached)AttachThreadInput(current,previous,false);}
+                b[0].SetFocus();Thread.Sleep(150);Require(b[0].Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");
+            }catch(ElementNotAvailableException){Thread.Sleep(200);continue;}
+            Press(0x20);Thread.Sleep(350);return;
+        }
+        throw new Exception("BUTTON_ELEMENT_STALE");
     }
     static bool Until(Func<bool> predicate,int seconds){var until=DateTime.UtcNow.AddSeconds(seconds);while(DateTime.UtcNow<until){Bound();try{if(predicate())return true;}catch(ElementNotAvailableException){}Thread.Sleep(700);}return false;}
 
