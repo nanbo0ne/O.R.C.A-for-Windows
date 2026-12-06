@@ -20,6 +20,7 @@ class BrokerGate : IDisposable {
     int ordinal;long reserved;bool stopped;
     public int Settled;public bool ToolReturn;
     public long Generation;
+    public string Failure;
     static string B64(byte[] b){return Convert.ToBase64String(b);}
     static byte[] Bytes(string s){return Encoding.UTF8.GetBytes(s);}
     static string Sha(byte[] raw){using(var h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(raw)).Replace("-","").ToLowerInvariant();}
@@ -93,7 +94,7 @@ class BrokerGate : IDisposable {
             Need(response.Item1==200,"BROKER_RESPONSE_STATUS");Settled++;
             ToolReturn=messages.Any(m=>S(m,"role")=="tool");
             return response.Item3;
-        }catch(ArgumentException){throw;}catch{stopped=true;throw;}
+        }catch(ArgumentException){throw;}catch(InvalidOperationException error){Failure=error.Message;stopped=true;throw;}catch{Failure="BROKER_TRANSPORT_FAILURE";stopped=true;throw;}
         finally{System.Threading.Monitor.Exit(sync);}
     }
     public void Dispose(){stopped=true;receiver.Dispose();}

@@ -384,7 +384,8 @@ class QaDriver {
         Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");
         Click(editors[0],App.MainWindowHandle);Type(exchange.Prompt);Press(0x0d);
         Event("SYNTHETIC_MARKED_USER_SENT");
-        Require(Until(()=>ActiveToolApproval(),BrowserProbe.Broker!=null?480:40),"SYNTHETIC_NO_TOOL_APPROVAL");
+        Require(Until(()=>ActiveToolApproval()||BrowserProbe.Broker!=null&&BrowserProbe.Broker.Failure!=null,BrowserProbe.Broker!=null?480:40),"SYNTHETIC_NO_TOOL_APPROVAL");
+        if(BrowserProbe.Broker!=null)Require(BrowserProbe.Broker.Failure==null,BrowserProbe.Broker.Failure??"BROKER_UNKNOWN_FAILURE");
         if(Buttons("详情").Count==1)Button("详情");
         string scope=null;
         foreach(var label in Elements(Window()).Where(e=>Name(e)=="read_file")){

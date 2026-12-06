@@ -103,7 +103,7 @@ class OwnedBrowser : IDisposable {
                     var answer=Broker.Forward(captured,headers["Authorization"].Substring(7),(wire,idem)=>{
                         var proof=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");proof.Proxy=null;proof.AllowAutoRedirect=false;proof.Timeout=8000;
                         proof.Headers["Authorization"]=headers["Authorization"];
-                        using(var r=proof.GetResponse())using(var reader=new StreamReader(r.GetResponseStream())){
+                        using(var proofResponse=proof.GetResponse())using(var reader=new StreamReader(proofResponse.GetResponseStream())){
                             var catalog=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
                             string model=Convert.ToString(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(wire))["model"]);
                             var rows=((System.Collections.IEnumerable)catalog["data"]).Cast<Dictionary<string,object>>().Where(row=>Convert.ToString(row["id"])==model).ToList();
