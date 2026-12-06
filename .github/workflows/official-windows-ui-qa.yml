@@ -110,8 +110,40 @@ jobs:
         shell: pwsh
         run: ./desktop-qa/official-ci/test-context.ps1
       - name: Prepare fixed release and launch interactive probe
+        if: env.QA_STAGE != 'login'
         shell: pwsh
         run: ./desktop-qa/official-ci/start.ps1
+      - name: Own login process and upload encrypted handoff
+        if: env.QA_STAGE == 'login'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const cp = require('child_process');
+            const fs = require('fs');
+            const path = require('path');
+            const root = path.join(process.env.RUNNER_TEMP, 'orca-official-ci');
+            const child = cp.spawn('pwsh', ['-NoProfile','-File','desktop-qa/official-ci/start.ps1'], {
+              env: {...process.env, QA_HOLD_OWNER:'true'}, stdio:['ignore','inherit','inherit']
+            });
+            let ended = false;
+            const result = new Promise(resolve => child.on('exit', code => { ended=true; resolve(code); }));
+            let uploaded=false;
+            const deadline=Date.now()+420000;
+            while(!ended && Date.now()<deadline){
+              const challenge=path.join(root,'handoff','challenge.json');
+              if(!uploaded && fs.existsSync(challenge)){
+                const action=path.join(path.dirname(process.env.RUNNER_WORKSPACE),'_actions','actions','upload-artifact','v4','dist','upload','index.js');
+                const r=cp.spawnSync(process.execPath,[action],{stdio:['ignore','inherit','inherit'],env:{...process.env,
+                  INPUT_NAME:`qa-challenge-${process.env.QA_RUN_ID}-${process.env.QA_ATTEMPT}`,
+                  INPUT_PATH:challenge,'INPUT_RETENTION-DAYS':'1','INPUT_IF-NO-FILES-FOUND':'error',
+                  'INPUT_INCLUDE-HIDDEN-FILES':'false','INPUT_COMPRESSION-LEVEL':'6'}});
+                if(r.status!==0){child.kill(); throw new Error('ENCRYPTED_UPLOAD_FAILED');}
+                uploaded=true;
+              }
+              await new Promise(resolve=>setTimeout(resolve,300));
+            }
+            if(!ended){child.kill();throw new Error('LOGIN_OWNER_TIMEOUT');}
+            if(await result!==0)throw new Error('LOGIN_OWNER_FAILED');
       - name: Await safe preflight or encrypted handoff
         shell: pwsh
         run: |
@@ -124,7 +156,7 @@ jobs:
           }
           if(!(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){throw 'No bounded UI handoff'}
       - name: Upload encrypted challenge only
-        if: env.QA_STAGE != 'preflight'
+        if: env.QA_STAGE != 'preflight' && env.QA_STAGE != 'login'
         uses: actions/upload-artifact@v4
         with:
           name: qa-challenge-${{ github.run_id }}-${{ github.run_attempt }}

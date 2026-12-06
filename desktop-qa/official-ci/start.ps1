@@ -77,4 +77,7 @@ if($context.stage -in @('preflight','browser')){
  while((Get-Date) -lt $end -and !(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){
   if($driver.HasExited){break};Start-Sleep -Milliseconds 300
  }
+ if($env:QA_HOLD_OWNER -eq 'true'){
+  if(!$driver.WaitForExit(360000)){throw 'LOGIN_OWNER_DEADLINE'}
+ }
 }
