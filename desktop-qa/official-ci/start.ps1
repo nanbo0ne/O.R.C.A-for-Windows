@@ -49,12 +49,12 @@ $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/con
 # This task explicitly tests visible Windows UI; do not suppress its first window.
 $driver=Start-Process -FilePath "$root/QaDriver.exe" -ArgumentList @("`"$root/private/config.json`"") -PassThru -WindowStyle Normal -RedirectStandardOutput "$root/private/driver.stdout" -RedirectStandardError "$root/private/driver.stderr"
 @{pid=$driver.Id;exe="$root/QaDriver.exe";startTicks=$driver.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content "$root/private/driver.json"
-if($context.stage -eq 'preflight'){
+if($context.stage -in @('preflight','browser')){
  # Keep the UI driver owned by this step until its bounded preflight ends.
  $completed=$driver.WaitForExit(180000)
  if(!$completed){
-  @{status='FAIL';code='EXTERNAL_PREFLIGHT_DEADLINE';stage='preflight';modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
+  @{status='FAIL';code='EXTERNAL_UI_DEADLINE';stage=$context.stage;modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
  }elseif(!(Test-Path "$root/public/done.json")){
-  @{status='FAIL';code='DRIVER_EXIT_WITHOUT_RECEIPT';exitCode=$driver.ExitCode;stage='preflight';modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
+  @{status='FAIL';code='DRIVER_EXIT_WITHOUT_RECEIPT';exitCode=$driver.ExitCode;stage=$context.stage;modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
  }
 }

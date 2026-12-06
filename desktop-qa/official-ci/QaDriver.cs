@@ -375,6 +375,12 @@ class QaDriver {
             Require(codes.Count==1&&url=="https://login.aichat.diy/desktop?code="+codes[0],"CODE_URL_MISMATCH");
             var context=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","challenge"},{"expires",Epoch()+120}};
             Save(Path.Combine(Root,"handoff","challenge.json"),Encrypt(codes[0],url,context));Event("ENCRYPTED_CHALLENGE_READY");
+            if(S(C,"stage")=="browser"){
+                Receipt["newDeviceChallengeObserved"]=true;Receipt["accountApprovalSent"]=false;
+                var cancel=Buttons("取消");Require(cancel.Count==1,"CANCEL_NOT_UNIQUE");Click(cancel[0],App.MainWindowHandle);
+                Require(Until(()=>Buttons("登录").Count==1,10),"CANCEL_NOT_OBSERVED");
+                Receipt["pendingLoginCancelled"]=true;status="PASS";code="BROWSER_CHALLENGE_ONLY";return 0;
+            }
             var identity=WaitControl("identity",150);AccountUiHash=S(identity,"account_ui_hash");
             Require(Regex.IsMatch(AccountUiHash,"^[a-f0-9]{64}$"),"ACCOUNT_IDENTITY_HASH_INVALID");
             Require(Until(()=>AccountButtons().Count==1,30),"ACCOUNT_NOT_APPROVED");LoggedIn=true;

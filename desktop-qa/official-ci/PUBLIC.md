@@ -5,7 +5,9 @@ the product. A push to `codex/official-windows-ui-qa` runs only version3.0.20
 preflight: native window/input/screen checks and Chinese startup UI, no device
 authorization and no model prompt. Other branches do not trigger this workflow.
 
-Manual dispatch supports `preflight`, `login`, and `agent`. Start with preflight.
+Manual dispatch supports `preflight`, `browser`, `login`, and `agent`. Start with preflight.
+The browser stage only verifies a public challenge, cancels the pending login,
+and exits. It never approves an account or sends a model prompt.
 A hosted runner without an interactive input desktop reports a failure instead
 of substituting headless browser or DOM actions. Installation success alone is
 not UI evidence. No current hosted UI result is asserted by this source package.

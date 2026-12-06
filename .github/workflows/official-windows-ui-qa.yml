@@ -29,9 +29,9 @@ on:
         description: 'signal only: base64 signed public control, never username/code/token'
         type: string
       stage:
-        description: 'preflight has no login network; login stops before model; agent requires signed go'
+        description: 'preflight: no login; browser: public challenge only; login/agent require external controls'
         type: choice
-        options: [preflight, login, agent]
+        options: [preflight, browser, login, agent]
         default: preflight
 
 permissions:

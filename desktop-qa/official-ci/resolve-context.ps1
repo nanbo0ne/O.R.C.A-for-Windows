@@ -12,7 +12,7 @@ function Resolve-QaContext {
   if($ref -ne 'refs/heads/codex/official-windows-ui-qa'){throw 'PUSH_REF_REFUSED'}
   $version='3.0.20';$stage='preflight';$key=''
  }elseif($event -ne 'workflow_dispatch'){throw 'EVENT_REFUSED'}
- if($stage -notin @('preflight','login','agent')){throw 'STAGE_REFUSED'}
+ if($stage -notin @('preflight','browser','login','agent')){throw 'STAGE_REFUSED'}
  if($version -notin @('3.0.19','3.0.20')){throw 'VERSION_REFUSED'}
  $run=Value 'QA_RUN_ID' (Value 'GITHUB_RUN_ID')
  $attempt=Value 'QA_ATTEMPT' (Value 'GITHUB_RUN_ATTEMPT')
