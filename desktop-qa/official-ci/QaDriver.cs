@@ -96,7 +96,13 @@ class QaDriver {
         SetCursorPos((int)(r.Left+r.Width/2),(int)(r.Top+r.Height/2));
         mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(350);
     }
-    static void Button(string label){var b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");Click(b[0],App.MainWindowHandle);}
+    static void Button(string label){
+        var b=Buttons(label);Require(b.Count==1,"BUTTON_NOT_UNIQUE");
+        ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);
+        b[0].SetFocus();Thread.Sleep(120);
+        Require(b[0].Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");
+        Press(0x20);Thread.Sleep(350);
+    }
     static bool Until(Func<bool> predicate,int seconds){var until=DateTime.UtcNow.AddSeconds(seconds);while(DateTime.UtcNow<until){Bound();try{if(predicate())return true;}catch(ElementNotAvailableException){}Thread.Sleep(700);}return false;}
 
     static RSA LoadPublic(string encoded){
