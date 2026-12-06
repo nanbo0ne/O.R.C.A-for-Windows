@@ -414,8 +414,9 @@ class QaDriver {
     static void AddLegacyEmptyKey(){
         Enter("LEGACY_EMPTY_KEY_UI");
         Button("设置");
-        Require(Until(()=>Buttons("模型服务").Count==1||Buttons("模型").Count==1,10),"LEGACY_SETTINGS_NOT_OPEN");
-        if(Buttons("模型").Count==1)Button("模型");else Button("模型服务");
+        Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Button&&Name(e).StartsWith("模型",StringComparison.Ordinal)),10),"LEGACY_SETTINGS_NOT_OPEN");
+        var modelTabs=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&Name(e).StartsWith("模型",StringComparison.Ordinal)).ToList();
+        Require(modelTabs.Count==1,"LEGACY_MODEL_TAB_NOT_UNIQUE");Click(modelTabs[0],App.MainWindowHandle);
         Require(Until(()=>Buttons("+ 添加模型服务").Count==1,10),"LEGACY_ADD_PROVIDER_MISSING");
         Button("+ 添加模型服务");
         Require(Until(()=>Buttons("官方供应商").Count==1,10),"LEGACY_OFFICIAL_TAB_MISSING");
