@@ -159,7 +159,7 @@ class QaDriver {
         }}
     static Dictionary<string,object> Control(string kind){
         var listing=Obj(Encoding.UTF8.GetString(Get("https://api.github.com/repos/"+Repo+"/actions/artifacts?per_page=100")));
-        foreach(var a in (object[])listing["artifacts"]){
+        foreach(var a in (System.Collections.IEnumerable)listing["artifacts"]){
             var artifact=(Dictionary<string,object>)a;var name=S(artifact,"name");
             if(!name.StartsWith("qa-control-"+Run+"-"+kind+"-",StringComparison.Ordinal)||Convert.ToBoolean(artifact["expired"]))continue;
             var id=S(artifact,"id");if(UsedSignals.Contains(id))continue;UsedSignals.Add(id);
@@ -477,7 +477,7 @@ class QaDriver {
                 defaultBrowserObserved=true,origin="https://login.aichat.diy/desktop",catalogObserved=true,modelLabelCandidates=labels,modelPromptSent=false});
             if(S(C,"stage")=="agent")Agent();
             SignOut();status="PASS";code="REQUESTED_STAGE_COMPLETED";return 0;
-        }catch(Exception ex){code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
+        }catch(Exception ex){Receipt["failureType"]=ex.GetType().Name;Receipt["failurePhase"]=Phase;code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
         finally{
             Finished=true;
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}

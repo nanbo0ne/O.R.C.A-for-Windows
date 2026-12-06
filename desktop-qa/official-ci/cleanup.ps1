@@ -46,7 +46,7 @@ $thumbFile=Join-Path $root 'private/catalog-cert-thumbprint.txt'
 if($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path $thumbFile)){
  $thumb=(Get-Content -Raw $thumbFile).Trim()
  if($thumb -notmatch '^[A-F0-9]{40}$'){throw 'Certificate identity refused'}
- foreach($store in @('Root','My')){
+ foreach($store in @('My')){
   $target="Cert:\CurrentUser\$store\$thumb"
   if(Test-Path $target){Remove-Item -LiteralPath $target -Force}
  }
