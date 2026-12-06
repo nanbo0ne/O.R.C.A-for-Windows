@@ -98,6 +98,7 @@ class QaDriver {
     static string Text(AutomationElement w){return String.Join("\n",Elements(w).Select(Name));}
     static List<AutomationElement> Buttons(string label){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button && Name(e)==label && e.Current.IsEnabled && !e.Current.IsOffscreen).ToList();}
     static List<AutomationElement> AccountButtons(){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&e.Current.IsEnabled&&!e.Current.IsOffscreen&&Sha(Bytes(Challenge+"\0"+Name(e)))==AccountUiHash).ToList();}
+    static bool ActiveToolApproval(){return Elements(Window()).Any(e=>!e.Current.IsOffscreen&&e.Current.IsEnabled&&e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次",StringComparison.Ordinal));}
     static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");FocusPress(matches[0]);}
     static void FocusPress(AutomationElement e){
         ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);e.SetFocus();Thread.Sleep(200);
@@ -183,7 +184,7 @@ class QaDriver {
             Thread.Sleep(3000);
         }throw new Exception("CONTROL_TIMEOUT");
     }
-    static void Launch(){
+    static void Launch(bool preserveProfile=false){
         var env=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         foreach(var k in new[]{"SystemRoot","WINDIR","SystemDrive","ProgramFiles","ProgramFiles(x86)","ProgramW6432","OS","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS"}){var v=Environment.GetEnvironmentVariable(k);if(v!=null)env[k]=v;}
         foreach(var k in new[]{"APPDATA","LOCALAPPDATA","HOME","USERPROFILE","TEMP","TMP","WEBVIEW2_USER_DATA_FOLDER"}){var p=Path.Combine(Root,"profile",k);Directory.CreateDirectory(p);env[k]=p;}
@@ -193,8 +194,11 @@ class QaDriver {
         if(BrowserProbe!=null){var proxy="http://127.0.0.1:"+BrowserProbe.ProxyPort;env["HTTPS_PROXY"]=proxy;env["HTTP_PROXY"]=proxy;env["NO_PROXY"]="";
             proxyConfig="\n[network]\nproxy_mode = \"custom\"\nproxy_url = \""+proxy+"\"\n";}
         var cfg=Path.Combine(env["APPDATA"],"orca");Directory.CreateDirectory(cfg);
+        if(!preserveProfile){
+        Require(!File.Exists(Path.Combine(cfg,"config.toml")),"FRESH_PROFILE_REQUIRED");
         File.WriteAllText(Path.Combine(cfg,"config.toml"),"language = \"zh\"\n[desktop]\nlanguage = \"zh\"\nui_style = \"modern\"\nclose_behavior = \"quit\"\ncheck_updates = false\nassistant_auto_memory_enabled = false\nassistant_memory_recall_enabled = false\n[permissions]\nmode = \"ask\"\nask = [\"read_file\"]\ndeny = [\"bash\", \"write_file\", \"edit_file\", \"multi_edit\", \"web_fetch\", \"web_search\", \"task\", \"run_skill\"]\n",new UTF8Encoding(false));
         File.AppendAllText(Path.Combine(cfg,"config.toml"),proxyConfig,new UTF8Encoding(false));
+        }else Require(File.Exists(Path.Combine(cfg,"config.toml")),"RESTART_PROFILE_MISSING");
         var block=String.Join("\0",env.Select(p=>p.Key+"="+p.Value))+"\0\0";var ptr=Marshal.StringToHGlobalUni(block);
         var si=new STARTUPINFO{cb=Marshal.SizeOf(typeof(STARTUPINFO))};PI pi;
         Job=CreateJobObject(IntPtr.Zero,null);var limits=new EXTENDED();limits.basic.flags=0x2000;
@@ -357,14 +361,15 @@ class QaDriver {
         Require(scope.Split('\n').Any(s=>s.Trim()=="ticket.txt"||String.Equals(s.Trim(),expectedPath,StringComparison.OrdinalIgnoreCase)),"TOOL_PATH_NOT_EXACT");
         var allowed=Buttons("允许一次");if(allowed.Count==0)allowed=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次")).ToList();
         Require(allowed.Count==1,"TOOL_ALLOW_NOT_UNIQUE");FocusPress(allowed[0]);Event("READ_FILE_ALLOWED_ONCE");
-        Require(Until(()=>!Text(Window()).Contains("允许工具调用"),8),"FIRST_TOOL_DIALOG_DID_NOT_DISMISS");
+        Require(Until(()=>!ActiveToolApproval(),8),"FIRST_TOOL_DIALOG_DID_NOT_DISMISS");
         bool correct=false;var deadline=DateTime.UtcNow.AddSeconds(180);bool executionObserved=false;
+        var observation=new ToolObservation();observation.Observe(false,false,false,false);
         while(DateTime.UtcNow<deadline){Bound();string view=Text(Window());
-            Require(!view.Contains("允许工具调用"),"SECOND_TOOL_REFUSED");
+            Require(!ActiveToolApproval(),"SECOND_TOOL_REFUSED");
             if(!executionObserved){
-                var cards=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e).Contains("read_file")&&Name(e).Contains("ticket.txt")).ToList();
+                var cards=Elements(Window()).Where(e=>!e.Current.IsOffscreen&&e.Current.ControlType==ControlType.Button&&Name(e).Contains("read_file")&&Name(e).Contains("ticket.txt")).ToList();
                 if(cards.Count==1){
-                    Click(cards[0],App.MainWindowHandle);
+                    FocusPress(cards[0]);
                     var parent=TreeWalker.ControlViewWalker.GetParent(cards[0]);
                     for(int d=0;d<4&&parent!=null;d++,parent=TreeWalker.ControlViewWalker.GetParent(parent)){
                         string body=Text(parent);if(body.Contains("给 O.R.C.A."))break;
@@ -374,7 +379,7 @@ class QaDriver {
             }
             var matches=Regex.Matches(view,@"\{[^{}]{0,1000}\}");
             foreach(Match m in matches)try{var parsed=Obj(m.Value);if(parsed.Count==2&&S(parsed,"ticket")==nonce&&Convert.ToInt32(parsed["quantity"])==qty)correct=true;}catch{}
-            if(correct&&Buttons("发送（Enter）").Count==1)break;
+            if(observation.Observe(false,correct,executionObserved,Buttons("发送（Enter）").Count==1)==ToolObservation.State.Complete)break;
             Thread.Sleep(1000);
         }
         Require(correct&&executionObserved,"FINAL_OR_TOOL_RECEIPT_MISSING");
@@ -387,6 +392,7 @@ class QaDriver {
         Receipt["settlement"]=sr;Event("HOST_SETTLEMENT_VERIFIED");
     }
     static int Main(string[] args){
+        if(args.Length==1&&args[0]=="--tool-observation-test")return ToolObservation.SelfTest();
         if(args.Length==1&&args[0]=="--url-policy-test"){
             if(!OwnedBrowser.ExactDesktop("https://login.aichat.diy/desktop?code=ABCD-EFGH"))return 6;
             foreach(var value in new[]{"http://login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy.evil/desktop?code=ABCD-EFGH","https://login.aichat.diy/admin?code=ABCD-EFGH","https://user@login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy/desktop?code=ABCD-EFGH&x=1","https://login.aichat.diy/desktop?code=ABCD-EFGH#x"})if(OwnedBrowser.ExactDesktop(value))return 7;
@@ -424,8 +430,8 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
-            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"){
-                BrowserProbe=new OwnedBrowser();BrowserProbe.Start(Root);
+            if(S(C,"stage")=="browser"||S(C,"stage")=="login"||S(C,"stage")=="agent"||S(C,"stage")=="contract"){
+                BrowserProbe=new OwnedBrowser();BrowserProbe.SyntheticOnly=S(C,"stage")=="contract";BrowserProbe.Start(Root);
                 if(S(C,"stage")!="browser")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
                 Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
                 Event("NEUTRAL_EDGE_CDP_READY");
@@ -447,7 +453,7 @@ class QaDriver {
             if(Buttons("暂不配置，进入应用").Count==1){Button("暂不配置，进入应用");Require(Until(()=>Buttons("暂不配置，进入应用").Count==0,10),"ONBOARDING_NOT_DISMISSED");}
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
-            PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
+            if(S(C,"stage")!="contract")PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
             Button("登录");
             Require(Until(()=>Text(Window()).Contains("等待授权")||Text(Window()).Contains("登录网络不可用")||Text(Window()).Contains("登录服务响应异常"),35),"LOGIN_CLICK_NO_STATE_CHANGE");
             Require(!Text(Window()).Contains("登录网络不可用")&&!Text(Window()).Contains("登录服务响应异常"),"LOGIN_START_FAILED");
@@ -455,6 +461,17 @@ class QaDriver {
             Require(Until(()=>Text(Window()).Contains("等待授权"),20),"DEVICE_UI_MISSING");
             var codes=Elements(Window()).Select(Name).Where(n=>Regex.IsMatch(n,"^[A-Z2-9]{4}-[A-Z2-9]{4}$")).Distinct().ToList();
             Require(codes.Count==1&&url=="https://login.aichat.diy/desktop?code="+codes[0],"CODE_URL_MISMATCH");
+            if(S(C,"stage")=="contract"){
+                AccountUiHash=Sha(Bytes(Challenge+"\0synthetic-account"));BrowserProbe.SyntheticApproved=true;
+                bool contractSigned=Until(()=>AccountButtons().Count==1,20);
+                Receipt["syntheticOnly"]=true;Receipt["networkUpstreamConnections"]=0;Receipt["contractSignedIn"]=contractSigned;
+                string current=Text(Window());Receipt["unknownModelErrorObserved"]=current.Contains("unknown model");
+                Receipt["stillShowsLogin"]=Buttons("登录").Count==1;
+                Receipt["syntheticCatalogServed"]=BrowserProbe.CatalogReads>0;
+                if(Version=="3.0.19")Require(!contractSigned&&Convert.ToBoolean(Receipt["unknownModelErrorObserved"])&&Convert.ToBoolean(Receipt["syntheticCatalogServed"]),"OLD_CONTRACT_NOT_REPRODUCED");
+                else {Require(contractSigned,"NEW_CONTRACT_FAILED");LoggedIn=true;SignOut();}
+                status="PASS";code="SYNTHETIC_CONTRACT_ONLY";return 0;
+            }
             var context=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","challenge"},{"expires",Epoch()+120}};
             Save(Path.Combine(Root,"handoff","challenge.json"),Encrypt(codes[0],url,context));Event("ENCRYPTED_CHALLENGE_READY");
             if(S(C,"stage")=="browser"){
@@ -472,7 +489,7 @@ class QaDriver {
                 Receipt["initialLoginButtonObserved"]=Buttons("登录").Count==1;
                 Receipt["initialUiElementCount"]=Elements(Window()).Count;
                 Event("OLD_VERSION_INITIAL_ACCOUNT_UI_MISSING_RESTARTING_PRIVATE_PROFILE");
-                TerminateJobObject(Job,0);CloseHandle(Job);Job=IntPtr.Zero;Thread.Sleep(1500);Launch();
+                TerminateJobObject(Job,0);CloseHandle(Job);Job=IntPtr.Zero;Thread.Sleep(1500);Launch(true);
                 Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,30),"RESTART_WINDOW_MISSING");
                 signed=Until(()=>AccountButtons().Count==1,30);Receipt["privateProfileRestartRecovered"]=signed;
             }

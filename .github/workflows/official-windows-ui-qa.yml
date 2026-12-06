@@ -31,7 +31,7 @@ on:
       stage:
         description: 'preflight: no login; browser: public challenge only; login/agent require external controls'
         type: choice
-        options: [preflight, browser, login, agent]
+        options: [preflight, browser, login, agent, contract]
         default: preflight
 
 permissions:

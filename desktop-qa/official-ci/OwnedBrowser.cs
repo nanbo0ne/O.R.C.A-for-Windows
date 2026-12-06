@@ -22,9 +22,37 @@ class OwnedBrowser : IDisposable {
     public bool AgentEnabled;
     public string ExpectedModel;
     public int ModelPosts;
+    public bool SyntheticOnly, SyntheticApproved;
     public long CatalogReads,CatalogDenials;
     public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
     public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
+    void Synthetic(TcpClient client,NetworkStream stream,bool login){
+        var ok=Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");stream.Write(ok,0,ok.Length);
+        using(var tls=new SslStream(stream,false)){
+            tls.AuthenticateAsServer(catalogCertificate,false,System.Security.Authentication.SslProtocols.Tls12,false);
+            tls.ReadTimeout=10000;var header=new List<byte>();
+            while(header.Count<32768){int b=tls.ReadByte();if(b<0)return;header.Add((byte)b);int n=header.Count;if(n>=4&&header[n-4]==13&&header[n-3]==10&&header[n-2]==13&&header[n-1]==10)break;}
+            var lines=Encoding.ASCII.GetString(header.ToArray()).Split(new[]{"\r\n"},StringSplitOptions.None);
+            var first=lines[0].Split(' ');int size=0;
+            foreach(var line in lines){if(line.StartsWith("Content-Length:",StringComparison.OrdinalIgnoreCase))Int32.TryParse(line.Substring(15).Trim(),out size);}
+            if(size<0||size>65536)return;for(int n=0;n<size;n++)if(tls.ReadByte()<0)return;
+            string body="{}";int status=403;
+            if(login){
+                Interlocked.Increment(ref LoginTunnels);
+                if(first.Length==3&&first[0]=="POST"&&first[1]=="/api/app/device"){
+                    status=200;body="{\"device\":\"synthetic-device\",\"code\":\"ABCD-EFGH\",\"verifyUrl\":\"https://login.aichat.diy/desktop?code=ABCD-EFGH\",\"verify\":\"https://login.aichat.diy/desktop?code=ABCD-EFGH\",\"expiresIn\":600}";
+                }else if(first.Length==3&&first[0]=="POST"&&first[1]=="/api/app/device/poll"){
+                    status=200;body=SyntheticApproved?"{\"status\":\"approved\",\"name\":\"synthetic-account\",\"email\":\"qa@example.invalid\",\"baseUrl\":\"https://router.aichat.diy/v1\",\"apiKey\":\"synthetic-only-not-a-real-key\"}":"{\"status\":\"pending\"}";
+                }else if(first.Length==3&&first[0]=="GET"&&first[1]=="/desktop?code=ABCD-EFGH"){
+                    status=200;body="Synthetic offline device approval";
+                }
+            }else if(first.Length==3&&CatalogAllowed(first[0],first[1])){
+                Interlocked.Increment(ref CatalogReads);status=200;body="{\"data\":[{\"id\":\"lens-main\",\"display_name\":\"Synthetic Qwen local\",\"generation\":901,\"context_length\":4096,\"vision\":false}]}";
+            }
+            if(status==403)Interlocked.Increment(ref CatalogDenials);
+            var raw=Encoding.UTF8.GetBytes(body);var response=Encoding.ASCII.GetBytes("HTTP/1.1 "+status+" Response\r\nContent-Type: application/json\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(response,0,response.Length);tls.Write(raw,0,raw.Length);
+        }
+    }
     void Catalog(TcpClient client,NetworkStream stream){
         var ok=Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");stream.Write(ok,0,ok.Length);
         using(var tls=new SslStream(stream,false)){
@@ -72,6 +100,11 @@ class OwnedBrowser : IDisposable {
             while(bytes.Count<8192){int c=stream.ReadByte();if(c<0)return;bytes.Add((byte)c);int n=bytes.Count;
                 if(n>=4&&bytes[n-4]==13&&bytes[n-3]==10&&bytes[n-2]==13&&bytes[n-1]==10)break;}
             var line=Encoding.ASCII.GetString(bytes.ToArray()).Split('\n')[0].TrimEnd('\r').Split(' ');
+            if(SyntheticOnly){
+                if(line.Length==3&&line[0]=="CONNECT"&&(line[1]=="login.aichat.diy:443"||line[1]=="router.aichat.diy:443"))Synthetic(client,stream,line[1]=="login.aichat.diy:443");
+                else Interlocked.Increment(ref DeniedTunnels);
+                return;
+            }
             if(line.Length==3&&line[0]=="CONNECT"&&line[1]=="router.aichat.diy:443"&&catalogCertificate!=null){Catalog(client,stream);return;}
             if(line.Length!=3||line[0]!="CONNECT"||!Allowed(line[1])){
                 Interlocked.Increment(ref DeniedTunnels);var deny=Encoding.ASCII.GetBytes("HTTP/1.1 403 Denied\r\nConnection: close\r\n\r\n");stream.Write(deny,0,deny.Length);return;

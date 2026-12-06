@@ -40,14 +40,15 @@ $source=Join-Path $PSScriptRoot 'QaDriver.cs'
 $uiAutomation=Join-Path $wpf 'UIAutomationClient.dll'
 $uiTypes=Join-Path $wpf 'UIAutomationTypes.dll'
 $windowsBase=Join-Path $wpf 'WindowsBase.dll'
-$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') 2>&1
+$compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/reference:$uiAutomation" "/reference:$uiTypes" "/reference:$windowsBase" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $source (Join-Path $PSScriptRoot 'OwnedBrowser.cs') (Join-Path $PSScriptRoot 'ToolObservation.cs') 2>&1
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
-if($context.stage -in @('login','agent')){
+if($context.stage -in @('login','agent','contract')){
  if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable runner required for certificate'}
  Write-Output 'Preparing disposable catalog TLS identity'
- $cert=New-SelfSignedCertificate -DnsName 'router.aichat.diy' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
+ $dns=if($context.stage -eq 'contract'){@('router.aichat.diy','login.aichat.diy')}else{@('router.aichat.diy')}
+ $cert=New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
  $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
  [IO.File]::WriteAllBytes("$root/private/catalog.cer",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
  # CurrentUser Root prompts for interactive trust. The disposable hosted VM's
@@ -63,7 +64,7 @@ $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/con
 # This task explicitly tests visible Windows UI; do not suppress its first window.
 $driver=Start-Process -FilePath "$root/QaDriver.exe" -ArgumentList @("`"$root/private/config.json`"") -PassThru -WindowStyle Normal -RedirectStandardOutput "$root/private/driver.stdout" -RedirectStandardError "$root/private/driver.stderr"
 @{pid=$driver.Id;exe="$root/QaDriver.exe";startTicks=$driver.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content "$root/private/driver.json"
-if($context.stage -in @('preflight','browser')){
+if($context.stage -in @('preflight','browser','contract')){
  # Keep the UI driver owned by this step until its bounded preflight ends.
  $completed=$driver.WaitForExit(180000)
  if(!$completed){

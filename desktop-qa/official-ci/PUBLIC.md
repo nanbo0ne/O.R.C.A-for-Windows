@@ -6,6 +6,10 @@ preflight: native window/input/screen checks and Chinese startup UI, no device
 authorization and no model prompt. Other branches do not trigger this workflow.
 
 Manual dispatch supports `preflight`, `browser`, `login`, and `agent`. Start with preflight.
+The additional `contract` stage uses the same pinned formal EXE but all device
+and catalog responses are synthetic in the disposable VM. Its proxy has no
+upstream forwarding branch. It needs no account or public key, sends no model
+request, and cannot establish production login. Do not count it as live login.
 The browser stage only verifies a public challenge, cancels the pending login,
 and exits. It never approves an account or sends a model prompt.
 

@@ -83,6 +83,12 @@ class Security(unittest.TestCase):
         exe=ROOT/'QaDriver.exe'
         if not exe.exists():self.skipTest('C# helper not compiled on this OS')
         subprocess.run([str(exe),'--url-policy-test'],check=True,timeout=10)
+        subprocess.run([str(exe),'--tool-observation-test'],check=True,timeout=10)
+    def test_restart_preserves_profile(self):
+        code=(ROOT/'QaDriver.cs').read_text(encoding='utf-8')
+        self.assertIn('Launch(true)',code)
+        self.assertIn('if(!preserveProfile)',code)
+        self.assertIn('!e.Current.IsOffscreen',code[code.index('static bool ActiveToolApproval'):])
     def test_login_guard_and_private_certificate(self):
         code=(ROOT/'OwnedBrowser.cs').read_text()
         self.assertIn('method=="GET"&&target=="/v1/models"',code)
@@ -90,7 +96,7 @@ class Security(unittest.TestCase):
         self.assertIn('!headers.ContainsKey("Transfer-Encoding")',code)
         self.assertNotIn('ServerCertificateValidationCallback',code)
         start=(ROOT/'start.ps1').read_text()
-        self.assertIn("if($context.stage -in @('login','agent'))",start)
+        self.assertIn("if($context.stage -in @('login','agent','contract'))",start)
         self.assertIn('AddHours(1)',start)
         self.assertIn('catalog-cert-thumbprint.txt',(ROOT/'cleanup.ps1').read_text())
 
