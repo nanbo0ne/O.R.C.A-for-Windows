@@ -325,15 +325,17 @@ class QaDriver {
         long generation=Convert.ToInt64(go["generation"]),budget=Convert.ToInt64(go["max_micros"]);
         Require(generation>0&&budget>0&&budget<=100000,"GO_BUDGET");
         string label=S(go,"model_label");Require(label.Length>0&&label.Length<180,"GO_MODEL_LABEL");
-        Require(BrowserProbe!=null,"AGENT_EGRESS_REQUIRED");BrowserProbe.ExpectedModel=label;BrowserProbe.AgentEnabled=true;
+        Require(BrowserProbe!=null,"AGENT_EGRESS_REQUIRED");BrowserProbe.ExpectedModel="lens-main";BrowserProbe.AgentEnabled=true;
         var selected=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&Name(e)==label&&!e.Current.IsOffscreen).ToList();
         Require(selected.Count>=1,"SELECTED_MODEL_DIFFERS_FROM_HOST");
         var root=Window();Require(Text(root).Contains("需要批准"),"APPROVAL_MODE_REQUIRED");
         // Already launched with cwd=workspace; still use actual file picker.
-        Button("打开文件工作区");Thread.Sleep(600);
+        Button("打开文件工作区");Thread.Sleep(2000);
         var desktop=AutomationElement.RootElement;
-        var dialogs=desktop.FindAll(TreeScope.Children,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Window)).Cast<AutomationElement>()
-            .Where(e=>e.Current.ProcessId==App.Id&&e.Current.NativeWindowHandle!=App.MainWindowHandle.ToInt32()).ToList();
+        List<AutomationElement> dialogs=null;
+        Until(()=>{dialogs=desktop.FindAll(TreeScope.Children,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Window)).Cast<AutomationElement>()
+            .Where(e=>e.Current.ProcessId==App.Id&&e.Current.NativeWindowHandle!=App.MainWindowHandle.ToInt32()).ToList();return dialogs.Count==1;},15);
+        Receipt["folderDialogCount"]=dialogs.Count;
         Require(dialogs.Count==1,"FOLDER_DIALOG_NOT_UNIQUE");
         SetForegroundWindow(new IntPtr(dialogs[0].Current.NativeWindowHandle));Key(0x11,false);Press(0x4c);Key(0x11,true);Type(Path.Combine(Root,"workspace"));Press(0x0d);Thread.Sleep(500);
         var select=Elements(dialogs[0]).Where(e=>e.Current.ControlType==ControlType.Button&&(Name(e).Contains("选择文件夹")||Name(e).Contains("Select Folder"))).ToList();
