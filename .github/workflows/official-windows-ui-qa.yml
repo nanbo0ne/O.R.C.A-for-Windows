@@ -128,6 +128,7 @@ jobs:
             let ended = false;
             const result = new Promise(resolve => child.on('exit', code => { ended=true; resolve(code); }));
             let uploaded=false;
+            const milestones=new Set();
             const deadline=Date.now()+780000;
             while(!ended && Date.now()<deadline){
               const challenge=path.join(root,'handoff','challenge.json');
@@ -139,6 +140,17 @@ jobs:
                   'INPUT_INCLUDE-HIDDEN-FILES':'false','INPUT_COMPRESSION-LEVEL':'6','INPUT_OVERWRITE':'false'}});
                 if(r.status!==0){child.kill(); throw new Error('ENCRYPTED_UPLOAD_FAILED');}
                 uploaded=true;
+              }
+              for(const name of ['ready','product']){
+                const file=path.join(root,'public',name+'.json');
+                if(fs.existsSync(file)&&!milestones.has(name)){
+                  const action=path.join(path.dirname(process.env.RUNNER_WORKSPACE),'_actions','actions','upload-artifact','v4','dist','upload','index.js');
+                  const r=cp.spawnSync(process.execPath,[action],{stdio:['ignore','inherit','inherit'],env:{...process.env,
+                    INPUT_NAME:`qa-live-${name}-${process.env.QA_RUN_ID}-${process.env.QA_ATTEMPT}`,INPUT_PATH:file,
+                    'INPUT_RETENTION-DAYS':'1','INPUT_IF-NO-FILES-FOUND':'error','INPUT_INCLUDE-HIDDEN-FILES':'false',
+                    'INPUT_COMPRESSION-LEVEL':'6','INPUT_OVERWRITE':'false'}});
+                  if(r.status!==0)throw new Error('MILESTONE_UPLOAD_FAILED');milestones.add(name);
+                }
               }
               await new Promise(resolve=>setTimeout(resolve,300));
             }
