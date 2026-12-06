@@ -85,6 +85,11 @@ class OwnedBrowser : IDisposable {
             var q=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy"+first[1]);q.Proxy=null;q.Method=first[0];q.AllowAutoRedirect=false;q.Timeout=180000;q.ReadWriteTimeout=180000;
             q.Headers["Authorization"]=headers["Authorization"];q.Accept="application/json";
             if(first[0]=="POST"){
+                // The historical full-context hold is not an exact input quote.
+                // No real request may use it while the local count/settlement
+                // transport is not wired into this hosted runner.
+                throw new InvalidOperationException("EXACT_LOCAL_QUOTE_TRANSPORT_NOT_ATTACHED");
+#pragma warning disable 162
                 int count; if(!headers.TryGetValue("Content-Length",out length)||!Int32.TryParse(length,out count)||count<1||count>262144)throw new Exception("BODY_BOUND");
                 var body=new byte[count];int got=0;while(got<count){int n=tls.Read(body,got,count-got);if(n==0)throw new Exception("BODY_TRUNCATED");got+=n;}
                 var value=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(body));
@@ -103,6 +108,7 @@ class OwnedBrowser : IDisposable {
                 body=Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(value));count=body.Length;
                 Interlocked.Increment(ref ModelPosts);
                 q.ContentType="application/json";q.ContentLength=count;using(var output=q.GetRequestStream())output.Write(body,0,body.Length);
+#pragma warning restore 162
             }
             HttpWebResponse response;try{response=(HttpWebResponse)q.GetResponse();}catch(WebException ex){response=ex.Response as HttpWebResponse;if(response==null)throw;}
             using(response)using(var body=response.GetResponseStream())using(var output=new MemoryStream()){

@@ -39,8 +39,10 @@ are sent by login stage. Agent stage starts catalog-only and enables only the
 exact chat-completions route after the signed model/budget control. It permits
 at most three model POSTs, requires the expected relay model ID, and buffers
 responses. This is not streaming timing or performance evidence. The budget
-is conservatively reserved from full context and the signed fee schedule before
-each request, then reconciled externally; it is not a server-side spend cap.
+previously reserved from full context. That is NOT an actual input quote.
+Real model POST forwarding is now disabled until a local exact-count and
+per-request settlement transport is attached. A signed GO cannot bypass this.
+The offline `contract` stage remains functional and has no upstream forwarding.
 GO requires a fresh generation, model identity, explicit deadline, context,
 at most three requests, at most 128 output tokens and at most 0.01 CNY.
 The proxy rechecks the authenticated catalog before each model request and
@@ -95,3 +97,15 @@ pwsh -NoProfile -File desktop-qa/official-ci/test-context.ps1
 `publish-files.json` is the exact review/staging allowlist. Internal host tooling,
 operator documentation, generated binaries and local verification records are
 intentionally ignored and must not be included by broad directory staging.
+
+## Synthetic multi-turn acceptance
+
+`contract` on formal 3.0.20 matches a unique complete user prompt in its actual
+outgoing JSON. It rejects unrelated background requests, emits one scripted
+`read_file` call, requires real UI approval, and checks the next actual HTTP
+body's tool-call ID, arguments and synthetic file return before emitting final
+JSON. The UI must display that final product and sign out. This tests the real
+EXE and tool executor, not model intelligence, billing, or real account login.
+Receipts contain hashes/counts only; raw requests can be exported only through
+the optional ephemeral public-key envelope. The test uses disposable runner
+Edge and a disposable TLS proxy, never the personal browser.
