@@ -52,7 +52,10 @@ class OwnedBrowser : IDisposable {
             }else if(first.Length==3&&CatalogAllowed(first[0],first[1])){
                 Interlocked.Increment(ref CatalogReads);status=200;body="{\"data\":[{\"id\":\"lens-main\",\"display_name\":\"Synthetic Qwen local\",\"generation\":901,\"context_length\":4096,\"vision\":false}]}";
             }else if(first.Length==3&&first[0]=="POST"&&first[1]=="/v1/chat/completions"){
-                SyntheticCapturedBody=captured;Interlocked.Increment(ref ModelPosts);
+                var parsed=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(captured));
+                object messages;
+                if(parsed.TryGetValue("messages",out messages)&&((System.Collections.IEnumerable)messages).Cast<Dictionary<string,object>>().Any(m=>Convert.ToString(m["role"])=="user"&&Convert.ToString(m["content"]).StartsWith("Synthetic offline QA only.",StringComparison.Ordinal)))SyntheticCapturedBody=captured;
+                Interlocked.Increment(ref ModelPosts);
                 status=400;body="{\"error\":{\"message\":\"Synthetic capture only; no model executed\"}}";
             }
             if(status==403)Interlocked.Increment(ref CatalogDenials);

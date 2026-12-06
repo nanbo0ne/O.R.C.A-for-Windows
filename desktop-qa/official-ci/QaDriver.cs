@@ -494,7 +494,9 @@ class QaDriver {
                     var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
                     Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");SetForegroundWindow(App.MainWindowHandle);editors[0].SetFocus();Thread.Sleep(200);
                     Type("Synthetic offline QA only. Read ticket.txt exactly once and return its integer. No network or writes.");
-                    Button("发送（Enter）");
+                    // Composer Enter is the actual UI shortcut and avoids a
+                    // rerendered send button; no binding/DOM invocation.
+                    Press(0x0d);
                     Require(Until(()=>BrowserProbe.SyntheticCapturedBody!=null,20),"SYNTHETIC_BODY_NOT_CAPTURED");
                     var raw=BrowserProbe.SyntheticCapturedBody;var parsed=Obj(Encoding.UTF8.GetString(raw));
                     var messages=((System.Collections.IEnumerable)parsed["messages"]).Cast<Dictionary<string,object>>().ToList();
@@ -545,6 +547,7 @@ class QaDriver {
             Finished=true;
             try{ExportSyntheticBody();}catch{Receipt["syntheticBodyEncryptedExport"]=false;}
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
+            try{ExportSyntheticBody();}catch{Receipt["syntheticBodyEncryptedExport"]=false;}
             if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,modelPosts=BrowserProbe.ModelPosts,modelDenied=BrowserProbe.ModelDenied,loginOpaqueTLS=!BrowserProbe.SyntheticOnly,syntheticOnly=BrowserProbe.SyntheticOnly,catalogTLSInspection=S(C,"stage")!="browser",inferenceRouteEnabled=BrowserProbe.AgentEnabled};BrowserProbe.Dispose();}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}
