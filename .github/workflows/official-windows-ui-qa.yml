@@ -175,6 +175,14 @@ jobs:
           path: ${{ runner.temp }}/orca-official-ci/handoff/challenge.json
           retention-days: 1
           if-no-files-found: warn
+      - name: Upload encrypted synthetic request only
+        if: env.QA_STAGE == 'contract' && env.QA_PUBLIC_KEY != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-synthetic-body-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/orca-official-ci/handoff/synthetic-body.json
+          retention-days: 1
+          if-no-files-found: error
       - name: Await bounded UI completion
         if: env.QA_STAGE == 'preflight'
         shell: pwsh

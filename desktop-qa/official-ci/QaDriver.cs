@@ -488,6 +488,12 @@ class QaDriver {
                         systemBytes=messages.Where(x=>S(x,"role")=="system").Sum(x=>Bytes(S(x,"content")).Length),
                         modelExecuted=false,source="unmodified formal EXE outbound body",notTokenCount=true};
                     File.WriteAllBytes(Path.Combine(Root,"private","synthetic-formal-body.json"),raw);
+                    if(!String.IsNullOrWhiteSpace(S(C,"publicKey"))){
+                        var captureKey=PublicKey;PublicKey=LoadPublic(S(C,"publicKey"));
+                        var ctx=new Dictionary<string,object>{{"repo",Repo},{"run_id",Run},{"attempt",Attempt},{"version",Version},{"stage","synthetic-body"},{"expires",Epoch()+600}};
+                        Save(Path.Combine(Root,"handoff","synthetic-body.json"),Encrypt("SYNTHETIC",B64(raw),ctx));PublicKey=captureKey;
+                        Receipt["syntheticBodyEncryptedExport"]=true;
+                    }
                     Thread.Sleep(1500);
                     try{SignOut();}catch{Receipt["syntheticLogoutVerified"]=false;}
                 }
