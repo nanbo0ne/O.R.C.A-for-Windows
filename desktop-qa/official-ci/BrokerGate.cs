@@ -21,6 +21,7 @@ class BrokerGate : IDisposable {
     int ordinal;long reserved;bool stopped;
     public int Settled;public bool ToolReturn;
     public long Generation;
+    public long SendBefore;
     public string Failure;
     static string B64(byte[] b){return Convert.ToBase64String(b);}
     static byte[] Bytes(string s){return Encoding.UTF8.GetBytes(s);}
@@ -99,6 +100,7 @@ class BrokerGate : IDisposable {
             Need(amount>0&&reserved+amount<=10000,"BROKER_CENT_LIMIT");reserved+=amount;
             long expires=Convert.ToInt64(permit["send_before"]),now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             Need(now<expires&&expires<=now+90,"BROKER_SEND_EXPIRED");
+            SendBefore=expires;
             var response=send(wire,S(permit,"idempotency"));
             Need(response.Item2==S(permit,"request_id"),"BROKER_RESPONSE_ID");
             context=new Dictionary<string,object>(Context);context["stage"]="broker-result";context["expires"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300;

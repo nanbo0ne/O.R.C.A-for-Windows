@@ -104,11 +104,14 @@ class OwnedBrowser : IDisposable {
                         var proof=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");proof.Proxy=null;proof.AllowAutoRedirect=false;proof.Timeout=8000;
                         proof.Headers["Authorization"]=headers["Authorization"];
                         using(var proofResponse=proof.GetResponse())using(var reader=new StreamReader(proofResponse.GetResponseStream())){
-                            var catalog=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
+                            var bounded=new char[2097153];int chars=reader.ReadBlock(bounded,0,bounded.Length);
+                            if(chars==bounded.Length)throw new InvalidOperationException("BROKER_CATALOG_BOUND");
+                            var catalog=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(new string(bounded,0,chars));
                             string model=Convert.ToString(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(wire))["model"]);
                             var rows=((System.Collections.IEnumerable)catalog["data"]).Cast<Dictionary<string,object>>().Where(row=>Convert.ToString(row["id"])==model).ToList();
                             if(rows.Count!=1||!rows[0].ContainsKey("generation")||Convert.ToInt64(rows[0]["generation"])!=Broker.Generation)throw new InvalidOperationException("BROKER_DISPATCH_GENERATION_UNPROVEN");
                         }
+                        if(DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=Broker.SendBefore)throw new InvalidOperationException("BROKER_SEND_EXPIRED_AFTER_PROOF");
                         q.Headers["Idempotency-Key"]=idem;q.ContentType="application/json";q.ContentLength=wire.Length;
                         // No retry or redirect: any ambiguous dispatch stops this run.
                         Interlocked.Increment(ref ModelPosts);
