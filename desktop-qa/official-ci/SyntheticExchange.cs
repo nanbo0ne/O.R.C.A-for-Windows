@@ -12,6 +12,7 @@ class SyntheticExchange {
     readonly JavaScriptSerializer json=new JavaScriptSerializer {MaxJsonLength=524288};
     public readonly string Marker,Prompt,Nonce,FileName="ticket.txt",CallId;
     public readonly int Quantity;
+    public string ToolPath="ticket.txt";
     public readonly List<byte[]> Bodies=new List<byte[]>();
     public int AuxiliaryDenied;
     public bool ToolReturnVerified;
@@ -33,15 +34,20 @@ class SyntheticExchange {
         object delta;string finish;
         if(Bodies.Count==0){
             if(returned.Count!=0)throw new InvalidOperationException("PREEXISTING_TOOL_HISTORY");
-            delta=new {role="assistant",tool_calls=new[]{new {index=0,id=CallId,type="function",function=new {name="read_file",arguments=json.Serialize(new {path=FileName})}}}};
+            delta=new {role="assistant",tool_calls=new[]{new {index=0,id=CallId,type="function",function=new {name="read_file",arguments=json.Serialize(new {path=ToolPath})}}}};
             finish="tool_calls";
         }else{
             var calls=messages.Where(m=>Get(m,"role")=="assistant"&&m.ContainsKey("tool_calls")).SelectMany(m=>Rows(m["tool_calls"])).ToList();
             if(calls.Count!=1||Get(calls[0],"id")!=CallId||Get((Dictionary<string,object>)calls[0]["function"],"name")!="read_file")throw new InvalidOperationException("TOOL_CALL_HISTORY_MISMATCH");
             var args=json.Deserialize<Dictionary<string,object>>(Get((Dictionary<string,object>)calls[0]["function"],"arguments"));
-            if(args.Count!=1||Get(args,"path")!=FileName||returned.Count!=1||Get(returned[0],"tool_call_id")!=CallId)throw new InvalidOperationException("TOOL_RETURN_ID_MISMATCH");
+            if(args.Count!=1||Get(args,"path")!=ToolPath||returned.Count!=1||Get(returned[0],"tool_call_id")!=CallId)throw new InvalidOperationException("TOOL_RETURN_ID_MISMATCH");
             string body=Get(returned[0],"content");
-            if(!body.Contains("票据："+Nonce)||!body.Contains("数量："+Quantity))throw new InvalidOperationException("ACTUAL_FILE_CONTENT_MISSING");
+            if(!body.Contains("票据："+Nonce)||!body.Contains("数量："+Quantity)){
+                if(body.Contains("cannot find")||body.Contains("no such file"))throw new InvalidOperationException("SYNTHETIC_FILE_NOT_FOUND");
+                if(body.Contains("denied")||body.Contains("denial"))throw new InvalidOperationException("SYNTHETIC_FILE_DENIED");
+                if(body.Contains("interrupt")||body.Contains("cancel"))throw new InvalidOperationException("SYNTHETIC_FILE_INTERRUPTED");
+                throw new InvalidOperationException("ACTUAL_FILE_CONTENT_MISSING");
+            }
             ToolReturnVerified=true;
             delta=new {role="assistant",content=json.Serialize(new {ticket=Nonce,quantity=Quantity})};finish="stop";
         }

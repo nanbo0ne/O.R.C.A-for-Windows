@@ -347,9 +347,10 @@ class QaDriver {
     }
     static void RunSyntheticExchange(){
         var exchange=new SyntheticExchange(Hex(12),Hex(16),137);
+        exchange.ToolPath=Path.Combine(Root,"workspace",exchange.FileName);
         BrowserProbe.Exchange=exchange;
         Require(Text(Window()).Contains("需要批准"),"SYNTHETIC_APPROVAL_MODE");
-        File.WriteAllText(Path.Combine(Root,"workspace",exchange.FileName),"票据："+exchange.Nonce+"\n数量："+exchange.Quantity+"\n",new UTF8Encoding(false));
+        File.WriteAllText(exchange.ToolPath,"票据："+exchange.Nonce+"\n数量："+exchange.Quantity+"\n",new UTF8Encoding(false));
         var editors=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
         Require(editors.Count==1,"CAPTURE_COMPOSER_MISSING");
         Click(editors[0],App.MainWindowHandle);Type(exchange.Prompt);Press(0x0d);
