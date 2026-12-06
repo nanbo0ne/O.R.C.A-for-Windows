@@ -595,7 +595,7 @@ class QaDriver {
             if(Buttons("暂不配置，进入应用").Count==1){Button("暂不配置，进入应用");Require(Until(()=>Buttons("暂不配置，进入应用").Count==0,10),"ONBOARDING_NOT_DISMISSED");}
             Event("OFFICIAL_CHINESE_UI_READY");
             if(S(C,"stage")=="preflight"){status="PASS";code="PREFLIGHT_ONLY_NO_LOGIN";return 0;}
-            if(S(C,"stage")=="legacy-contract"){
+            if(S(C,"stage")=="legacy-contract"||S(C,"stage")=="broker-contract"||S(C,"stage")=="broker"){
                 // 3019 can remount onboarding after the empty provider catalog
                 // resolves. Do not navigate through that overlay into hidden UI.
                 Thread.Sleep(2500);
@@ -606,6 +606,10 @@ class QaDriver {
             }
             if(S(C,"stage")=="legacy-contract")AddLegacyEmptyKey();
             if(!BrowserProbe.SyntheticOnly||S(C,"stage")=="broker-contract")PublicKey=LoadPublic(S(C,"publicKey"));Challenge=Hex(32);
+            if(S(C,"stage").StartsWith("broker",StringComparison.Ordinal)){
+                var composers=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
+                Require(composers.Count==1,"BROKER_INITIAL_COMPOSER");Click(composers[0],App.MainWindowHandle);
+            }
             Button("登录");
             Require(Until(()=>Text(Window()).Contains("等待授权")||Text(Window()).Contains("登录网络不可用")||Text(Window()).Contains("登录服务响应异常"),35),"LOGIN_CLICK_NO_STATE_CHANGE");
             Require(!Text(Window()).Contains("登录网络不可用")&&!Text(Window()).Contains("登录服务响应异常"),"LOGIN_START_FAILED");
