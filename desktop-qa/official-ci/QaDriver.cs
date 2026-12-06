@@ -425,6 +425,7 @@ class QaDriver {
         Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Button&&Name(e).StartsWith("模型",StringComparison.Ordinal)),10),"LEGACY_SETTINGS_NOT_OPEN");
         var modelTabs=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&Name(e).StartsWith("模型",StringComparison.Ordinal)).ToList();
         Require(modelTabs.Count==1,"LEGACY_MODEL_TAB_NOT_UNIQUE");Click(modelTabs[0],App.MainWindowHandle);
+        Require(Until(()=>Buttons("接入").Count==1,8),"LEGACY_ACCESS_TAB_MISSING");Button("接入");
         Require(Until(()=>Buttons("+ 添加模型服务").Count==1,10),"LEGACY_ADD_PROVIDER_MISSING");
         Button("+ 添加模型服务");
         Require(Until(()=>Buttons("官方供应商").Count==1,10),"LEGACY_OFFICIAL_TAB_MISSING");
