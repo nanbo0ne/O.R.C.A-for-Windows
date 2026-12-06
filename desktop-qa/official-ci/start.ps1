@@ -44,6 +44,14 @@ $compile=& $compiler /nologo /target:winexe "/out:$outputExe" /reference:System.
 if($LASTEXITCODE){Write-Output $compile;throw 'QA driver compile failed'}
 $token=if($context.stage -eq 'preflight'){''}else{$env:QA_CONTROL_TOKEN}
 $config=@{root=$root;version=$version;stage=$context.stage;publicKey=$context.publicKey;runId=$context.runId;attempt=$context.attempt;repository=$context.repository;event=$context.event;headSHA=$env:GITHUB_SHA;githubToken=$token}
+if($context.stage -eq 'login'){
+ if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable runner required for certificate'}
+ $cert=New-SelfSignedCertificate -DnsName 'router.aichat.diy' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(1) -TextExtension @('2.5.29.19={critical}{text}ca=1')
+ $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+ $store.Open('ReadWrite');try{$store.Add($cert)}finally{$store.Close()}
+ $cert.Thumbprint | Set-Content "$root/private/catalog-cert-thumbprint.txt"
+ [IO.File]::WriteAllBytes("$root/private/catalog.pfx",$cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx,''))
+}
 $config | ConvertTo-Json -Compress | Set-Content -LiteralPath "$root/private/config.json" -Encoding utf8
 # Driver is external QA code; release is never built, patched or injected.
 # This task explicitly tests visible Windows UI; do not suppress its first window.
@@ -56,5 +64,11 @@ if($context.stage -in @('preflight','browser')){
   @{status='FAIL';code='EXTERNAL_UI_DEADLINE';stage=$context.stage;modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
  }elseif(!(Test-Path "$root/public/done.json")){
   @{status='FAIL';code='DRIVER_EXIT_WITHOUT_RECEIPT';exitCode=$driver.ExitCode;stage=$context.stage;modelPromptSent=$false} | ConvertTo-Json | Set-Content "$root/public/done.json"
+ }
+}elseif($context.stage -eq 'login'){
+ # Wait for the actual initialized UI before yielding to artifact upload.
+ $end=(Get-Date).AddSeconds(160)
+ while((Get-Date) -lt $end -and !(Test-Path "$root/handoff/challenge.json") -and !(Test-Path "$root/public/done.json")){
+  if($driver.HasExited){break};Start-Sleep -Milliseconds 300
  }
 }

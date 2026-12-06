@@ -21,6 +21,15 @@ A hosted runner without an interactive input desktop reports a failure instead
 of substituting headless browser or DOM actions. Installation success alone is
 not UI evidence. No current hosted UI result is asserted by this source package.
 
+Login stage uses the same isolated Edge. Only the router catalog connection is
+TLS-inspected using a one-hour certificate in the disposable user's certificate
+stores. The proxy forwards only exact GET /v1/models with a bearer header,
+validates the upstream public TLS certificate normally, forbids redirects,
+request bodies and all other paths/methods, and exports counts only. Login TLS
+stays opaque. This is an explicit QA transport difference, not native end-to-end
+TLS evidence. Cleanup removes the certificate and its private file. No prompts
+are sent by login stage. Do not use this catalog-only proxy for Agent testing.
+
 Push defaults are enforced twice: workflow expressions and `resolve-context.ps1`.
 The latter uses QA_RUN_ID with GITHUB_RUN_ID fallback; absent/malformed run IDs,
 unsupported events and push branches are refused. Manual login/agent stages

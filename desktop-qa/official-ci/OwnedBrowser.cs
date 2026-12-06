@@ -9,6 +9,8 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 
 // Disposable hosted Windows session only. CONNECT bytes are never logged/read as HTTP.
 class OwnedBrowser : IDisposable {
@@ -16,6 +18,36 @@ class OwnedBrowser : IDisposable {
     List<TcpClient> connections=new List<TcpClient>();
     public int DebugPort,ProxyPort; public long LoginTunnels,DeniedTunnels;
     public Process Browser;
+    X509Certificate2 catalogCertificate;
+    public long CatalogReads,CatalogDenials;
+    public void EnableCatalog(string path){catalogCertificate=new X509Certificate2(path,"",X509KeyStorageFlags.UserKeySet);}
+    public static bool CatalogAllowed(string method,string target){return method=="GET"&&target=="/v1/models";}
+    void Catalog(TcpClient client,NetworkStream stream){
+        var ok=Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");stream.Write(ok,0,ok.Length);
+        using(var tls=new SslStream(stream,false)){
+            tls.AuthenticateAsServer(catalogCertificate,false,System.Security.Authentication.SslProtocols.Tls12,false);
+            tls.ReadTimeout=10000;tls.WriteTimeout=10000;
+            var bytes=new List<byte>();
+            while(bytes.Count<32768){int c=tls.ReadByte();if(c<0)return;bytes.Add((byte)c);int n=bytes.Count;
+                if(n>=4&&bytes[n-4]==13&&bytes[n-3]==10&&bytes[n-2]==13&&bytes[n-1]==10)break;}
+            var lines=Encoding.ASCII.GetString(bytes.ToArray()).Split(new[]{"\r\n"},StringSplitOptions.None);
+            var first=lines[0].Split(' ');var headers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);bool valid=first.Length==3&&first[2]=="HTTP/1.1"&&CatalogAllowed(first[0],first[1]);
+            foreach(var line in lines.Skip(1).Where(x=>x!="")){int i=line.IndexOf(':');if(i<=0||char.IsWhiteSpace(line[0])||headers.ContainsKey(line.Substring(0,Math.Max(0,i)))){valid=false;continue;}headers[line.Substring(0,i)]=line.Substring(i+1).Trim();}
+            string host,auth,length;
+            valid=valid&&headers.TryGetValue("Host",out host)&&host=="router.aichat.diy"&&
+                !headers.ContainsKey("Transfer-Encoding")&&(!headers.TryGetValue("Content-Length",out length)||length=="0")&&
+                headers.TryGetValue("Authorization",out auth)&&auth.StartsWith("Bearer ",StringComparison.Ordinal)&&auth.Length<4096;
+            if(!valid){Interlocked.Increment(ref CatalogDenials);var deny=Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");tls.Write(deny,0,deny.Length);return;}
+            var q=(HttpWebRequest)WebRequest.Create("https://router.aichat.diy/v1/models");q.Proxy=null;q.Method="GET";q.AllowAutoRedirect=false;q.Timeout=15000;q.ReadWriteTimeout=15000;
+            q.Headers["Authorization"]=headers["Authorization"];q.Accept="application/json";
+            HttpWebResponse response;try{response=(HttpWebResponse)q.GetResponse();}catch(WebException ex){response=ex.Response as HttpWebResponse;if(response==null)throw;}
+            using(response)using(var body=response.GetResponseStream())using(var output=new MemoryStream()){
+                var buffer=new byte[8192];int n;while((n=body.Read(buffer,0,buffer.Length))>0){output.Write(buffer,0,n);if(output.Length>2097152)throw new Exception("CATALOG_BOUND");}
+                var raw=output.ToArray();Interlocked.Increment(ref CatalogReads);
+                var prefix=Encoding.ASCII.GetBytes("HTTP/1.1 "+(int)response.StatusCode+" Response\r\nContent-Type: application/json\r\nContent-Length: "+raw.Length+"\r\nConnection: close\r\n\r\n");tls.Write(prefix,0,prefix.Length);tls.Write(raw,0,raw.Length);
+            }
+        }
+    }
     public static bool Allowed(string target){return target=="login.aichat.diy:443";}
     public static bool ExactDesktop(string raw){
         Uri u;
@@ -29,6 +61,7 @@ class OwnedBrowser : IDisposable {
             while(bytes.Count<8192){int c=stream.ReadByte();if(c<0)return;bytes.Add((byte)c);int n=bytes.Count;
                 if(n>=4&&bytes[n-4]==13&&bytes[n-3]==10&&bytes[n-2]==13&&bytes[n-1]==10)break;}
             var line=Encoding.ASCII.GetString(bytes.ToArray()).Split('\n')[0].TrimEnd('\r').Split(' ');
+            if(line.Length==3&&line[0]=="CONNECT"&&line[1]=="router.aichat.diy:443"&&catalogCertificate!=null){Catalog(client,stream);return;}
             if(line.Length!=3||line[0]!="CONNECT"||!Allowed(line[1])){
                 Interlocked.Increment(ref DeniedTunnels);var deny=Encoding.ASCII.GetBytes("HTTP/1.1 403 Denied\r\nConnection: close\r\n\r\n");stream.Write(deny,0,deny.Length);return;
             }

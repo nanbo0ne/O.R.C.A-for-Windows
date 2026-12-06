@@ -42,6 +42,15 @@ if(Test-Path $record){
   Wait-Process -Id $p.Id -Timeout 15 -ErrorAction SilentlyContinue
  }
 }
+$thumbFile=Join-Path $root 'private/catalog-cert-thumbprint.txt'
+if($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path $thumbFile)){
+ $thumb=(Get-Content -Raw $thumbFile).Trim()
+ if($thumb -notmatch '^[A-F0-9]{40}$'){throw 'Certificate identity refused'}
+ foreach($store in @('Root','My')){
+  $target="Cert:\CurrentUser\$store\$thumb"
+  if(Test-Path $target){Remove-Item -LiteralPath $target -Force}
+ }
+}
 foreach($recordName in @('edge-processes.json')){
  $file=Join-Path $root "private/$recordName"
  if(Test-Path $file){foreach($id in @(Get-Content -Raw $file|ConvertFrom-Json)){

@@ -98,7 +98,11 @@ class QaDriver {
     static string Text(AutomationElement w){return String.Join("\n",Elements(w).Select(Name));}
     static List<AutomationElement> Buttons(string label){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button && Name(e)==label && e.Current.IsEnabled && !e.Current.IsOffscreen).ToList();}
     static List<AutomationElement> AccountButtons(){return Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&e.Current.IsEnabled&&!e.Current.IsOffscreen&&Sha(Bytes(Challenge+"\0"+Name(e)))==AccountUiHash).ToList();}
-    static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");Click(matches[0],App.MainWindowHandle);}
+    static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");FocusPress(matches[0]);}
+    static void FocusPress(AutomationElement e){
+        ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);e.SetFocus();Thread.Sleep(200);
+        Require(e.Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");Press(0x20);Thread.Sleep(350);
+    }
     static void Click(AutomationElement e,IntPtr window){
         ShowWindow(window,5);uint pid;uint foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
         bool attached=foregroundThread!=0&&foregroundThread!=current&&AttachThreadInput(current,foregroundThread,true);
@@ -307,7 +311,10 @@ class QaDriver {
         if(!LoggedIn)return;
         AccountButton();Require(Until(()=>Buttons("仅退出此设备").Count==1,10),"SIGNOUT_MENU");Button("仅退出此设备");
         Require(Until(()=>Text(Window()).Contains("确认仅退出此设备？"),10),"SIGNOUT_CONFIRM");
-        var b=Buttons("仅退出此设备");Require(b.Count>=1,"SIGNOUT_BUTTON");Click(b[b.Count-1],App.MainWindowHandle);
+        var b=Buttons("仅退出此设备").Where(e=>{
+            var parent=TreeWalker.ControlViewWalker.GetParent(e);if(parent==null)return false;
+            return Elements(parent).Any(x=>x.Current.ControlType==ControlType.Button&&Name(x)=="取消");
+        }).ToList();Require(b.Count==1,"SIGNOUT_BUTTON");FocusPress(b[0]);
         Require(Until(()=>Buttons("登录").Count==1&&AccountButtons().Count==0,20),"SIGNOUT_NOT_OBSERVED");
         LoggedOut=true;Receipt["authenticatedLogout"]=true;Event("SIGNED_OUT_UI");
     }
@@ -386,6 +393,9 @@ class QaDriver {
             if(!OwnedBrowser.ExactDesktop("https://login.aichat.diy/desktop?code=ABCD-EFGH"))return 6;
             foreach(var value in new[]{"http://login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy.evil/desktop?code=ABCD-EFGH","https://login.aichat.diy/admin?code=ABCD-EFGH","https://user@login.aichat.diy/desktop?code=ABCD-EFGH","https://login.aichat.diy/desktop?code=ABCD-EFGH&x=1","https://login.aichat.diy/desktop?code=ABCD-EFGH#x"})if(OwnedBrowser.ExactDesktop(value))return 7;
             if(!OwnedBrowser.Allowed("login.aichat.diy:443")||OwnedBrowser.Allowed("router.aichat.diy:443")||OwnedBrowser.Allowed("login.aichat.diy.evil:443"))return 8;
+            if(!OwnedBrowser.CatalogAllowed("GET","/v1/models"))return 9;
+            foreach(var path in new[]{"/v1/chat/completions","/v1/models?x=1","/v1/models/","https://router.aichat.diy/v1/models","/admin"})if(OwnedBrowser.CatalogAllowed("GET",path))return 10;
+            if(OwnedBrowser.CatalogAllowed("POST","/v1/models"))return 11;
             return 0;
         }
         if(args.Length==3&&args[0]=="--crypto-test"){
@@ -416,8 +426,9 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
-            if(S(C,"stage")=="browser"){
+            if(S(C,"stage")=="browser"||S(C,"stage")=="login"){
                 BrowserProbe=new OwnedBrowser();BrowserProbe.Start(Root);
+                if(S(C,"stage")=="login")BrowserProbe.EnableCatalog(Path.Combine(Root,"private","catalog.pfx"));
                 Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
                 Event("NEUTRAL_EDGE_CDP_READY");
             }
@@ -469,8 +480,8 @@ class QaDriver {
         }catch(Exception ex){code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
         finally{
             Finished=true;
-            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,allowedHostOnly=true,opaqueTLS=true};BrowserProbe.Dispose();}
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
+            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,catalogGetCount=BrowserProbe.CatalogReads,catalogDeniedCount=BrowserProbe.CatalogDenials,loginOpaqueTLS=true,catalogTLSInspection=S(C,"stage")=="login",inferenceRouteEnabled=false};BrowserProbe.Dispose();}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}
         }
