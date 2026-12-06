@@ -23,6 +23,7 @@ class QaDriver {
     static Process App;
     static IntPtr Job;
     static RSA PublicKey;
+    static OwnedBrowser BrowserProbe;
     static HashSet<int> InitialEdges=new HashSet<int>();
     static HashSet<string> UsedSignals=new HashSet<string>();
     static DateTime End=DateTime.UtcNow.AddMinutes(21);
@@ -181,8 +182,12 @@ class QaDriver {
         foreach(var k in new[]{"APPDATA","LOCALAPPDATA","HOME","USERPROFILE","TEMP","TMP","WEBVIEW2_USER_DATA_FOLDER"}){var p=Path.Combine(Root,"profile",k);Directory.CreateDirectory(p);env[k]=p;}
         env["PATH"]=Environment.GetEnvironmentVariable("WINDIR")+"\\System32";
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"]="--force-renderer-accessibility";
+        string proxyConfig="";
+        if(BrowserProbe!=null){var proxy="http://127.0.0.1:"+BrowserProbe.ProxyPort;env["HTTPS_PROXY"]=proxy;env["HTTP_PROXY"]=proxy;env["NO_PROXY"]="";
+            proxyConfig="\n[network]\nproxy_mode = \"custom\"\nproxy_url = \""+proxy+"\"\n";}
         var cfg=Path.Combine(env["APPDATA"],"orca");Directory.CreateDirectory(cfg);
         File.WriteAllText(Path.Combine(cfg,"config.toml"),"language = \"zh\"\n[desktop]\nlanguage = \"zh\"\nui_style = \"modern\"\nclose_behavior = \"quit\"\ncheck_updates = false\nassistant_auto_memory_enabled = false\nassistant_memory_recall_enabled = false\n[permissions]\nmode = \"ask\"\nask = [\"read_file\"]\ndeny = [\"bash\", \"write_file\", \"edit_file\", \"multi_edit\", \"web_fetch\", \"web_search\", \"task\", \"run_skill\"]\n",new UTF8Encoding(false));
+        File.AppendAllText(Path.Combine(cfg,"config.toml"),proxyConfig,new UTF8Encoding(false));
         var block=String.Join("\0",env.Select(p=>p.Key+"="+p.Value))+"\0\0";var ptr=Marshal.StringToHGlobalUni(block);
         var si=new STARTUPINFO{cb=Marshal.SizeOf(typeof(STARTUPINFO))};PI pi;
         Job=CreateJobObject(IntPtr.Zero,null);var limits=new EXTENDED();limits.basic.flags=0x2000;
@@ -237,6 +242,14 @@ class QaDriver {
     static string VerifyBrowser(){
         using(var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")){
             Require(key!=null&&Convert.ToString(key.GetValue("ProgId"))=="MSEdgeHTM","DEFAULT_NOT_EDGE");
+        }
+        if(BrowserProbe!=null){
+            string observed=null;
+            Require(Until(()=>{try{observed=BrowserProbe.Pages().FirstOrDefault(OwnedBrowser.ExactDesktop);return observed!=null&&BrowserProbe.LoginTunnels>0;}catch(WebException){return false;}},45),"CDP_EXACT_LOGIN_PAGE_NOT_OBSERVED");
+            Receipt["defaultBrowserObserved"]=true;Receipt["browserOrigin"]="https://login.aichat.diy/desktop";
+            Receipt["urlObservation"]="loopback CDP page URL projected in memory; query not exported";
+            Receipt["browserLaunch"]="neutral clean-runner Edge prelaunch; official OS URL action reused process";
+            return observed;
         }
         int visibleEdges=0;bool sawAddress=false,sawExpectedHost=false,sawHttps=false,sawFirstRun=false;
         string result=null;bool found=Until(()=>{
@@ -394,6 +407,11 @@ class QaDriver {
                 }});watchdog.IsBackground=true;watchdog.Start();
             }
             Enter("NATIVE_PROBE_START");Preflight();Enter("NATIVE_PROBE_PASS");
+            if(S(C,"stage")=="browser"){
+                BrowserProbe=new OwnedBrowser();BrowserProbe.Start(Root);
+                Require(Until(()=>{try{return BrowserProbe.Pages().Contains("about:blank");}catch(WebException){return false;}},20),"NEUTRAL_EDGE_CDP_UNAVAILABLE");
+                Event("NEUTRAL_EDGE_CDP_READY");
+            }
             Enter("OFFICIAL_EXE_LAUNCH");Launch();Enter("OFFICIAL_EXE_STARTED");
             Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,40),"APP_WINDOW_TIMEOUT");Enter("OFFICIAL_WINDOW_FOUND");
             if(S(C,"stage")=="preflight"){
@@ -442,6 +460,7 @@ class QaDriver {
         }catch(Exception ex){code=Regex.IsMatch(ex.Message??"","^[A-Z0-9_]+$")?ex.Message:"DRIVER_EXCEPTION";return 2;}
         finally{
             Finished=true;
+            if(BrowserProbe!=null){Receipt["ownedEgress"]=new {loginConnectCount=BrowserProbe.LoginTunnels,deniedConnectCount=BrowserProbe.DeniedTunnels,allowedHostOnly=true,opaqueTLS=true};BrowserProbe.Dispose();}
             if(LoggedIn&&!LoggedOut){try{if(Sent&&App!=null){SetForegroundWindow(App.MainWindowHandle);Press(0x1b);Thread.Sleep(1500);}SignOut();}catch{Receipt["logoutConfirmed"]=false;}}
             if(Job!=IntPtr.Zero){TerminateJobObject(Job,0);CloseHandle(Job);}
             if(Pub!=null){Receipt["status"]=status;Receipt["code"]=code;Receipt["stage"]=S(C,"stage");Receipt["modelPromptSent"]=Sent;Receipt["authenticatedLogout"]=LoggedOut;Receipt["screenshotsExported"]=false;Receipt["rawUIExported"]=false;Save(Path.Combine(Pub,"done.json"),Receipt);}

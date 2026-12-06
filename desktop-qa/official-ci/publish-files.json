@@ -3,6 +3,7 @@
   "desktop-qa/official-ci/.gitignore",
   "desktop-qa/official-ci/PUBLIC.md",
   "desktop-qa/official-ci/QaDriver.cs",
+  "desktop-qa/official-ci/OwnedBrowser.cs",
   "desktop-qa/official-ci/bridge_crypto.py",
   "desktop-qa/official-ci/cleanup.ps1",
   "desktop-qa/official-ci/resolve-context.ps1",
