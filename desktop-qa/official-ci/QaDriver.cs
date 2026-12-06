@@ -416,8 +416,12 @@ class QaDriver {
         var composer=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("给 O.R.C.A.")).ToList();
         Require(composer.Count==1,"LEGACY_COMPOSER_MISSING");Click(composer[0],App.MainWindowHandle);
         SetForegroundWindow(App.MainWindowHandle);Key(0x11,false);Press(0x4b);Key(0x11,true);
-        Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Edit&&e.Current.HasKeyboardFocus),8),"LEGACY_PALETTE_NOT_OPEN");
-        Type("设置");Thread.Sleep(350);Press(0x0d);
+        Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("搜索会话")),8),"LEGACY_PALETTE_NOT_OPEN");
+        var search=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Edit&&Name(e).Contains("搜索会话")).ToList();
+        Require(search.Count==1,"LEGACY_SEARCH_NOT_UNIQUE");Click(search[0],App.MainWindowHandle);
+        Type("设置");Thread.Sleep(500);
+        object pattern;Require(search[0].TryGetCurrentPattern(ValuePattern.Pattern,out pattern)&&((ValuePattern)pattern).Current.Value=="设置","LEGACY_QUERY_NOT_TYPED");
+        Press(0x0d);
         Require(Until(()=>Elements(Window()).Any(e=>e.Current.ControlType==ControlType.Button&&Name(e).StartsWith("模型",StringComparison.Ordinal)),10),"LEGACY_SETTINGS_NOT_OPEN");
         var modelTabs=Elements(Window()).Where(e=>e.Current.ControlType==ControlType.Button&&!e.Current.IsOffscreen&&Name(e).StartsWith("模型",StringComparison.Ordinal)).ToList();
         Require(modelTabs.Count==1,"LEGACY_MODEL_TAB_NOT_UNIQUE");Click(modelTabs[0],App.MainWindowHandle);
