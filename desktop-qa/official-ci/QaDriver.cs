@@ -102,8 +102,7 @@ class QaDriver {
     static bool ActiveToolApproval(){return Elements(Window()).Any(e=>!e.Current.IsOffscreen&&e.Current.IsEnabled&&e.Current.ControlType==ControlType.Button&&Name(e).EndsWith("允许一次",StringComparison.Ordinal));}
     static void AccountButton(){var matches=AccountButtons();Require(matches.Count==1,"ACCOUNT_BUTTON_NOT_UNIQUE");FocusPress(matches[0]);}
     static void FocusPress(AutomationElement e){
-        ShowWindow(App.MainWindowHandle,5);SetForegroundWindow(App.MainWindowHandle);e.SetFocus();Thread.Sleep(200);
-        Require(e.Current.HasKeyboardFocus,"BUTTON_FOCUS_REFUSED");Press(0x20);Thread.Sleep(350);
+        Click(e,App.MainWindowHandle);
     }
     static void Click(AutomationElement e,IntPtr window){
         ShowWindow(window,5);uint pid;uint foregroundThread=GetWindowThreadProcessId(GetForegroundWindow(),out pid);uint current=GetCurrentThreadId();
@@ -112,7 +111,11 @@ class QaDriver {
         Thread.Sleep(200);Require(GetForegroundWindow()==window,"TARGET_FOREGROUND_REFUSED");var r=e.Current.BoundingRectangle;
         Require(!r.IsEmpty&&r.Width>0&&r.Height>0,"ELEMENT_NO_BOUNDS");
         var hit=AutomationElement.FromPoint(new System.Windows.Point(r.Left+r.Width/2,r.Top+r.Height/2));
-        Require(hit!=null&&Name(hit)==Name(e),"POINTER_HIT_TEST_MISMATCH");
+        bool target=false;
+        for(int depth=0;depth<6&&hit!=null;depth++,hit=TreeWalker.ControlViewWalker.GetParent(hit)){
+            if(hit.GetRuntimeId().SequenceEqual(e.GetRuntimeId())){target=true;break;}
+        }
+        Require(target,"POINTER_HIT_TEST_MISMATCH");
         SetCursorPos((int)(r.Left+r.Width/2),(int)(r.Top+r.Height/2));
         mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(350);
     }
