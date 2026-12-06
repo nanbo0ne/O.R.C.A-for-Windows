@@ -472,7 +472,18 @@ class QaDriver {
             }
             var identity=WaitControl("identity",150);AccountUiHash=S(identity,"account_ui_hash");
             Require(Regex.IsMatch(AccountUiHash,"^[a-f0-9]{64}$"),"ACCOUNT_IDENTITY_HASH_INVALID");
-            Require(Until(()=>AccountButtons().Count==1,30),"ACCOUNT_NOT_APPROVED");LoggedIn=true;
+            bool signed=Until(()=>AccountButtons().Count==1,30);
+            if(!signed&&Version=="3.0.19"){
+                Receipt["initialAccountUiMissing"]=true;
+                Receipt["initialModelButtonObserved"]=Elements(Window()).Any(e=>Name(e).Contains("Qwen4"));
+                Receipt["initialLoginButtonObserved"]=Buttons("登录").Count==1;
+                Receipt["initialUiElementCount"]=Elements(Window()).Count;
+                Event("OLD_VERSION_INITIAL_ACCOUNT_UI_MISSING_RESTARTING_PRIVATE_PROFILE");
+                TerminateJobObject(Job,0);CloseHandle(Job);Job=IntPtr.Zero;Thread.Sleep(1500);Launch();
+                Require(Until(()=>App.MainWindowHandle!=IntPtr.Zero,30),"RESTART_WINDOW_MISSING");
+                signed=Until(()=>AccountButtons().Count==1,30);Receipt["privateProfileRestartRecovered"]=signed;
+            }
+            Require(signed,"ACCOUNT_NOT_APPROVED");LoggedIn=true;
             Receipt["ordinaryAccountObserved"]=true;Receipt["approvalMethod"]="external dedicated-account normal approval; no browser password submitted";Event("SIGNED_IN_UI");
             AccountButton();Require(Until(()=>Text(Window()).Contains("Qwen")||Text(Window()).Contains("Chimera")||Text(Window()).Contains("本地"),15),"CATALOG_NOT_OBSERVED");
             Receipt["catalogObserved"]=true;Press(0x1b);
