@@ -294,6 +294,9 @@ func RenderTOMLForScope(c *Config, scope RenderScope) string {
 			if p.NoProxy {
 				b.WriteString("no_proxy    = true   # reach this base_url directly, never via the proxy\n")
 			}
+			if p.Keyless {
+				b.WriteString("keyless     = true   # no credential needed; requests go out without an Authorization header\n")
+			}
 			b.WriteString("\n")
 		}
 	}

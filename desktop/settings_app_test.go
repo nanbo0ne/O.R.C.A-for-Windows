@@ -11,7 +11,6 @@ import (
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/visioncap"
 )
 
 func TestConcurrentConfigWritesPreserveBothChanges(t *testing.T) {
@@ -297,7 +296,7 @@ func TestSetDesktopCheckUpdatesPersistsToUserConfig(t *testing.T) {
 	}
 }
 
-func TestFetchProviderModelsStoresVisionMetadata(t *testing.T) {
+func TestFetchProviderModelsReturnsDiscoveredModels(t *testing.T) {
 	isolateDesktopUserDirs(t)
 	t.Setenv("TEST_PROVIDER_KEY", "test-key")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -310,11 +309,6 @@ func TestFetchProviderModelsStoresVisionMetadata(t *testing.T) {
 	models, err := NewApp().FetchProviderModels(ProviderView{Name: "proxy", Kind: "openai", BaseURL: srv.URL, APIKeyEnv: "TEST_PROVIDER_KEY"})
 	if err != nil || !reflect.DeepEqual(models, []string{"vision-model"}) {
 		t.Fatalf("models=%v err=%v", models, err)
-	}
-	e := &config.ProviderEntry{Name: "proxy", Kind: "openai", BaseURL: srv.URL, Model: "vision-model"}
-	got := visioncap.Load("").Get(e)
-	if got.Status != visioncap.Supported || got.Source != visioncap.SourceMetadata {
-		t.Fatalf("vision metadata capability = %+v", got)
 	}
 }
 
@@ -362,27 +356,20 @@ func TestUpdateProviderModelsRejectsEmptyDiscovery(t *testing.T) {
 	}
 }
 
-func TestVisionCapabilityOverrideCanReturnToAutomaticResult(t *testing.T) {
+func TestSaveProviderPersistsKeylessFlag(t *testing.T) {
 	isolateDesktopUserDirs(t)
-	cfg := config.Default()
-	cfg.Providers = []config.ProviderEntry{{Name: "proxy", Kind: "openai", BaseURL: "https://example.test/v1", Model: "vision"}}
-	if err := cfg.SaveTo(config.UserConfigPath()); err != nil {
+	if err := config.Default().SaveTo(config.UserConfigPath()); err != nil {
 		t.Fatal(err)
 	}
-	e := &cfg.Providers[0]
-	if err := visioncap.Load("").Put(visioncap.Capability{
-		ModelRef: visioncap.ModelRef(e), Key: visioncap.Key(e), Status: visioncap.Unsupported,
-		Source: visioncap.SourceProbe, Override: visioncap.OverrideAuto, ProbeVersion: visioncap.CurrentProbeVersion,
-	}); err != nil {
+	view := ProviderView{Name: "lan", Kind: "openai", BaseURL: "http://192.0.2.10:18182/v1", Models: []string{"lens-main"}, Keyless: true}
+	if err := NewApp().SaveProvider(view); err != nil {
 		t.Fatal(err)
 	}
-	app := NewApp()
-	manual, err := app.SetVisionCapabilityOverride("proxy/vision", visioncap.Supported)
-	if err != nil || manual.Status != visioncap.Supported || manual.Source != visioncap.SourceManual {
-		t.Fatalf("manual override = %+v err=%v", manual, err)
+	got, ok := config.LoadForEdit(config.UserConfigPath()).Provider("lan")
+	if !ok || !got.Keyless {
+		t.Fatalf("keyless flag lost on save: %+v", got)
 	}
-	automatic, err := app.SetVisionCapabilityOverride("proxy/vision", visioncap.OverrideAuto)
-	if err != nil || automatic.Status != visioncap.Unsupported || automatic.Source != visioncap.SourceProbe {
-		t.Fatalf("automatic result = %+v err=%v", automatic, err)
+	if !got.Configured() {
+		t.Fatalf("keyless provider must stay usable: %+v", got)
 	}
 }

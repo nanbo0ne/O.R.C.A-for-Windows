@@ -102,9 +102,9 @@ func TestBrowserLiveAcceptance(t *testing.T) {
 	}
 	for _, row := range report.Cases {
 		// Only identifiers, classifications, counters and timing; never raw errors.
-		t.Logf("model=%s case=%s repeat=%d status=%s elapsed_ms=%d requests=%d prompt=%d completion=%d reasoning=%d estimated_cny=%.6f native_actions=%d verified_events=%d",
+		t.Logf("model=%s case=%s repeat=%d status=%s elapsed_ms=%d requests=%d prompt=%d completion=%d reasoning=%d estimated_cny=%.6f native_actions=%d verified_events=%d delegations=%d lineage=%t",
 			row.Model, row.Case, row.Repeat, row.Status, row.ElapsedMS, row.HTTPAttempts,
-			row.PromptTokens, row.CompletionTokens, row.ReasoningTokens, row.EstimatedCNY, row.NativeActions, row.VerifiedEvents)
+			row.PromptTokens, row.CompletionTokens, row.ReasoningTokens, row.EstimatedCNY, row.NativeActions, row.VerifiedEvents, row.Delegations, row.LineageVerified)
 		if row.ErrorKind != "" {
 			t.Logf("phase=%s errorKind=%s nativeErrorKind=%s", row.ErrorPhase, row.ErrorKind, row.NativeErrorKind)
 		}
@@ -597,6 +597,9 @@ func browserLiveFailureCode(err error) string {
 		{"data after completion", "stream_after_done"},
 		{"unsupported tool", "tool_unsupported"},
 		{"unsupported browser action", "action_unsupported"},
+		{"covered, protected or outside the approved document", "covered_target"},
+		{"protected or stale input", "stale_input"},
+		{"not editable", "not_editable"},
 		{"parent Agent lineage", "parent_lineage_missing"},
 		{"second delegation", "duplicate_delegation"},
 		{"delegate only the supplied", "fixture_scope_mismatch"},

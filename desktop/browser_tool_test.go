@@ -393,8 +393,8 @@ func TestBrowserUnknownVisionDoesNotLeakScreenshot(t *testing.T) {
 		for _, m := range r.Messages {
 			for _, image := range m.Images {
 				images++
-				if image.Name != "qualification.png" {
-					t.Fatal("page screenshot exposed before image qualification")
+				if image.Name == "qualification.png" {
+					t.Fatal("image capability probe ran")
 				}
 			}
 		}

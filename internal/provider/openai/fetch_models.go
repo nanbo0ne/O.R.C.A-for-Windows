@@ -94,7 +94,9 @@ func FetchModelMetadataURL(ctx context.Context, endpoint, apiKey string) ([]Mode
 	if err != nil {
 		return nil, fmt.Errorf("fetch models: build request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := cli.Do(req)

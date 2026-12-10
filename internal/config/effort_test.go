@@ -98,7 +98,7 @@ func TestDeepSeekEffortCustomDefaultsAndProtocolOverride(t *testing.T) {
 	}
 	e.SupportedEfforts = nil
 	e.ReasoningProtocol = "openai"
-	if cap := EffortCapabilityForEntry(e); cap.Default != "auto" || !reflect.DeepEqual(cap.Levels, []string{"auto", "low", "medium", "high"}) {
+	if cap := EffortCapabilityForEntry(e); cap.Default != "auto" || !reflect.DeepEqual(cap.Levels, []string{"auto", "low", "medium", "high", "xhigh", "max"}) {
 		t.Fatalf("explicit OpenAI protocol was overridden: %+v", cap)
 	}
 	if _, err := NormalizeEffort(e, "ultra"); err == nil {

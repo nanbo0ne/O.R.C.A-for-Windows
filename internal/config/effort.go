@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
@@ -124,10 +125,10 @@ func NormalizeEffort(e *ProviderEntry, raw string) (string, error) {
 		}
 	case ReasoningProtocolOpenAI:
 		switch level {
-		case "low", "medium", "high":
+		case "low", "medium", "high", "xhigh", "max":
 			return level, nil
 		default:
-			return "", fmt.Errorf("usage: /effort auto|low|medium|high")
+			return "", fmt.Errorf("usage: /effort auto|low|medium|high|xhigh|max")
 		}
 	}
 	switch {
@@ -332,7 +333,7 @@ func deepSeekEffortCapability() EffortCapability {
 }
 
 func openAIEffortCapability() EffortCapability {
-	return EffortCapability{Supported: true, Levels: []string{"auto", "low", "medium", "high"}, Default: "auto"}
+	return EffortCapability{Supported: true, Levels: []string{"auto", "low", "medium", "high", "xhigh", "max"}, Default: "auto"}
 }
 
 func effortNotConfigurableError(e *ProviderEntry) error {
@@ -378,5 +379,25 @@ func normalizedSupportedEfforts(e *ProviderEntry) []string {
 		seen[level] = true
 		out = append(out, level)
 	}
+	// Show levels low→high regardless of the order they appear in config; the
+	// selector otherwise mirrors whatever order the TOML happened to list.
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, iOK := effortOrder[out[i]]
+		rj, jOK := effortOrder[out[j]]
+		if iOK && jOK {
+			return ri < rj
+		}
+		if iOK != jOK {
+			return iOK // known levels before vendor-specific custom ones
+		}
+		return false
+	})
 	return out
+}
+
+// effortOrder is the canonical low→high rank of the built-in levels. "none"
+// switches reasoning off, so it belongs below "low" and ahead of every
+// on-ladder level rather than after the vendor-specific ones.
+var effortOrder = map[string]int{
+	"none": -1, "low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4,
 }

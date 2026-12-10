@@ -205,7 +205,6 @@ func (t *TaskTool) ResolveProfile(args json.RawMessage) *event.Profile {
 		return nil
 	}
 	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" &&
-		strings.ToLower(strings.TrimSpace(t.visionMode)) != "off" &&
 		t.defaultImageModel() == "" {
 		return nil
 	}
@@ -223,7 +222,7 @@ func (t *TaskTool) effectiveProfile(model, effort string) (string, string) {
 func (t *TaskTool) effectiveProfileForImages(model, effort string, hasImages bool) (string, string) {
 	model = strings.TrimSpace(model)
 	effort = strings.TrimSpace(effort)
-	if model == "" && hasImages && t.visionMode != "off" {
+	if model == "" && hasImages {
 		model = t.defaultImageModel()
 	}
 	if model == "" {
@@ -264,10 +263,8 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if p.Prompt == "" {
 		return "", fmt.Errorf("prompt is required")
 	}
-	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" &&
-		strings.ToLower(strings.TrimSpace(t.visionMode)) != "off" &&
-		t.defaultImageModel() == "" {
-		return "", fmt.Errorf("image task requires a configured vision model; set agent.subagent_models[%q] or provide an explicit model", "vision")
+	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" && t.defaultImageModel() == "" {
+		return "", fmt.Errorf("image task requires a model; provide an explicit model")
 	}
 
 	maxSteps := p.MaxSteps
@@ -605,15 +602,9 @@ func (t *TaskTool) selectImages(ctx context.Context, names []string, modelRef st
 	if len(names) == 0 {
 		return nil, nil
 	}
-	if t.visionMode == "off" {
-		return nil, fmt.Errorf("vision is disabled in Settings")
-	}
 	identity := strings.TrimSpace(modelRef)
 	if identity == "" {
 		identity = strings.TrimSpace(t.baseModel)
-	}
-	if t.visionMode == "auto" && (t.visionCapability == nil || t.visionCapability(identity) != "supported") {
-		return nil, fmt.Errorf("model %q is not confirmed to support vision; choose a supported model, re-run its vision check, or use vision mode on", identity)
 	}
 	if len(names) > 8 {
 		return nil, fmt.Errorf("a task can include at most 8 images")

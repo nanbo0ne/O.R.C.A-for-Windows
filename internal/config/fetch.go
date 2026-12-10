@@ -40,9 +40,9 @@ func (e *ProviderEntry) FetchModelMetadata(ctx context.Context) ([]openai.ModelM
 	if e.BaseURL == "" {
 		return nil, fmt.Errorf("fetch models: provider %q has no base_url", e.Name)
 	}
-	if e.APIKey() == "" {
-		return nil, fmt.Errorf("fetch models: provider %q has no API key (set %s in .env)", e.Name, e.APIKeyEnv)
-	}
+	// A password-free gateway (LAN facade, local llama.cpp) legitimately has no
+	// key; the anonymous path sends no Authorization header. A key-required
+	// provider answers 401, which is more actionable than a preflight rejection.
 	return e.FetchModelMetadataAnonymous(ctx)
 }
 

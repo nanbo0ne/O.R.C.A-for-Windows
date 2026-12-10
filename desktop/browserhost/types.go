@@ -95,6 +95,10 @@ type Observation struct {
 	Elements          []Element `json:"elements"`
 	ViewportWidth     float64   `json:"viewportWidth"`
 	ViewportHeight    float64   `json:"viewportHeight"`
+	ScrollX           float64   `json:"scrollX,omitempty"`
+	ScrollY           float64   `json:"scrollY,omitempty"`
+	ScrollWidth       float64   `json:"scrollWidth,omitempty"`
+	ScrollHeight      float64   `json:"scrollHeight,omitempty"`
 	ScreenshotWidth   int       `json:"screenshotWidth,omitempty"`
 	ScreenshotHeight  int       `json:"screenshotHeight,omitempty"`
 	ScreenshotBlocked string    `json:"screenshotBlocked,omitempty"`

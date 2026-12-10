@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,16 +19,46 @@ type actionFence struct {
 }
 
 func (h *Host) approvedHit(ctx context.Context, id, ref string, x, y float64) bool {
+	// A wheel scroll can land while the renderer is still committing, and the
+	// DevTools hit test then answers E_INVALIDARG for a perfectly visible node.
+	// Retry briefly before treating the target as covered; a genuinely covered
+	// target keeps failing and is still refused.
+	for attempt := 0; attempt < 4; attempt++ {
+		ok, reason := h.approvedHitReason(ctx, id, ref, x, y)
+		if ok {
+			return true
+		}
+		if !strings.HasPrefix(reason, "nodeAt:") {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+	return false
+}
+
+// approvedHitReason is the diagnostic form; approvedHit ignores the reason.
+func (h *Host) approvedHitReason(ctx context.Context, id, ref string, x, y float64) (bool, string) {
 	world, err := h.isolatedWorld(ctx, id)
 	if err != nil {
-		return false
+		return false, "world:" + err.Error()
 	}
 	data, err := h.cdp(ctx, id, "DOM.getNodeForLocation", map[string]any{"x": int(math.Round(x)), "y": int(math.Round(y)), "includeUserAgentShadowDOM": false, "ignorePointerEventsNone": false})
 	var hit struct {
 		BackendNodeID int64 `json:"backendNodeId"`
 	}
 	if err != nil || json.Unmarshal(data, &hit) != nil || hit.BackendNodeID == 0 {
-		return false
+		// Some WebView2 builds refuse the DevTools hit test (E_INVALIDARG) after
+		// a wheel scroll even though the point is on the approved node. The page
+		// can answer the same question with elementFromPoint, under the same
+		// ownership, disabled, frame and protected-input rules.
+		if fallback, ferr := h.approvedHitInPage(ctx, id, ref, x, y); ferr == nil {
+			return fallback, "page-hit:" + strconv.FormatBool(fallback)
+		}
+		return false, "nodeAt:" + errText(err) + " id=" + strconv.FormatInt(hit.BackendNodeID, 10)
 	}
 	data, err = h.cdp(ctx, id, "DOM.resolveNode", map[string]any{"backendNodeId": hit.BackendNodeID, "executionContextId": world})
 	var resolved struct {
@@ -36,7 +67,7 @@ func (h *Host) approvedHit(ctx context.Context, id, ref string, x, y float64) bo
 		} `json:"object"`
 	}
 	if err != nil || json.Unmarshal(data, &resolved) != nil || resolved.Object.ID == "" {
-		return false
+		return false, "resolve:" + errText(err)
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -52,7 +83,33 @@ func (h *Host) approvedHit(ctx context.Context, id, ref string, x, y float64) bo
 			Value bool `json:"value"`
 		} `json:"result"`
 	}
-	return err == nil && json.Unmarshal(data, &result) == nil && result.Result.Value
+	if err != nil || json.Unmarshal(data, &result) != nil {
+		return false, "fn:" + errText(err)
+	}
+	if !result.Result.Value {
+		return false, "fn=false"
+	}
+	return true, ""
+}
+
+func (h *Host) approvedHitInPage(ctx context.Context, id, ref string, x, y float64) (bool, error) {
+	spec, _ := json.Marshal(map[string]any{"ref": ref, "x": x, "y": y})
+	data, err := h.evaluate(ctx, id, `(()=>{const s=`+string(spec)+`;const hit=document.elementFromPoint(s.x,s.y);const target=s.ref?window.__orcaObserved?.get(s.ref):hit;if(!hit||!target||!target.isConnected||target.disabled)return false;if(hit.ownerDocument!==document||target.ownerDocument!==document)return false;if(hit.closest('iframe,frame,object,embed'))return false;const root=hit.getRootNode();const sameTree=hit===target||target.contains(hit);const ownShadow=root&&root.host&&(root.host===target||target.contains(root.host));if(!sameTree&&!ownShadow)return false;if(!s.ref&&hit.tagName!=='CANVAS')return false;const sensitive=e=>e&&(e.type==='password'||e.type==='file'||/cc-|one-time-code/i.test(e.autocomplete||''));return ![hit.closest('input,textarea,[contenteditable]'),target.closest('input,textarea,[contenteditable]'),hit.closest('label')?.control,target.closest('label')?.control].some(sensitive)})()`)
+	if err != nil {
+		return false, err
+	}
+	var value bool
+	if json.Unmarshal(data, &value) != nil {
+		return false, errors.New("invalid page hit result")
+	}
+	return value, nil
+}
+
+func errText(err error) string {
+	if err == nil {
+		return "none"
+	}
+	return err.Error()
 }
 
 // Closed shadow roots are invisible to page JavaScript, including our isolated

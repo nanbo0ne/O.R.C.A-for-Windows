@@ -44,7 +44,6 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/builtin"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/hosttools"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/visioncap"
 )
 
 // ErrUnknownModel is returned by Build when the configured model can't be
@@ -233,9 +232,10 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	codingMode := runtimeProfile == RuntimeProfileCoding
 	assistantMode := runtimeProfile == RuntimeProfileAssistant
 	orcaMode := runtimeProfile == RuntimeProfileOrca
-	visionMode := cfg.DesktopVisionMode()
-	visionStore := visioncap.Load("")
-	mainVisionEnabled := visionMode == config.VisionModeOn || (visionMode == config.VisionModeAuto && visionStore.Get(entry).Status == visioncap.Supported)
+	// Every model is treated as accepting image input. The capability probe
+	// and the per-model vision store are no longer consulted.
+	visionMode := config.VisionModeOn
+	mainVisionEnabled := true
 
 	if migErr != nil {
 		sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: "legacy V2 config migration failed: " + migErr.Error()})
@@ -656,35 +656,19 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	imageLoader := func(ctx context.Context, image provider.ImageContent) (provider.ImageContent, error) {
 		return control.LoadImageContent(ctx, root, image)
 	}
-	visionStatus := func(modelRef string) string {
-		e, ok := cfg.ResolveModel(modelRef)
-		if !ok {
-			return visioncap.Unknown
-		}
-		return visioncap.Load("").Get(e).Status
-	}
+	// No vision capability probing: every configured chat model is offered.
+	visionStatus := func(string) string { return "supported" }
 	visionModels := func() []string {
-		store := visioncap.Load("")
 		models := make([]string, 0)
 		seen := map[string]bool{}
-		appendSupported := func(modelRef string) {
-			entry, ok := cfg.ResolveModel(modelRef)
-			if !ok || store.Get(entry).Status != visioncap.Supported {
-				return
-			}
-			ref := visioncap.ModelRef(entry)
-			if ref == "" || seen[ref] {
-				return
-			}
-			seen[ref] = true
-			models = append(models, ref)
-		}
-		appendSupported(cfg.ResolveVisionModelRef())
 		for i := range cfg.Providers {
 			for _, model := range cfg.Providers[i].ChatModelList() {
-				e := cfg.Providers[i]
-				e.Model = model
-				appendSupported(visioncap.ModelRef(&e))
+				ref := cfg.Providers[i].Name + "/" + model
+				if seen[ref] {
+					continue
+				}
+				seen[ref] = true
+				models = append(models, ref)
 			}
 		}
 		return models

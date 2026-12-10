@@ -1363,6 +1363,8 @@ export const zh: Record<DictKey, string> = {
   "settings.providerProtocolOpenAIHint": "适用于兼容 OpenAI API 的代理、聚合平台和自建服务。",
   "settings.providerBaseUrlLabel": "API 地址",
   "settings.providerApiKeyEnvHint": "默认会根据供应商名称自动生成，只有需要固定环境变量名时再修改。",
+  "settings.providerKeyless": "此网关无需密钥",
+  "settings.providerKeylessHint": "本地或局域网网关（如 192.168.1.3:18182）通常不需要密钥；勾选后请求不带 Authorization 头，该供应商也会出现在模型选择器里。",
   "settings.providerKey": "密钥",
   "settings.providerKeyOptional": "密钥",
   "settings.providerKeyPlaceholder": "输入 API Key（全局保存）",

@@ -1361,6 +1361,8 @@ export const en = {
   "settings.providerProtocolOpenAIHint": "For proxies, aggregators, and self-hosted services compatible with the OpenAI API.",
   "settings.providerBaseUrlLabel": "API address",
   "settings.providerApiKeyEnvHint": "Generated from the provider name by default; change it only when you need a fixed env var name.",
+  "settings.providerKeyless": "This gateway needs no key",
+  "settings.providerKeylessHint": "Local or LAN gateways (e.g. 192.168.1.3:18182) usually need no credential. When checked, requests go out without an Authorization header and the provider stays in the model picker.",
   "settings.providerKey": "Key",
   "settings.providerKeyOptional": "Key",
   "settings.providerKeyPlaceholder": "Enter API key (saved globally)",

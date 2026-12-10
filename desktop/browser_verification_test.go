@@ -304,6 +304,7 @@ func TestBrowserBlockedScreenshotRequiresTakeoverWithoutProbe(t *testing.T) {
 	autoBrowserConsent(s)
 	b.observe = func(o *browserhost.Observation) {
 		o.Elements = nil
+		o.Text = ""
 		o.Screenshot = nil
 		o.ScreenshotBlocked = "visible frame cannot be safely inspected"
 	}
@@ -351,16 +352,13 @@ func TestBrowserScreenshotDenialDoesNotExposeImage(t *testing.T) {
 	}
 }
 
-func TestBrowserQualifiedVisionKeepsFreshImageWithDOM(t *testing.T) {
+func TestBrowserMixedPageStaysDOMOnlyWithoutProbing(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		vision    bool
-		blocked   string
-		wantImage bool
+		name    string
+		blocked string
 	}{
-		{name: "unqualified-dom"},
-		{name: "qualified-mixed", vision: true, wantImage: true},
-		{name: "qualified-blocked", vision: true, blocked: "protected frame"},
+		{name: "dom-page"},
+		{name: "dom-page-blocked-screenshot", blocked: "protected frame"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, b, id := browserFixture(t)
@@ -383,39 +381,32 @@ func TestBrowserQualifiedVisionKeepsFreshImageWithDOM(t *testing.T) {
 			s.emit = func(owner string, state BrowserState) {
 				if state.Approval != nil {
 					approvals++
-					if !strings.Contains(state.Approval.Reason, "Send exactly this current browser screenshot") {
-						t.Error("missing exact image consent")
-					}
 					s.approve(owner, BrowserCommand{ApprovalID: state.Approval.ID, Allow: true})
 				}
 			}
 			p := &controlTestProvider{stream: func(context.Context, provider.Request) (<-chan provider.Chunk, error) {
-				t.Fatal("capability re-probed or screenshot sent unexpectedly")
+				t.Fatal("capability probed or screenshot sent for an interactive DOM page")
 				return nil, nil
 			}}
 			var previous uint64
 			for i := 0; i < 2; i++ {
-				o, err := s.observeReady(task, tc.vision)
+				o, err := s.observeReady(task, true)
 				if err != nil || o.Generation == previous {
 					t.Fatal("observation not refreshed", err)
 				}
 				previous = o.Generation
-				m, err := s.observationForModel(task, o, p, &tc.vision)
-				if tc.blocked != "" {
-					if err == nil || !strings.Contains(err.Error(), "manual takeover") || len(m.Images) != 0 {
-						t.Fatal("blocked mixed page exposed", err)
-					}
-				} else if err != nil || (len(m.Images) == 1) != tc.wantImage {
-					t.Fatal("incorrect mixed page image policy", err, len(m.Images))
+				vision := true
+				m, err := s.observationForModel(task, o, p, &vision)
+				if err != nil || len(m.Images) != 0 {
+					t.Fatal("mixed page image policy", err, len(m.Images))
 				}
 			}
-			if (tc.wantImage && approvals != 2) || (!tc.wantImage && approvals != 0) {
-				t.Fatal("incorrect screenshot approval count", approvals)
+			if approvals != 0 {
+				t.Fatal("interactive DOM page asked for screenshot consent")
 			}
 		})
 	}
 }
-
 func TestBrowserNavigationErrorEventStopsTask(t *testing.T) {
 	s, _, id := browserFixture(t)
 	task, end, err := s.beginTask(computerParentTestContext(t), "owner", "outer", id, "fake/model")
@@ -452,6 +443,7 @@ func TestBrowserCanvasWaitsForApprovedPanelRestoration(t *testing.T) {
 	}
 	b.observe = func(o *browserhost.Observation) {
 		o.Elements = nil
+		o.Text = ""
 		if !b.view.Visible {
 			o.Screenshot = nil
 		}

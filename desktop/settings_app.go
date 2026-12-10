@@ -19,7 +19,6 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/visioncap"
 )
 
 // settings_app.go is the desktop Settings panel's command surface: it reads the
@@ -47,6 +46,7 @@ type ProviderView struct {
 	Default             string         `json:"default"`
 	APIKeyEnv           string         `json:"apiKeyEnv"`
 	KeySet              bool           `json:"keySet"` // the env var currently resolves to a non-empty value
+	Keyless             bool           `json:"keyless"`
 	BalanceURL          string         `json:"balanceUrl"`
 	ContextWindow       int            `json:"contextWindow"`
 	ModelContextWindows map[string]int `json:"modelContextWindows,omitempty"`
@@ -154,8 +154,6 @@ type SettingsView struct {
 	AutomationModel      string          `json:"automationModel"`
 	PlannerModel         string          `json:"plannerModel"`
 	SubagentModel        string          `json:"subagentModel"`
-	VisionModel          string          `json:"visionModel"`
-	EffectiveVisionModel string          `json:"effectiveVisionModel"`
 	SubagentEffort       string          `json:"subagentEffort"`
 	AutoPlan             string          `json:"autoPlan"`
 	Providers            []ProviderView  `json:"providers"`
@@ -174,8 +172,6 @@ type SettingsView struct {
 	ExpandThinking       bool            `json:"expandThinking"`
 	ProcessDisplayMode   string          `json:"processDisplayMode"`
 	ActivityIndicator    bool            `json:"activityIndicatorEnabled"`
-	VisionEnabled        bool            `json:"visionEnabled"`
-	VisionMode           string          `json:"visionMode"`
 	UIScale              int             `json:"uiScale"`
 	EffectiveUIScale     int             `json:"effectiveUIScale"`
 	AutomationFullAccess bool            `json:"automationFullAccessApproved"`
@@ -310,6 +306,7 @@ func providerViewFromEntry(p config.ProviderEntry, builtIn, added bool) Provider
 		Models: nonNil(p.ChatModelList()), ModelsURL: p.ModelsURL, Default: p.DefaultModel(),
 		APIKeyEnv:           p.APIKeyEnv,
 		KeySet:              p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "",
+		Keyless:             p.Keyless,
 		BalanceURL:          p.BalanceURL,
 		ContextWindow:       p.ContextWindow,
 		ModelContextWindows: cloneStringIntMap(p.ModelContextWindows),
@@ -382,8 +379,6 @@ func (a *App) Settings() SettingsView {
 			ExpandThinking:       false,
 			ProcessDisplayMode:   config.ProcessDisplayCompact,
 			ActivityIndicator:    true,
-			VisionEnabled:        false,
-			VisionMode:           config.VisionModeAuto,
 			UIScale:              0,
 			EffectiveUIScale:     100,
 			AutomationFullAccess: false,
@@ -399,8 +394,6 @@ func (a *App) Settings() SettingsView {
 		AutomationModel:      cfg.Bot.Model,
 		PlannerModel:         cfg.Agent.PlannerModel,
 		SubagentModel:        cfg.Agent.SubagentModel,
-		VisionModel:          cfg.Agent.SubagentModels[config.VisionSubagentRole],
-		EffectiveVisionModel: cfg.ResolveVisionModelRef(),
 		SubagentEffort:       cfg.Agent.SubagentEffort,
 		AutoPlan:             desktopAutoPlanMode(cfg.Agent.AutoPlan),
 		Providers:            []ProviderView{},
@@ -439,8 +432,6 @@ func (a *App) Settings() SettingsView {
 		ExpandThinking:       cfg.DesktopProcessDisplayMode() == config.ProcessDisplayDetailed,
 		ProcessDisplayMode:   cfg.DesktopProcessDisplayMode(),
 		ActivityIndicator:    cfg.Desktop.ActivityIndicator,
-		VisionEnabled:        cfg.Desktop.VisionEnabled,
-		VisionMode:           cfg.DesktopVisionMode(),
 		UIScale:              0,
 		EffectiveUIScale:     100,
 		AutomationFullAccess: cfg.Desktop.AutomationFullAccess,
@@ -858,21 +849,6 @@ func (a *App) SetSubagentModel(ref string) error {
 	})
 }
 
-// SetVisionModel changes only the explicit image-task role, not general subagents.
-func (a *App) SetVisionModel(ref string) error {
-	return a.applyConfigChange(func(c *config.Config) error {
-		ref = strings.TrimSpace(ref)
-		if ref != "" {
-			resolved, err := selectableDesktopModelRef(c, ref)
-			if err != nil {
-				return err
-			}
-			ref = resolved
-		}
-		return c.SetVisionModel(ref)
-	})
-}
-
 func selectableDesktopModelRef(c *config.Config, ref string) (string, error) {
 	entry, ok := c.ResolveModel(ref)
 	if !ok {
@@ -981,7 +957,6 @@ func (a *App) SaveProvider(p ProviderView) error {
 		for _, model := range p.Models {
 			refs = append(refs, p.Name+"/"+model)
 		}
-		a.scheduleVisionProbes(refs)
 	}
 	return err
 }
@@ -1000,6 +975,7 @@ func applyProviderView(c *config.Config, p ProviderView) error {
 	e.BaseURL = p.BaseURL
 	e.ModelsURL = p.ModelsURL
 	e.APIKeyEnv = p.APIKeyEnv
+	e.Keyless = p.Keyless
 	e.BalanceURL = strings.TrimSpace(p.BalanceURL)
 	e.ContextWindow = p.ContextWindow
 	if p.ModelContextWindows != nil {
@@ -1069,7 +1045,6 @@ func (a *App) UpdateProviderModels(name string, models []string, defaultModel st
 		for _, model := range models {
 			refs = append(refs, name+"/"+model)
 		}
-		a.scheduleVisionProbes(refs)
 	}
 	return err
 }
@@ -1107,7 +1082,6 @@ func (a *App) AddOfficialProviderAccess(kind, key string) error {
 			refs = append(refs, entry.Name+"/"+model)
 		}
 	}
-	a.scheduleVisionProbes(refs)
 	return nil
 }
 
@@ -1121,6 +1095,7 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 		BaseURL:   p.BaseURL,
 		ModelsURL: p.ModelsURL,
 		APIKeyEnv: p.APIKeyEnv,
+		Keyless:   p.Keyless,
 	}
 	ctx, cancel := context.WithTimeout(a.reqCtx(), 15*time.Second)
 	defer cancel()
@@ -1129,7 +1104,6 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 		return []string{}, err
 	}
 	models := make([]string, 0, len(metadata))
-	store := visioncap.Load("")
 	metadataStore := modelmeta.Load("")
 	for _, item := range metadata {
 		models = append(models, item.ID)
@@ -1139,21 +1113,6 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 			&entry, item.ContextWindow, item.ContextReason, modelmeta.Status(item.Vision),
 			modelmeta.Status(item.ToolUse), modelmeta.Status(item.StructuredOutput), item.Pricing,
 		))
-		if item.Vision == nil {
-			continue
-		}
-		current := store.Stored(&entry)
-		status := visioncap.Unsupported
-		if *item.Vision {
-			status = visioncap.Supported
-		}
-		current.ModelRef = visioncap.ModelRef(&entry)
-		current.Key = visioncap.Key(&entry)
-		current.Status = status
-		current.Source = visioncap.SourceMetadata
-		current.Reason = "provider model metadata: " + item.VisionReason
-		current.CheckedAt = time.Now().UnixMilli()
-		_ = store.Put(current)
 	}
 	return nonNil(chatProviderModels(models)), nil
 }
@@ -1387,7 +1346,6 @@ func (a *App) SetProviderKey(apiKeyEnv, value string) error {
 	if err := a.rebuild(); err != nil {
 		return err
 	}
-	a.scheduleVisionProbesForKeyEnv(apiKeyEnv)
 	return nil
 }
 
@@ -1807,58 +1765,6 @@ func (a *App) SetActivityIndicatorEnabled(enabled bool) error {
 	return a.applyConfigOnly(func(c *config.Config) error { return c.SetActivityIndicatorEnabled(enabled) })
 }
 
-// SetVisionEnabled rebuilds controllers because the setting changes both the
-// provider-visible policy and whether image parts are attached to new turns.
-func (a *App) SetVisionEnabled(enabled bool) error {
-	mode := config.VisionModeOff
-	if enabled {
-		mode = config.VisionModeOn
-	}
-	return a.SetVisionMode(mode)
-}
-
-func (a *App) SetVisionMode(mode string) error {
-	if err := a.applyConfigOnly(func(c *config.Config) error { return c.SetVisionMode(mode) }); err != nil {
-		return err
-	}
-	tab := a.activeTab()
-	if tab == nil || tab.Ctrl == nil || !tab.Ctrl.Running() {
-		return a.rebuild()
-	}
-	ctrl := tab.Ctrl
-	var appDone <-chan struct{}
-	if a.ctx != nil {
-		appDone = a.ctx.Done()
-	}
-	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				if ctrl.Running() {
-					continue
-				}
-				a.mu.RLock()
-				stillActive := a.activeTabLocked() == tab && tab.Ctrl == ctrl
-				a.mu.RUnlock()
-				if stillActive {
-					if err := a.rebuild(); err != nil {
-						a.noticeForTab(tab.ID, "多模态识图设置已保存，但应用到当前对话失败："+err.Error())
-					}
-				}
-				return
-			case <-appDone:
-				return
-			}
-		}
-	}()
-	return nil
-}
-
-// MigrateDesktopPreferences imports old browser-local desktop preferences into
-// the user config once. Existing [desktop] values win so stale localStorage never
-// overwrites an explicit config edit.
 func (a *App) MigrateDesktopPreferences(language, theme, style string) error {
 	return a.applyConfigOnly(func(c *config.Config) error {
 		if strings.TrimSpace(c.Desktop.Language) == "" {

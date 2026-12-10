@@ -479,7 +479,6 @@ func (a *App) restoreOrBuildTabs() {
 	ctx := a.ctx
 	ensureWorkspace()
 	leakedTestTopics := a.cleanupLeakedBootReviewSessions()
-	defer a.scheduleConfiguredVisionProbes()
 	if assistantMemoryFeatureAvailable("") {
 		defer func() { a.schedulePendingAssistantMemories() }()
 	}

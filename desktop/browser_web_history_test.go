@@ -85,6 +85,7 @@ func TestBrowserRunWebAdapterKeepsChatAndOnlyUploadsCurrentImage(t *testing.T) {
 		}
 		o.Screenshot, o.MIME = encoded.Bytes(), "image/png"
 		o.Elements = nil
+		o.Text = ""
 		o.ViewportWidth, o.ViewportHeight = 160, 80
 	}
 	web := &browserHistoryWebFixture{}
@@ -130,7 +131,7 @@ func TestBrowserRunWebAdapterKeepsChatAndOnlyUploadsCurrentImage(t *testing.T) {
 	if err != nil || result != "synthetic done" || native.actions != 1 {
 		t.Fatalf("result=%q err=%v actions=%d", result, err, native.actions)
 	}
-	if len(p.requests) != 5 {
+	if len(p.requests) != 4 {
 		t.Fatalf("unexpected model generations: %d", len(p.requests))
 	}
 	for i, request := range p.requests {
@@ -156,7 +157,7 @@ func TestBrowserRunWebAdapterKeepsChatAndOnlyUploadsCurrentImage(t *testing.T) {
 	web.mu.Lock()
 	commands := append([]webbeta.Command(nil), web.commands...)
 	web.mu.Unlock()
-	if len(commands) != 6 {
+	if len(commands) != 5 {
 		t.Fatalf("new chat, replay or missing request: %d", len(commands))
 	}
 	for i, command := range commands[1:] {
@@ -174,12 +175,25 @@ func TestBrowserRunWebAdapterKeepsChatAndOnlyUploadsCurrentImage(t *testing.T) {
 			t.Fatal("acknowledged prompt replayed")
 		}
 	}
-	for _, want := range []string{`"tool_call_id":"one-action"`, `"name":"browser_action"`, "native_completed"} {
-		if !strings.Contains(commands[4].Text, want) {
+	action := -1
+	for i, command := range commands {
+		if strings.Contains(command.Text, "native_completed") {
+			action = i
+			break
+		}
+	}
+	if action < 0 {
+		t.Fatal("actual correlated tool result missing")
+	}
+	for _, want := range []string{`"tool_call_id":"one-action"`, `"name":"browser_action"`} {
+		if !strings.Contains(commands[action].Text, want) {
 			t.Fatalf("actual correlated tool result missing: %s", want)
 		}
 	}
-	if bytes.Equal(commands[3].Attachments[0].Data, commands[4].Attachments[0].Data) {
+	if action+1 >= len(commands) || len(commands[action].Attachments) == 0 || len(commands[action+1].Attachments) == 0 {
+		t.Fatal("missing screenshot on action or verification step")
+	}
+	if bytes.Equal(commands[action].Attachments[0].Data, commands[action+1].Attachments[0].Data) {
 		t.Fatal("fixture did not supply a different next screenshot")
 	}
 	if len(engine.Status().Conversations) != 1 {
@@ -236,20 +250,6 @@ func TestBrowserRunFailedNativeActionNeverFabricatesSuccessOrReplays(t *testing.
 	defer s.mu.Unlock()
 	if receipts := s.owners["owner"].task.budget.executions; len(receipts) != 1 || receipts[0].Outcome != "unconfirmed" {
 		t.Fatalf("invented native success: %+v", receipts)
-	}
-}
-
-func TestBrowserImageProbeRejectsMismatchedEvidence(t *testing.T) {
-	h := &browserRunHistory{conversation: "synthetic", parent: "parent", calls: map[string]bool{}}
-	p := &controlTestProvider{stream: func(context.Context, provider.Request) (<-chan provider.Chunk, error) {
-		return browserCall("bad-probe", "report_image", `{"colors":"wrong,wrong","shape":"circle"}`), nil
-	}}
-	if err := probeBrowserImage(context.Background(), p, h); err == nil {
-		t.Fatal("invalid image evidence passed")
-	}
-	last := h.messages[len(h.messages)-1]
-	if last.Role != provider.RoleTool || last.ToolCallID != "bad-probe" || strings.Contains(last.Content, "support confirmed") || !strings.Contains(last.Content, "failed") {
-		t.Fatal("probe invented success")
 	}
 }
 

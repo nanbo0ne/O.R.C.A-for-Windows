@@ -62,7 +62,7 @@ func TestTaskImageResolverPinsBytesAcrossRuntimeTOCTOU(t *testing.T) {
 	}
 }
 
-func TestTaskImageResolverDenyAndVisionOffNeverCallProvider(t *testing.T) {
+func TestTaskImageResolverDenyNeverCallsProvider(t *testing.T) {
 	for _, mode := range []string{"off", "auto", "on"} {
 		t.Run(mode, func(t *testing.T) {
 			sub := &mockProvider{name: "vision"}
@@ -73,7 +73,7 @@ func TestTaskImageResolverDenyAndVisionOffNeverCallProvider(t *testing.T) {
 				return nil, errors.New("image_send denied")
 			})
 			_, err := task.Execute(ctx, []byte(`{"prompt":"inspect","model":"vision","images":["frame.png"]}`))
-			if err == nil || len(sub.requests) != 0 || (mode == "off" && calls != 0) || (mode != "off" && calls != 1) {
+			if err == nil || len(sub.requests) != 0 || calls != 1 {
 				t.Fatalf("err=%v requests=%d resolver=%d", err, len(sub.requests), calls)
 			}
 		})

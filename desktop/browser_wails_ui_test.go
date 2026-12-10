@@ -551,12 +551,16 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 		observeCtx, cancelObserve := context.WithTimeout(ctx, 4*time.Second)
 		observation, observeErr := app.browser.host.Observe(observeCtx, state.ActiveTabID)
 		cancelObserve()
-		if observeErr == nil && observation.MIME == "image/jpeg" && len(observation.Screenshot) > 0 {
-			img, decodeErr := jpeg.Decode(bytes.NewReader(observation.Screenshot))
-			if decodeErr == nil {
-				var encoded bytes.Buffer
-				if encodeErr := png.Encode(&encoded, img); encodeErr == nil {
-					pagePNG = encoded.Bytes()
+		if observeErr == nil && len(observation.Screenshot) > 0 {
+			if observation.MIME == "image/png" {
+				pagePNG = observation.Screenshot
+			} else if observation.MIME == "image/jpeg" {
+				img, decodeErr := jpeg.Decode(bytes.NewReader(observation.Screenshot))
+				if decodeErr == nil {
+					var encoded bytes.Buffer
+					if encodeErr := png.Encode(&encoded, img); encodeErr == nil {
+						pagePNG = encoded.Bytes()
+					}
 				}
 			}
 		}

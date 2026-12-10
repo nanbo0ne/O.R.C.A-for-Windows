@@ -1031,7 +1031,7 @@ func TestReasoningProtocolOverrideControlsEffortCapability(t *testing.T) {
 	if !cap.Supported {
 		t.Fatalf("reasoning_protocol=openai should expose OpenAI effort levels, got %+v", cap)
 	}
-	wantLevels := []string{"auto", "low", "medium", "high"}
+	wantLevels := []string{"auto", "low", "medium", "high", "xhigh", "max"}
 	if len(cap.Levels) != len(wantLevels) {
 		t.Fatalf("levels = %v, want %v", cap.Levels, wantLevels)
 	}
@@ -1040,8 +1040,8 @@ func TestReasoningProtocolOverrideControlsEffortCapability(t *testing.T) {
 			t.Fatalf("levels[%d] = %q, want %q", i, cap.Levels[i], want)
 		}
 	}
-	if _, err := NormalizeEffort(e, "max"); err == nil {
-		t.Fatal("OpenAI reasoning_protocol should reject max")
+	if got, err := NormalizeEffort(e, "xhigh"); err != nil || got != "xhigh" {
+		t.Fatalf("NormalizeEffort(xhigh) = %q/%v, want xhigh/nil", got, err)
 	}
 	if got, err := NormalizeEffort(e, "medium"); err != nil || got != "medium" {
 		t.Fatalf("NormalizeEffort(medium) = %q/%v, want medium/nil", got, err)

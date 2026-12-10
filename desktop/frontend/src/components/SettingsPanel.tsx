@@ -10,7 +10,7 @@ import { TEXT_SIZES, applyTextSize, getTextSize, type TextSize } from "../lib/te
 import { FONT_FAMILIES, applyFontFamily, getFontFamily, type FontFamily } from "../lib/fontFamily";
 import { persistUIStyle, UI_STYLES, type UIStyle } from "../lib/uiStyle";
 import { checkDesktopUpdate } from "../lib/updateCheck";
-import type { BotConnectionView, BotInstallStartResult, BotSettingsView, ComputerUseState, LocalAICatalogView, NetworkView, ProcessDisplayMode, ProductCapabilities, PromptMode, ProviderView, SettingsTab, SettingsView, VisionCapability } from "../lib/types";
+import type { BotConnectionView, BotInstallStartResult, BotSettingsView, ComputerUseState, LocalAICatalogView, NetworkView, ProcessDisplayMode, ProductCapabilities, PromptMode, ProviderView, SettingsTab, SettingsView } from "../lib/types";
 import { LOCAL_AI_ENABLED, normalizeLocalAICatalog } from "../lib/localAI";
 import { canChangeComputerUseAuthorization, localDownloadActions, wrappedFocusIndex, type LocalDownloadAction } from "../lib/settingsPanelState";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -1916,10 +1916,7 @@ function sanitizeBotDraft(draft: BotSettingsView, promptModes: PromptMode[] = EN
 
 function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) {
   const t = useT();
-  const { locale } = useI18n();
   const [subtab, setSubtab] = useState<"usage" | "access">("usage");
-  const [visionCapabilities, setVisionCapabilities] = useState<VisionCapability[]>([]);
-  const [probingVision, setProbingVision] = useState<string | null>(null);
   const autoRefreshKeyRef = useRef("");
   const refs = allRefs(s);
   const defaultRef = toRef(s.defaultModel, s);
@@ -1936,43 +1933,8 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
     ? DEEPSEEK_EFFORT_LEVELS.slice(1)
     : subagentProvider?.supportedEfforts.length ? subagentProvider.supportedEfforts : EFFORT_PRESETS;
   const keyStatusLabel = defaultProviderView?.keySet ? t("settings.keySet") : t("settings.noKey");
-  const modelRefKey = refs.join("|");
 
-  useEffect(() => {
-    let cancelled = false;
-    const refresh = () => {
-      void app.GetVisionCapabilities().then((items) => {
-        if (!cancelled) setVisionCapabilities(items);
-      }).catch(() => {
-        if (!cancelled) setVisionCapabilities([]);
-      });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 3_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [modelRefKey]);
 
-  const capabilityByRef = useMemo(() => new Map(visionCapabilities.map((item) => [item.modelRef, item])), [visionCapabilities]);
-  const probeVision = async (modelRef: string) => {
-    setProbingVision(modelRef);
-    try {
-      await backgroundApply(async () => {
-        const result = await app.ProbeModelVision(modelRef);
-        setVisionCapabilities((current) => [...current.filter((item) => item.modelRef !== modelRef), result]);
-      });
-    } finally {
-      setProbingVision(null);
-    }
-  };
-  const setVisionOverride = async (modelRef: string, override: string) => {
-    await backgroundApply(async () => {
-      const result = await app.SetVisionCapabilityOverride(modelRef, override);
-      setVisionCapabilities((current) => [...current.filter((item) => item.modelRef !== modelRef), result]);
-    });
-  };
   const agent = normalizeAgentView(s.agent);
   const setAgentParams = (patch: Partial<typeof agent>) => {
     const next = normalizeAgentView({ ...agent, ...patch });
@@ -2103,82 +2065,6 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
               </select>
             </SettingsField>
 
-            <SettingsField label={t("settings.visionModel")} hint={t("settings.visionModelHint")}>
-              <ModelPicker
-                s={s}
-                refs={refs}
-                value={s.visionModel ?? ""}
-                disabled={busy}
-                emptyOptionLabel={t("settings.visionModelAuto")}
-                emptyOptionHint={settingsModelLabel(s.effectiveVisionModel || "", s) || t("common.auto")}
-                onPick={(ref) => void apply(() => app.SetVisionModel(ref))}
-              />
-            </SettingsField>
-
-            <SettingsField label={t("settings.visionEnabled")} hint={t("settings.visionEnabledHint")}>
-              <div className="set-seg">
-                {(["off", "auto", "on"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    className={`set-seg__btn${s.visionMode === mode ? " set-seg__btn--on" : ""}`}
-                    disabled={busy}
-                    onClick={() => void apply(() => app.SetVisionMode(mode))}
-                  >
-                    {t(`settings.visionMode.${mode}`)}
-                  </button>
-                ))}
-              </div>
-            </SettingsField>
-
-            <SettingsField label={t("settings.visionCapabilities")} hint={t("settings.visionCapabilitiesHint")} stacked>
-              <div className="settings-vision-capabilities">
-                {refs.length === 0 ? (
-                  <div className="settings-vision-capabilities__empty">{t("settings.visionCapabilitiesEmpty")}</div>
-                ) : refs.map((ref) => {
-                  const capability = capabilityByRef.get(ref);
-                  const status = capability?.status || "unknown";
-                  const statusLabel = t(`settings.visionStatus.${status}` as DictKey);
-                  const automaticStatus = capability?.automaticStatus || (capability?.override && capability.override !== "auto" ? "unknown" : status);
-                  const automaticStatusLabel = t(`settings.visionStatus.${automaticStatus}` as DictKey);
-                  const checked = capability?.checkedAt
-                    ? new Date(capability.checkedAt).toLocaleString(locale === "zh" ? "zh-CN" : "en-US")
-                    : t("settings.visionNotChecked");
-                  const isProbing = probingVision === ref || status === "probing";
-                  return (
-                    <div className="settings-vision-capabilities__row" key={ref}>
-                      <div className="settings-vision-capabilities__model">
-                        <strong title={ref}>{settingsModelLabel(ref, s)}</strong>
-                        <span>{t("settings.visionAutomatic")}: {automaticStatusLabel} · {t("settings.visionEffective")}: {statusLabel} · {checked}</span>
-                        {capability?.reason && <small title={capability.reason}>{capability.reason}</small>}
-                      </div>
-                      <div className="settings-vision-capabilities__actions">
-                        <select
-                          className="settings-vision-capabilities__override"
-                          value={capability?.override || "auto"}
-                          disabled={busy}
-                          onChange={(event) => void setVisionOverride(ref, event.target.value)}
-                          aria-label={t("settings.visionOverride")}
-                        >
-                          <option value="auto">{t("settings.visionOverride.auto")}</option>
-                          <option value="supported">{t("settings.visionOverride.supported")}</option>
-                          <option value="unsupported">{t("settings.visionOverride.unsupported")}</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="btn btn--ghost settings-vision-capabilities__probe"
-                          disabled={busy || isProbing}
-                          onClick={() => void probeVision(ref)}
-                          title={t("settings.visionProbe")}
-                        >
-                          <RefreshCw size={14} className={isProbing ? "settings-vision-capabilities__spin" : undefined} />
-                          <span>{t("settings.visionProbe")}</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </SettingsField>
 
             <div className="settings-model-current" aria-label={t("settings.modelCurrentStatus")}>
               <div>
@@ -3276,12 +3162,15 @@ function ProviderEditor({
   const [modelsUrl] = useState(initial?.modelsUrl ?? "");
   const [apiKeyEnv, setApiKeyEnv] = useState(initial?.apiKeyEnv ?? "");
   const [keyDraft, setKeyDraft] = useState("");
+  const [keyless, setKeyless] = useState(initial?.keyless ?? false);
   const [balanceUrl, setBalanceUrl] = useState(initial?.balanceUrl ?? "");
   // Empty when unset so the placeholder (and its "0 = default" hint) reads instead
   // of a bare "0"; saved back as 0.
   const [ctx, setCtx] = useState(initial?.contextWindow ? String(initial.contextWindow) : "");
   const [reasoningProtocol, setReasoningProtocol] = useState(normalizeReasoningProtocol(initial?.reasoningProtocol));
-  const [supportedEfforts, setSupportedEfforts] = useState<string[]>(initial?.supportedEfforts ?? []);
+  const [supportedEfforts, setSupportedEfforts] = useState<string[]>(
+    initial ? initial.supportedEfforts ?? [] : [...EFFORT_PRESETS],
+  );
   const [customEffortDraft, setCustomEffortDraft] = useState("");
   const [defaultEffort, setDefaultEffort] = useState(initial?.defaultEffort ?? "");
   const providerIdentity = { name: name.trim(), kind: kind.trim(), baseUrl: baseUrl.trim(), builtIn: initial?.builtIn ?? false };
@@ -3344,6 +3233,7 @@ function ProviderEditor({
         default: "",
         apiKeyEnv: effectiveApiKeyEnv,
         keySet: Boolean(keyDraft.trim()) || (initial?.keySet ?? false),
+        keyless: keyless || (!keyDraft.trim() && !(initial?.keySet ?? false)),
         balanceUrl: balanceUrl.trim(),
         contextWindow: Number(ctx) || 0,
         modelContextWindows: initial?.modelContextWindows,
@@ -3355,6 +3245,7 @@ function ProviderEditor({
       const candidates = providerModelIDs(providerIdentity, fetched);
       setModels(candidates.join(", "));
       if (keyDraft.trim()) setKeyDraft("");
+      else if (!(initial?.keySet ?? false)) setKeyless(true);
       setDefaultEffort((v) => v);
       setFetchStatus(t("settings.fetchModelsSuccess", { n: candidates.length }));
     } catch (e) {
@@ -3382,6 +3273,7 @@ function ProviderEditor({
       apiKeyEnv: effectiveApiKeyEnv,
       modelsUrl,
       keySet: Boolean(keyDraft.trim()) || (initial?.keySet ?? false),
+      keyless: keyless || (!keyDraft.trim() && !(initial?.keySet ?? false)),
       balanceUrl: balanceUrl.trim(),
       contextWindow: Number(ctx) || 0,
       modelContextWindows: initial?.modelContextWindows,
@@ -3428,7 +3320,7 @@ function ProviderEditor({
     .split(",")
     .map((m) => m.trim())
     .filter(Boolean);
-  const canFetch = Boolean(name.trim() && baseUrl.trim() && (keyDraft.trim() || apiKeyEnv.trim()));
+  const canFetch = Boolean(name.trim() && baseUrl.trim());
 
   const protocolField = initial ? (
     <select className="mem-select" value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -3582,6 +3474,11 @@ function ProviderEditor({
           />
         </>
       )}
+      <label className="set-check">
+        <input type="checkbox" checked={keyless} onChange={(e) => setKeyless(e.target.checked)} />
+        {t("settings.providerKeyless")}
+      </label>
+      <div className="mem-hint">{t("settings.providerKeylessHint")}</div>
       <div className="provider-model-fetch-row">
         <button
           type="button"

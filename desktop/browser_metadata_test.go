@@ -283,10 +283,12 @@ func TestBrowserCanvasDetectionAndCoordinateMapping(t *testing.T) {
 	if browserNeedsVision(o.Observation) {
 		t.Fatal("usable DOM ignored")
 	}
-	a, err = browserAction(`{"kind":"click","x":640,"y":480}`, o, true)
-	if err != nil || a.X != 320 || a.Y != 240 {
-		t.Fatal("qualified screenshot coordinates rejected when DOM appears", a, err)
+	// The DOM-capable turn sends no screenshot to the model, so coordinates the
+	// model could only have guessed must not reach the page.
+	if _, err = browserAction(`{"kind":"click","x":640,"y":480}`, o, true); err == nil {
+		t.Fatal("blind coordinate click allowed on a DOM-only turn")
 	}
+	o.Elements = o.Elements[:1] // canvas-only again for the mapping cases below
 	for _, raw := range []string{`{"kind":"click"}`, `{"kind":"click","x":0}`, `{"kind":"click","y":0}`, `{"kind":"click","x":null,"y":0}`, `{"kind":"click","x":0,"y":null}`} {
 		if _, err := browserAction(raw, o, true); err == nil {
 			t.Fatal("missing screenshot coordinate silently defaulted to zero", raw)
@@ -303,10 +305,25 @@ func TestBrowserCanvasDetectionAndCoordinateMapping(t *testing.T) {
 func TestBrowserHiddenScreenshotDoesNotProbeModel(t *testing.T) {
 	s, b, _ := browserFixture(t)
 	autoBrowserConsent(s)
-	b.observe = func(o *browserhost.Observation) { o.Elements = nil; o.Screenshot = nil }
+	b.observe = func(o *browserhost.Observation) { o.Elements = nil; o.Text = ""; o.Screenshot = nil }
 	p := browserCompleter(func(r provider.Request) <-chan provider.Chunk { t.Fatal("hidden screenshot reached model"); return nil })
 	_, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "fake/model")
 	if err == nil || !strings.Contains(err.Error(), "expand the browser panel") {
 		t.Fatal(err)
+	}
+}
+
+func TestBrowserNeedsVisionBotPageOrTextOnly(t *testing.T) {
+	if browserNeedsVision(browserhost.Observation{Text: "Readable page with no controls", Elements: nil}) {
+		t.Fatal("text-only page forced into visual inspection")
+	}
+	if !browserNeedsVision(browserhost.Observation{}) {
+		t.Fatal("pixel-only page must use the screenshot")
+	}
+	if !browserNeedsVision(browserhost.Observation{Text: "Canvas UI", Elements: []browserhost.Element{{ID: "scene", Role: "canvas"}}}) {
+		t.Fatal("canvas page must use the screenshot")
+	}
+	if browserNeedsVision(browserhost.Observation{Text: "done", Elements: []browserhost.Element{{ID: "b", Role: "button", Disabled: true}}}) {
+		t.Fatal("disabled control still marks the page as DOM-driven")
 	}
 }

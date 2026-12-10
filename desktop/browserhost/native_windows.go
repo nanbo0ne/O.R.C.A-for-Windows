@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image/jpeg"
+	"image/png"
 	"math"
 	"os"
 	"runtime"
@@ -775,6 +775,10 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 		Elements          []Element `json:"elements"`
 		ViewportWidth     float64   `json:"viewportWidth"`
 		ViewportHeight    float64   `json:"viewportHeight"`
+		ScrollX           float64   `json:"scrollX"`
+		ScrollY           float64   `json:"scrollY"`
+		ScrollWidth       float64   `json:"scrollWidth"`
+		ScrollHeight      float64   `json:"scrollHeight"`
 		ScreenshotBlocked string    `json:"screenshotBlocked"`
 		Frames            int       `json:"frames"`
 		ShadowRoots       int       `json:"shadowRoots"`
@@ -788,19 +792,23 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 	o.ShadowRoots = snapshot.ShadowRoots
 	o.ScreenshotBlocked = snapshot.ScreenshotBlocked
 	o.ViewportWidth, o.ViewportHeight = snapshot.ViewportWidth, snapshot.ViewportHeight
+	o.ScrollX, o.ScrollY = snapshot.ScrollX, snapshot.ScrollY
+	o.ScrollWidth, o.ScrollHeight = snapshot.ScrollWidth, snapshot.ScrollHeight
 	if visible && o.ScreenshotBlocked == "" {
 		o.ScreenshotBlocked = h.screenshotBoundary(ctx, id)
 	}
 	if visible && o.ScreenshotBlocked == "" {
 		captureCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		screen, captureErr := h.cdp(captureCtx, id, "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 70, "captureBeyondViewport": false})
+		// PNG: gateways that count images exactly often accept only a bounded
+		// PNG (a JPEG is rejected before the model sees it).
+		screen, captureErr := h.cdp(captureCtx, id, "Page.captureScreenshot", map[string]any{"format": "png", "captureBeyondViewport": false})
 		cancel()
 		if captureErr == nil {
 			var img struct{ Data string }
 			if json.Unmarshal(screen, &img) == nil {
 				o.Screenshot, _ = base64.StdEncoding.DecodeString(img.Data)
-				o.MIME = "image/jpeg"
-				if cfg, e := jpeg.DecodeConfig(bytes.NewReader(o.Screenshot)); e == nil {
+				o.MIME = "image/png"
+				if cfg, e := png.DecodeConfig(bytes.NewReader(o.Screenshot)); e == nil {
 					o.ScreenshotWidth, o.ScreenshotHeight = cfg.Width, cfg.Height
 				}
 			}
@@ -1236,5 +1244,5 @@ const observeScript = `(()=>{
     for(const event of ['pointerdown','keydown','input','wheel'])document.addEventListener(event,e=>{if(e.isTrusted)window.__orcaObservationRevision++},true);
     window.__orcaInputWatched=true;
   }
-  return {text:(document.body?.innerText||'').slice(0,16000),elements,viewportWidth:innerWidth,viewportHeight:innerHeight,screenshotBlocked,frames,shadowRoots};
+  return {text:(document.body?.innerText||'').slice(0,16000),elements,viewportWidth:innerWidth,viewportHeight:innerHeight,scrollX:scrollX,scrollY:scrollY,scrollWidth:Math.max(document.documentElement.scrollWidth,innerWidth),scrollHeight:Math.max(document.documentElement.scrollHeight,innerHeight),screenshotBlocked,frames,shadowRoots};
 })()`

@@ -124,11 +124,11 @@ func TestTaskToolRejectsImplicitImageRoutingWithoutVisionDefault(t *testing.T) {
 
 	args := []byte(`{"prompt":"inspect chart","images":["chart.png"]}`)
 	if profile := task.ResolveProfile(args); profile != nil {
-		t.Fatalf("profile = %+v, want nil until Execute reports missing vision configuration", profile)
+		t.Fatalf("profile = %+v, want nil until Execute reports a missing image model", profile)
 	}
 	_, err := task.Execute(ctx, args)
-	if err == nil || !strings.Contains(err.Error(), "configured vision model") {
-		t.Fatalf("Execute error = %v, want configured-vision-model error", err)
+	if err == nil || !strings.Contains(err.Error(), "image task requires a model") {
+		t.Fatalf("Execute error = %v, want missing-image-model error", err)
 	}
 	if len(sub.requests) != 0 {
 		t.Fatalf("implicit image routing invoked general provider %d time(s)", len(sub.requests))
@@ -157,34 +157,34 @@ func TestTaskToolAllowsExplicitImageModelWithoutVisionDefault(t *testing.T) {
 	}
 }
 
-func TestTaskToolRejectsDisallowedImageRouting(t *testing.T) {
+func TestTaskToolRoutesImagesToTheCurrentModel(t *testing.T) {
 	available := []provider.ImageContent{{Name: "allowed.png", Path: ".orca/attachments/allowed.png", MediaType: "image/png"}}
 	ctx := WithTurnImages(testTaskContext(), available)
-	newTask := func(mode, capability string) *TaskTool {
-		return newTestTaskTool(t, &mockProvider{name: "sub"}, tool.NewRegistry(), "sys", "", "", nil).
-			WithVisionDefault("base-model").WithVision(mode, func(string) string { return capability }, func(_ context.Context, image provider.ImageContent) (provider.ImageContent, error) {
+	newTask := func(sub *mockProvider, mode string) *TaskTool {
+		return newTestTaskTool(t, sub, tool.NewRegistry(), "sys", "", "", nil).
+			WithVisionDefault("base-model").WithVision(mode, func(string) string { return "unsupported" }, func(_ context.Context, image provider.ImageContent) (provider.ImageContent, error) {
 			image.Data = "data"
 			return image, nil
 		})
 	}
-	for _, tc := range []struct {
-		name       string
-		mode       string
-		capability string
-		image      string
-		want       string
-	}{
-		{name: "off", mode: "off", capability: "supported", image: "allowed.png", want: "disabled"},
-		{name: "auto unknown", mode: "auto", capability: "unknown", image: "allowed.png", want: "not confirmed"},
-		{name: "auto unsupported", mode: "auto", capability: "unsupported", image: "allowed.png", want: "not confirmed"},
-		{name: "arbitrary path", mode: "on", capability: "supported", image: `C:\\secrets\\private.png`, want: "validated attachments"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := newTask(tc.mode, tc.capability).Execute(ctx, []byte(`{"prompt":"inspect","images":[`+strconv.Quote(tc.image)+`]}`))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Execute error = %v, want substring %q", err, tc.want)
+	// Every mode is the same now: image input is never gated on a capability
+	// check, so a legacy off/auto setting cannot silently drop the attachment.
+	for _, mode := range []string{"off", "auto", "on"} {
+		t.Run(mode, func(t *testing.T) {
+			sub := &mockProvider{name: "sub", chunks: []provider.Chunk{{Type: provider.ChunkText, Text: "inspected"}, {Type: provider.ChunkDone}}}
+			if _, err := newTask(sub, mode).Execute(ctx, []byte(`{"prompt":"inspect","images":["allowed.png"]}`)); err != nil {
+				t.Fatal(err)
+			}
+			last := sub.lastReq.Messages[len(sub.lastReq.Messages)-1]
+			if len(last.Images) != 1 || last.Images[0].Data != "data" {
+				t.Fatalf("image not attached: %+v", last.Images)
 			}
 		})
+	}
+	// A path outside the validated attachment set is still refused.
+	sub := &mockProvider{name: "sub", chunks: []provider.Chunk{{Type: provider.ChunkText, Text: "inspected"}, {Type: provider.ChunkDone}}}
+	if _, err := newTask(sub, "on").Execute(ctx, []byte(`{"prompt":"inspect","images":[`+strconv.Quote(`C:\secrets\private.png`)+`]}`)); err == nil || !strings.Contains(err.Error(), "validated attachments") {
+		t.Fatalf("Execute error = %v, want validated attachments refusal", err)
 	}
 }
 

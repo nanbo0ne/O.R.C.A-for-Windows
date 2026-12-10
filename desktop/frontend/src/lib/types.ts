@@ -756,6 +756,7 @@ export interface ProviderView {
   default: string;
   apiKeyEnv: string;
   keySet: boolean; // the env var currently resolves to a value
+  keyless?: boolean; // gateway needs no credential; requests skip Authorization
   balanceUrl: string; // optional wallet-balance endpoint; "" disables the readout
   contextWindow: number;
   modelContextWindows?: Record<string, number>;

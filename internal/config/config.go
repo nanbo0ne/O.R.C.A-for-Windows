@@ -851,6 +851,10 @@ type ProviderEntry struct {
 	// NoProxy reaches this provider's base_url directly, never through the proxy.
 	// For China-only endpoints a foreign-exit proxy resets the TLS handshake (#2803).
 	NoProxy bool `toml:"no_proxy"`
+	// Keyless marks an OpenAI-compatible gateway that needs no credential (a
+	// local LAN facade or self-hosted server). Requests go out without an
+	// Authorization header and the provider stays selectable.
+	Keyless bool `toml:"keyless"`
 
 	env               map[string]string
 	apiKeyOverride    string
@@ -2734,6 +2738,9 @@ func (e *ProviderEntry) Configured() bool {
 	if e.Kind == "deepseekweb-beta" {
 		return true
 	}
+	if e.Keyless {
+		return true
+	}
 	return e.APIKey() != ""
 }
 
@@ -2764,7 +2771,7 @@ func (c *Config) Validate(model string) error {
 	if e.BaseURL == "" {
 		return fmt.Errorf("provider %q: base_url is required", model)
 	}
-	if e.APIKey() == "" {
+	if e.APIKey() == "" && !e.Keyless {
 		return fmt.Errorf("provider %q: missing env %s", model, e.APIKeyEnv)
 	}
 	return nil
