@@ -948,8 +948,6 @@ export interface SettingsView {
   plannerModel: string;
   subagentModel: string;
   subagentEffort: string;
-  visionModel?: string;
-  effectiveVisionModel?: string;
   autoPlan: string;
   providers: ProviderView[];
   officialProviders: ProviderView[];

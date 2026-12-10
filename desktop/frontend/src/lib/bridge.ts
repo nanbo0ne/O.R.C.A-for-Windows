@@ -268,7 +268,6 @@ export interface AppBindings {
   SetPlannerModel(ref: string): Promise<void>;
   SetSubagentModel(ref: string): Promise<void>;
   SetSubagentEffort(level: string): Promise<void>;
-  SetVisionModel(ref: string): Promise<void>;
   SetAutoPlan(mode: string): Promise<void>;
   SaveProvider(p: ProviderView): Promise<void>;
   UpdateProviderModels(name: string, models: string[], defaultModel: string): Promise<void>;
@@ -840,8 +839,6 @@ function makeMockApp(): AppBindings {
     plannerModel: "",
     subagentModel: "",
     subagentEffort: "",
-    visionModel: "",
-    effectiveVisionModel: DEEPSEEK_FLASH_REF,
     autoPlan: "off",
     providers: [
       { name: "deepseek", builtIn: true, added: true, kind: "openai", baseUrl: "https://api.deepseek.com", modelsUrl: "", models: OFFICIAL_DEEPSEEK_MODELS.map((model) => model.model), default: "deepseek-flash", apiKeyEnv: "DEEPSEEK_API_KEY", keySet: true, balanceUrl: "https://api.deepseek.com/user/balance", contextWindow: 1_000_000, reasoningProtocol: "", supportedEfforts: [], defaultEffort: "" },
@@ -2257,10 +2254,6 @@ function makeMockApp(): AppBindings {
     },
     async SetSubagentEffort(level: string) {
       settings.subagentEffort = level;
-    },
-    async SetVisionModel(ref: string) {
-      settings.visionModel = ref;
-      settings.effectiveVisionModel = providerModelRef(ref, mockProviderForRef(ref)) || DEEPSEEK_FLASH_REF;
     },
     async SetAutoPlan(mode: string) {
       settings.autoPlan = mode;

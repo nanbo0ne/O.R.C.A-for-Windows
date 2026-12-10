@@ -144,7 +144,6 @@ const tabs = await app.ListTabs();
 const activeTab = tabs.find((tab) => tab.active)!;
 eq((await app.ModelsForTab(activeTab.id)).map((model) => model.ref), [DEEPSEEK_FLASH_REF, DEEPSEEK_PRO_REF], "mock picker exposes exactly the two official models");
 eq(initialSettings.providers[0].models, ["deepseek-flash", "deepseek-v4-pro"], "mock settings uses canonical API IDs");
-eq(initialSettings.effectiveVisionModel, DEEPSEEK_FLASH_REF, "automatic vision uses native Flash");
 eq(await app.EffortForTab(activeTab.id), { supported: true, current: "auto", default: "high", levels: ["auto", "low", "high", "max"] }, "mock effort offers auto, low, high and max with auto defaulting to high");
 await app.SetEffortForTab(activeTab.id, "low");
 eq((await app.EffortForTab(activeTab.id)).current, "low", "low effort can be selected");
