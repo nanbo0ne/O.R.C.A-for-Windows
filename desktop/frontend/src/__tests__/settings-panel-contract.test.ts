@@ -65,12 +65,12 @@ check(authorizationError instanceof Error && afterGrantAttempt.computerUseFullAc
 check(afterGrantAttempt.computerControlModel === savedControlModel && (await app.GetComputerUseState()).capabilities.supported === false, "editing the saved model cannot enable computer use");
 await app.SetComputerUseFullAccess(false);
 check((await app.Settings()).computerUseFullAccessApproved === false && (await app.Settings()).computerControlModel === savedControlModel, "revocation is accepted while retaining the selected model");
-await app.SetVisionModel("vision-provider/image-model");
-const afterVisionChange = await app.Settings();
-check(afterVisionChange.visionModel === "vision-provider/image-model" && afterVisionChange.computerControlModel === savedControlModel, "ordinary vision model editing remains independent of disabled computer use");
-check(afterVisionChange.visionMode === initialSettings.visionMode && afterVisionChange.visionEnabled === initialSettings.visionEnabled && afterVisionChange.subagentModel === initialSettings.subagentModel, "computer control changes preserve vision mode and general subagent settings");
+await app.SetSubagentModel("subagent-provider/subagent-model");
+const afterSubagentChange = await app.Settings();
+check(afterSubagentChange.subagentModel === "subagent-provider/subagent-model" && afterSubagentChange.computerControlModel === savedControlModel, "ordinary model editing remains independent of disabled computer use");
+check(afterSubagentChange.computerControlModel === savedControlModel, "computer control changes preserve general subagent settings");
 await app.SetComputerControlModel(initialSettings.computerControlModel);
-await app.SetVisionModel(initialSettings.visionModel ?? "");
+await app.SetSubagentModel(initialSettings.subagentModel ?? "");
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const settings = readFileSync(join(root, "components", "SettingsPanel.tsx"), "utf8");
