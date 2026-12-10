@@ -4,7 +4,7 @@
 
 **O.R.C.A.** (**Open Reasoning & Computing Agent**) is an open-source workspace for real work. It brings model conversations, Assistant, Coding, research, files and images, engineering tools, memory, and automation into one pausable, inspectable, recoverable application.
 
-> **3.0.21 is in preparation, not published.** This candidate repairs WhaleStack browser sign-in URL compatibility and validation, cancellation and late-response handling while retaining Modern / Classic layouts. Download links below still target 3.0.19. Candidate checks and real-account acceptance are recorded separately; neither is claimed in advance.
+> **3.0.21 is published.** This release fixes how the built-in browser observes pages, how coordinate clicks are validated, captures screenshots as bounded PNG, keeps the keyless option when saving a local provider, and removes the separate vision-model role. See the [verification record](docs/audits/desktop-v3.0.21-verification.md).
 >
 > [Release notes](docs/releases/desktop-v3.0.21.md) · [Build checklist](docs/build/desktop-v3.0.21.md) · [Release verification](docs/audits/desktop-v3.0.21-verification.md)
 
@@ -14,11 +14,11 @@ Choose the package for your platform from the Release download links and check i
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.19/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.19/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
-| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.19/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
-| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.19/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
+| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.21/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.21/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
+| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.21/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
+| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.21/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
 
-- [3.0.19 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v3.0.19)
+- [3.0.21 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v3.0.21)
 - Check the version, platform, and filename when downloading.
 - Never commit an API key to documentation; official packages ship with no provider key.
 
