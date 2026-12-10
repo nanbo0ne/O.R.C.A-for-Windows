@@ -1,12 +1,12 @@
 [English](README.en.md) | **简体中文**
 
-# O.R.C.A. 3.0.20
+# O.R.C.A. 3.0.21
 
 **O.R.C.A.**（**Open Reasoning & Computing Agent**）是面向真实工作的开源 AI 工作区：把模型对话、助手、编程、研究、文件与图片、工程工具、记忆和自动化放在同一个可暂停、可检查、可恢复的应用里。
 
-> **3.0.20 发布准备中，尚未发布。** 本次修复鲸栈浏览器登录的授权地址兼容与校验、取消及迟到响应处理，保留 Modern / Classic 布局。以下下载入口仍指向 3.0.19；候选测试与真实账号验收分别记录，不预称通过。
+> **3.0.21 发布准备中，尚未发布。** 本次修复鲸栈浏览器登录的授权地址兼容与校验、取消及迟到响应处理，保留 Modern / Classic 布局。以下下载入口仍指向 3.0.19；候选测试与真实账号验收分别记录，不预称通过。
 >
-> [双语发布说明](docs/releases/desktop-v3.0.20.md) · [构建清单](docs/build/desktop-v3.0.20.md) · [发布验收记录](docs/audits/desktop-v3.0.20-verification.md)
+> [双语发布说明](docs/releases/desktop-v3.0.21.md) · [构建清单](docs/build/desktop-v3.0.21.md) · [发布验收记录](docs/audits/desktop-v3.0.21-verification.md)
 
 ## 下载
 
@@ -190,7 +190,7 @@ wails build
 | 白屏或窗口异常 | WebView2/WebKitGTK/GTK 版本、GPU 驱动、Modern/Classic 选择；先重启并收集日志，再判断是否为原生问题 |
 | 更新器无响应 | 先访问主 manifest，再检查 GitHub 回退、签名/版本字段和系统代理；Windows 手动下载并退出安装，不要期待后台安装 |
 
-构建方式见[构建清单](docs/build/desktop-v3.0.20.md)；验收记录见[详细验收记录](docs/audits/desktop-v3.0.20-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
+构建方式见[构建清单](docs/build/desktop-v3.0.21.md)；验收记录见[详细验收记录](docs/audits/desktop-v3.0.21-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
 
 ## 许可
 

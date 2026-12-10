@@ -1,12 +1,12 @@
 # Changelog
 
-## Desktop 3.0.20 / 桌面版 3.0.20 (Unreleased / 未发布)
+## Desktop 3.0.21 / 桌面版 3.0.21 (Unreleased / 未发布)
 
 - WhaleStack browser sign-in accepts `verify` and `verifyUrl`, rejects conflicting or unsafe approval URLs, and only opens the exact HTTPS login origin's `/desktop` endpoint.
 - Cancellation, duplicate clicks and late responses are guarded in both the UI and backend; manual reopen uses the same backend URL policy. Modern / Classic layouts are retained.
 - 鲸栈浏览器登录兼容两种授权地址字段，拒绝冲突或非法地址；取消、重复点击、迟到响应增加前后端归属检查，手动重新打开使用同一后端校验。
 - Candidate preparation only; verification evidence is recorded separately and does not imply a published release or a real-account test.
-- [Release notes / 发布说明](docs/releases/desktop-v3.0.20.md) · [Build / 构建](docs/build/desktop-v3.0.20.md) · [Verification / 验收](docs/audits/desktop-v3.0.20-verification.md)
+- [Release notes / 发布说明](docs/releases/desktop-v3.0.21.md) · [Build / 构建](docs/build/desktop-v3.0.21.md) · [Verification / 验收](docs/audits/desktop-v3.0.21-verification.md)
 
 ## Desktop 3.0.19 / 桌面版 3.0.19
 
