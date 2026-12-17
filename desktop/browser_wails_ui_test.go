@@ -189,7 +189,7 @@ func runBrowserWailsUIChild(t *testing.T) {
 	browserWailsUIRequests.Store(0)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		browserWailsUIRequests.Add(1)
-		_, _ = fmt.Fprint(w, `<!doctype html><html><head><meta charset="utf-8"><title>ORCA Browser UI fixture</title></head><body><main><h1>Local browser preview acceptance</h1><p>Only this httptest server is navigated.</p></main></body></html>`)
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><meta charset="utf-8"><title>ORCA Browser UI fixture</title></head><body style="background:#168276;color:white;font:18px system-ui;padding:24px"><main><h1>Local browser preview acceptance</h1><p>Only this httptest server is navigated.</p></main></body></html>`)
 	}))
 	defer server.Close()
 
@@ -218,6 +218,7 @@ func runBrowserWailsUIChild(t *testing.T) {
 		defer stdruntime.UnlockOSThread()
 		result <- wails.Run(&options.App{
 			Title: browserPreviewTitle, Width: 1240, Height: 820, MinWidth: 900, MinHeight: 620,
+			Frameless:   desktopFrameless(stdruntime.GOOS, "modern"),
 			StartHidden: true,
 			AssetServer: &assetserver.Options{Assets: assets, Middleware: app.workspaceMediaMiddleware()},
 			Bind:        []any{app, dom},
@@ -521,9 +522,9 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 	}
 	app.browser.mu.Lock()
 	owner := app.browser.owners[ownerID]
-	if owner == nil || owner.active != state.ActiveTabID || !owner.viewport.Visible {
+	if navigated.TabCount != 2 || navigated.SelectedTabs != 1 || navigated.NativeVisible != "true" || owner == nil || owner.active != state.ActiveTabID || !owner.viewport.Visible {
 		app.browser.mu.Unlock()
-		return fmt.Errorf("browserService owner/visible viewport not established: owner=%+v", owner)
+		return fmt.Errorf("work monitor obscured browser: DOM visible=%s, selected=%d, address=%q, native viewport not established", navigated.NativeVisible, navigated.SelectedTabs, navigated.Address)
 	}
 	viewport := owner.viewport
 	tab := app.browser.tabs[state.ActiveTabID]
@@ -599,9 +600,12 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 	}
 	windowPNG, windowCaptureErr := captureWailsParentWindow(ctx, evidenceDir)
 	if windowCaptureErr != nil {
-		t.Logf("optional PrintWindow(PW_RENDERFULLCONTENT=2) parent capture unavailable: %v; no full-window evidence saved", windowCaptureErr)
+		return fmt.Errorf("test window capture required to verify browser pixels: %w", windowCaptureErr)
 	} else {
 		t.Logf("PrintWindow(PW_RENDERFULLCONTENT=2) captured only test-owned Wails HWND class=%q pid=%d: %s", browserhost.WindowClass, os.Getpid(), windowPNG)
+		if err := verifyBrowserPaint(windowPNG, physicalViewport); err != nil {
+			return err
+		}
 	}
 	fixture.allowOverlayCheck()
 
@@ -629,6 +633,35 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 	return fmt.Errorf("browser child remained visible behind Settings overlay")
 }
 
+// The renderer can have a valid title and screenshot behind a hidden HWND.
+// Check the colored local page inside the actual parent window as well.
+func verifyBrowserPaint(path string, viewport BrowserViewport) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	window, err := png.Decode(file)
+	if err != nil {
+		return err
+	}
+	left, top := int(viewport.X), int(viewport.Y)
+	width, height := int(viewport.Width), int(viewport.Height)
+	matches := 0
+	for i := 1; i < 10; i++ {
+		for j := 1; j < 10; j++ {
+			r, g, b, _ := window.At(left+width*i/10, top+height*j/10).RGBA()
+			if r>>8 < 40 && g>>8 >= 116 && g>>8 <= 143 && b>>8 >= 102 && b>>8 <= 132 {
+				matches++
+			}
+		}
+	}
+	if matches < 50 {
+		return fmt.Errorf("expected active page pixels in the dock, found %d of 81 samples in %s", matches, path)
+	}
+	return nil
+}
+
 func isOnboardingSkipLabel(label string) bool {
 	label = strings.Join(strings.Fields(label), " ")
 	return label == "暂不配置，进入应用" || label == "Skip setup and open the app"
@@ -651,12 +684,54 @@ try{
  phase="locate-onboarding-skip";const onboarding=await wait(()=>document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"first-run onboarding dialog");const skip=onboarding.querySelector("button.onboarding__skip");if(!skip)throw new Error("onboarding Skip button not found");const skipLabel=skip.textContent.trim();if(!/^(暂不配置，进入应用|Skip setup and open the app)$/.test(skipLabel))throw new Error("unexpected onboarding Skip label: "+skipLabel);if(skip.disabled)throw new Error("onboarding Skip button is disabled");skip.scrollIntoView({block:"center"});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const sr=skip.getBoundingClientRect(),hit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);if(sr.width<1||sr.height<1||sr.left<0||sr.top<0||sr.right>innerWidth||sr.bottom>innerHeight||!(hit===skip||skip.contains(hit)))throw new Error("onboarding Skip is not an unobstructed visible hit target");onboardingSkipLabel=skipLabel;phase="verify-onboarding-visible";await report("onboarding-visible");
  phase="click-real-onboarding-skip";skip.click();await wait(()=>!document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"onboarding overlay dismissal after Skip action");phase="verify-onboarding-dismissed";await report("onboarding-dismissed");
  phase="click-globe";const globe=await wait(()=>document.querySelector(".app-chrome__browser-toggle,.modern-chrome__workspace-actions button:has(svg.lucide-globe)"),"Globe button");const gr=globe.getBoundingClientRect(),ghit=document.elementFromPoint(gr.left+gr.width/2,gr.top+gr.height/2);if(gr.width<1||gr.height<1||gr.left<0||gr.top<0||gr.right>innerWidth||gr.bottom>innerHeight||!(ghit===globe||globe.contains(ghit)))throw new Error("Globe is not an unobstructed visible hit target after onboarding dismissal");globe.click();
+ phase="first-browser-page";
+ const tabs=()=>[...document.querySelectorAll(".dock-tab [role=tab]:has(svg.lucide-globe)")];
+ await wait(()=>tabs().length===1&&document.querySelector('.browser-panel[data-native-visible=true]'),"one visible browser page");
  phase="open-dock-start";await wait(()=>document.querySelector(".workbench-dock:not([hidden])"),"visible workspace dock");if(!document.querySelector(".dock-start")){const add=await wait(()=>document.querySelector(".dock-add"),"dock new tab control");add.click();}await wait(()=>document.querySelector(".dock-start"),"new workspace page");
  phase="click-new-browser-page";const add=await wait(()=>document.querySelector(".dock-start__choices button:has(svg.lucide-globe)"),"new browser page choice");add.click();
  phase="wait-browser-panel";await wait(()=>document.querySelector(".browser-panel__address input"),"real BrowserPanel toolbar");
- phase="wait-selected-tab";await wait(()=>document.querySelector(".dock-tab [role=tab][aria-selected=true] svg.lucide-globe"),"browserhost page selected in workspace tabs");
+ phase="wait-selected-tab";await wait(()=>tabs().length===2&&tabs()[1].ariaSelected==="true","second page selected");
  phase="submit-local-address";const input=document.querySelector(".browser-panel__address input"),setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set;setter.call(input,target);input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:target}));input.closest("form").dispatchEvent(new SubmitEvent("submit",{bubbles:true,cancelable:true,submitter:input.closest("form").querySelector("button[type=submit]")}));
  phase="wait-local-navigation";await wait(()=>{const tab=[...document.querySelectorAll(".dock-tab [role=tab][aria-selected=true]")].find(x=>x.querySelector("svg.lucide-globe"));return input.value===target&&tab&&tab.textContent.includes("ORCA Browser UI fixture")?tab:null;},"httptest page title and toolbar address");
+ phase="open-work-monitor";
+ const monitor=await wait(()=>document.querySelector("button.sidebar__navitem:has(svg.lucide-activity)"),"work monitor toggle");
+ monitor.click();
+ await wait(()=>document.querySelector(".sidebar--monitor-open"),"docked work monitor");
+ phase="switch-page";
+ tabs()[0].click();
+ await wait(()=>tabs()[0].ariaSelected==="true"&&input.value==="about:blank","first page restored");
+ tabs()[1].click();
+ await wait(()=>tabs()[1].ariaSelected==="true"&&input.value===target,"fixture page restored");
+ phase="test-toolbar";
+ const more=document.querySelector(".browser-panel__more");
+ more.click();
+ await wait(()=>document.querySelector(".browser-panel__tools")&&document.querySelector('.browser-panel[data-native-visible=true]'),"tools without hiding page");
+ const zoom=document.querySelector(".browser-panel__zoom");
+ zoom.nextElementSibling.click();
+ await wait(()=>parseInt(zoom.textContent)>100,"page zoom applied");
+ zoom.click();
+ await wait(()=>zoom.textContent==="100%","page zoom reset");
+ more.click();
+ phase="collapse-reopen";
+ document.querySelector(".dock-header > .dock-icon:last-child").click();
+ const reopen=await wait(()=>document.querySelector("button[data-browser-state=background]"),"background globe");
+ reopen.click();
+ await wait(()=>document.querySelector('.browser-panel[data-native-visible=true]')&&input.value===target,"visible after reopening");
+ phase="maximize-restore";
+ const resizeDock=()=>document.querySelector(".dock-header > button:nth-last-child(2)");
+ resizeDock().click();
+ await wait(()=>document.querySelector('.layout--workspace-maximized .browser-panel[data-native-visible=true]'),"maximized page");
+ const menu=document.querySelector(".modern-chrome__menu-row").getBoundingClientRect();
+ if(Math.abs(menu.bottom-document.querySelector(".dock-header").getBoundingClientRect().top)>1)throw new Error("redundant header in maximized workspace");
+ resizeDock().click();
+ await wait(()=>document.querySelector('.layout--workspace-open .browser-panel[data-native-visible=true]')&&tabs()[1]?.ariaSelected==="true"&&input.value===target,"same page after restoring split view");
+ await new Promise(r=>setTimeout(r,350));
+ const title=document.querySelector(".modern-chrome__workspace-row").getBoundingClientRect();
+ const strip=document.querySelector(".dock-header").getBoundingClientRect();
+ if(Math.abs(title.top-strip.top)>1||Math.abs(title.bottom-strip.bottom)>1||title.right>strip.left+1)throw new Error("dock must share the conversation title row");
+ const list=document.querySelector(".dock-tabs").getBoundingClientRect();
+ if(list.width>=212&&tabs().some(tab=>{const r=tab.parentElement.getBoundingClientRect();return r.left<list.left-1||r.right>list.right+1}))throw new Error("clipped tab in two-page switcher");
+ if(document.querySelector(".browser-panel__toolbar").getBoundingClientRect().height>46)throw new Error("wrapped toolbar");
  phase="verify-viewport-dom";await wait(()=>{const r=document.querySelector(".browser-panel__viewport").getBoundingClientRect();return r.width>200&&r.height>100?r:null;},"nonzero native viewport geometry");await report("navigated");
  phase="wait-native-capture";await window.go.main.BrowserWailsUIFixture.WaitForBrowserUICapture();
  phase="open-settings-overlay";const settings=await wait(()=>document.querySelector("button.sidebar__navitem svg.lucide-settings"),"Settings navigation button");settings.closest("button").click();await wait(()=>document.querySelector("[role=dialog][aria-modal=true]"),"Settings overlay");await new Promise(r=>setTimeout(r,500));await report("overlay");

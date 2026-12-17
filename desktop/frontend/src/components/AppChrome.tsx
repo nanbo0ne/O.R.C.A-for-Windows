@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Bot, CalendarClock, Download, FolderOpen, GitBranch, Globe, Library, Minus, PanelLeft, PanelRight, Search, Settings, Square, SquarePen, Sparkles, SquareStop, UserRound, X } from "lucide-react";
 import { useT, type DictKey } from "../lib/i18n";
+import { browserTaskLabel } from "../lib/browserTask";
 import { UNKNOWN_ACCOUNT_SUMMARY, type BetaAccountSummary } from "../lib/betaBridge";
 import type { SettingsTab } from "../lib/types";
 import { Tooltip } from "./Tooltip";
@@ -202,7 +203,7 @@ function ClassicAppChrome({
       {!workspacePanelMaximized && browserAvailable && (
         <button className="app-chrome__panel-toggle app-chrome__browser-toggle" type="button" onClick={_onOpenBrowser} aria-label={t("rightDock.browser")} data-browser-state={browserActivity} title={t(browserActivity === "attention" ? "dock.attention" : browserActivity === "background" ? "dock.background" : "rightDock.browser")}><Globe size={15} /></button>
       )}
-      {browserTaskState && <div className="browser-task-status" role="status"><span>{t("browser.aiRunning", { state: browserTaskState })}</span><button type="button" title={t("browser.stopTask")} aria-label={t("browser.stopTask")} onClick={onStopBrowserTask}><SquareStop size={14} /></button></div>}
+      {browserTaskState && <div className="browser-task-status" role="status"><span>{browserTaskLabel(t, browserTaskState)}</span><button type="button" title={t("browser.stopTask")} aria-label={t("browser.stopTask")} onClick={onStopBrowserTask}><SquareStop size={14} /></button></div>}
       {!workspacePanelMaximized && (
         <button
           className={[
@@ -367,9 +368,9 @@ function ModernAppChrome(props: AppChromeProps) {
         <div className="modern-chrome__workspace-actions">
           <span className="modern-chrome__model" title={modelLabel}>{modelLabel}</span>
           <button className="modern-chrome__icon-button" type="button" onClick={onExportSession} aria-label={t("modernMenu.exportSession")} title={t("modernMenu.exportSession")}><Download size={16} /></button>
-          <button className="modern-chrome__icon-button" type="button" onClick={onOpenView} aria-label={t("modernMenu.openWorkspace")} title={t("modernMenu.openWorkspace")}><FolderOpen size={16} /></button>
+          <button className="modern-chrome__icon-button modern-chrome__project" type="button" onClick={onOpenView} aria-label={t("modernMenu.openWorkspace")} title={t("modernMenu.openWorkspace")}><FolderOpen size={16} /></button>
           {browserAvailable && <button className="modern-chrome__icon-button" type="button" onClick={onOpenBrowser} aria-label={t("rightDock.browser")} data-browser-state={browserActivity} title={t(browserActivity === "attention" ? "dock.attention" : browserActivity === "background" ? "dock.background" : "rightDock.browser")}><Globe size={16} /></button>}
-          {browserTaskState && <div className="browser-task-status" role="status"><span>{t("browser.aiRunning", { state: browserTaskState })}</span><button type="button" title={t("browser.stopTask")} aria-label={t("browser.stopTask")} onClick={onStopBrowserTask}><SquareStop size={14} /></button></div>}
+          {browserTaskState && <div className="browser-task-status" role="status"><span>{browserTaskLabel(t, browserTaskState)}</span><button type="button" title={t("browser.stopTask")} aria-label={t("browser.stopTask")} onClick={onStopBrowserTask}><SquareStop size={14} /></button></div>}
           <button className="modern-chrome__icon-button" type="button" onClick={onOpenPalette} aria-label={t("tabBar.commandSearch")} title={t("tabBar.commandSearch")}><Search size={16} /></button>
           {!workspacePanelMaximized && <button className={`modern-chrome__icon-button${workspaceTogglePressed ? " is-active" : ""}`} type="button" onClick={onToggleWorkspacePanel} aria-label={workspacePanelLabel} aria-pressed={workspacePanelRenderable}><PanelRight size={16} /></button>}
         </div>

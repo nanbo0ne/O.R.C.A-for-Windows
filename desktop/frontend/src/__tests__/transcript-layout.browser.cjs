@@ -143,7 +143,9 @@ async function panels(page, style, left, right) {
   for (const [index, expanded] of [left, right].entries()) {
     const button = page.locator(selectors[index]).last();
     if (await button.isDisabled()) continue;
-    if ((await button.getAttribute('aria-pressed') === 'true') !== expanded) await button.click();
+    if (index === 1 && !expanded && await page.locator('.workbench-dock').isVisible()) {
+      await page.locator('.dock-header > .dock-icon').last().click();
+    } else if ((await button.getAttribute('aria-pressed') === 'true') !== expanded) await button.click();
     if (index === 1 && expanded && page.viewportSize().width < 1180) {
       // Compact mode opens a full-width surface; return to the transcript
       // before measuring the reading rail and scroll position.

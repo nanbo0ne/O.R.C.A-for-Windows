@@ -15,15 +15,16 @@
   inset: auto;
   z-index: var(--z-local-raised);
   display: flex;
-  flex-direction: column;
+  flex-flow: row nowrap;
   align-items: center;
-  gap: 1px;
+  justify-content: center;
+  white-space: nowrap;
   width: 100%;
   max-width: var(--maxw);
   min-width: 0;
-  height: auto;
-  min-height: 24px;
-  margin: 5px auto 0;
+  height: 28px;
+  min-height: 28px;
+  margin: 4px auto 0;
   padding: 0;
   overflow: visible;
   font: inherit;
@@ -45,7 +46,15 @@
   max-width: 100%;
   font-variant-numeric: tabular-nums;
 }
-.session-rail__main { flex-wrap: wrap; row-gap: 0; }
+/* One intrinsic row. Shrink its vocabulary, never the numbers or hit targets. */
+.session-rail .session-rail__main {
+  flex: none;
+  flex-flow: row nowrap;
+  width: max-content;
+  max-width: none;
+  gap: 5px;
+}
+.session-rail__main > * { flex: none; }
 .session-rail__pill, .session-rail__flags > button, .session-rail__refresh button {
   min-height: 24px;
   padding: 3px 9px;
@@ -59,17 +68,18 @@
   transition: background var(--dur-base) var(--ease-out), color var(--dur-base);
 }
 .session-rail__pill svg, .session-rail__flags svg { flex: none; }
-.session-rail__main > .session-rail__pill {
-  background: color-mix(in srgb, var(--fg) 3.5%, transparent);
-  min-height: 25px;
-  padding-inline: 10px;
+.session-rail__pill {
+  background: color-mix(in srgb, var(--fg) 2.75%, transparent);
+  height: 26px;
+  padding-inline: 9px;
 }
-.session-rail__main > .session-rail__pill:is(:hover, :focus-visible, [aria-expanded="true"]) {
+.session-rail__pill:is(:hover, :focus-visible, [aria-expanded="true"]) {
   background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 .session-rail__pill--wallet svg { color: var(--ok); }
-.session-rail__pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.session-rail__pill--wallet { gap: 8px; }
+.session-rail__pill > span { white-space: nowrap; }
+.session-rail__pill--wallet { gap: 8px; background: transparent; }
+.session-rail__partial { display: none; }
 .session-rail__pill--wallet > span + span {
   border-inline-start: 1px solid var(--border);
   padding-inline-start: 9px;
@@ -81,7 +91,8 @@
 }
 .session-rail__pill:focus-visible, .dock-header button:focus-visible,
 .dock-start button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.session-rail__flags { font-size: 11.5px; gap: 10px; flex-wrap: wrap; }
+.session-rail__flags { font-size: 11.5px; gap: 8px; flex-wrap: nowrap; }
+.session-rail__flags > span { gap: 4px; }
 .session-rail__flags:empty { display: none; }
 .session-rail__danger { color: var(--danger); }
 .session-rail__job-list {
@@ -139,14 +150,22 @@
 .session-rail__popover dd { margin: 0; max-width: 158px; overflow-wrap: anywhere; text-align: end; }
 .session-rail__refresh { grid-column: 1 / -1; border-top: 1px solid var(--border-soft); padding-top: 8px; }
 .session-rail__refresh button { font-size: 12px; margin-inline-start: -6px; }
-@container session-rail (max-width: 520px) {
-  .session-rail__extra { display: none; }
-  .session-rail__pill { padding-inline: 6px; gap: 5px; }
+@container session-rail (max-width: 680px) {
+  .session-rail__main .session-rail__pill { gap: 4px; padding-inline: 6px; }
+  .session-rail__pill--wallet > span + span { padding-inline-start: 6px; }
 }
-@container session-rail (max-width: 340px) {
-  .session-rail__pill { font-size: 11px; padding-inline: 3px; }
-  .session-rail__pill--wallet { flex-wrap: wrap; }
+@container session-rail (max-width: 440px) {
+  .session-rail__main { font-size: 11.5px; }
+  .session-rail .session-rail__main { gap: 2px; }
+  .session-rail__main .session-rail__pill, .session-rail__flags > button { padding-inline: 4px; }
+  .session-rail__flags { gap: 4px; }
 }
+.session-rail:not([data-fit="full"]) :is(.session-rail__cache, .session-rail__flag-label),
+.session-rail:is([data-fit="compact"], [data-fit="essential"]) .session-rail__extra,
+.session-rail[data-fit="essential"] :is(.session-rail__steps, .session-rail__caption),
+.session-rail[data-fit="icons"] .session-rail__pill > span { display: none; }
+.session-rail[data-fit="essential"] .session-rail__partial { display: inline; }
+.session-rail[data-fit="icons"] .session-rail__pill { min-width: 26px; padding-inline: 5px; }
 
 .anchored-popover.effortsw__menu { box-shadow: var(--desk-lift); border-radius: 8px; padding: 6px; }
 .effortsw__effective { color: var(--desk-quiet); }
@@ -161,6 +180,65 @@
 .effortsw__menu .modelsw__model { flex: 1 1 auto; min-width: 0; }
 .effortsw__menu .modelsw__check { flex: none; }
 
+/* Put the dock title in the conversation's title row. Keep both panels in
+   their real grid columns so a resize never covers the native page. */
+:root[data-ui-style="modern"] .layout--workspace-open {
+  --menu-height: 32px;
+  --title-height: calc(var(--app-chrome-height) - var(--menu-height));
+}
+:root[data-ui-style="modern"] .layout--workspace-open .modern-chrome { display: contents; }
+:root[data-ui-style="modern"] .layout--workspace-open .modern-chrome__menu-row {
+  grid-area: 1 / 1 / 2 / -1;
+  align-self: start;
+  height: var(--menu-height);
+  z-index: var(--z-app-chrome);
+}
+:root[data-ui-style="modern"] .layout--workspace-open .modern-chrome__workspace-row {
+  grid-area: 1 / 1 / 2 / 4;
+  align-self: end;
+  height: var(--title-height);
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border-soft);
+  z-index: var(--z-local-raised);
+}
+:root[data-ui-style="modern"] .layout--workspace-open .workbench-dock {
+  grid-row: 1 / 3;
+  height: auto;
+  align-self: stretch;
+  margin-block-start: var(--menu-height);
+}
+:root[data-ui-style="modern"] .layout--workspace-open .dock-header { height: var(--title-height); }
+:root[data-ui-style="modern"] .app .layout--workspace-open .modern-chrome__model,
+:root[data-ui-style="modern"] .app .layout--workspace-open .modern-chrome__workspace-actions > .modern-chrome__project,
+:root[data-ui-style="modern"] .app .layout--workspace-open .modern-chrome__workspace-actions > button[aria-pressed] { display: none; }
+:root[data-ui-style="modern"] .app .layout--workspace-open .modern-chrome__workspace-actions { flex: none; }
+:root[data-ui-style="modern"] .app .layout--workspace-open .browser-task-status > span { display: none; }
+
+/* A full-width workspace replaces the chat, including its title row. */
+:root[data-ui-style="modern"] .layout--workspace-maximized { --app-chrome-height: 34px; }
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome {
+  display: flex;
+  align-items: stretch;
+}
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome__workspace-row {
+  order: -1;
+  flex: none;
+  padding-inline-end: 0;
+  background: transparent;
+}
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome__menu-row {
+  flex: 1;
+  border-bottom: none;
+}
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome__context,
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome__model,
+:root[data-ui-style="modern"] .layout--workspace-maximized .browser-task-status > span,
+:root[data-ui-style="modern"] .layout--workspace-maximized .modern-chrome__workspace-actions > button:not([data-browser-state]) { display: none; }
+@media (max-width: 960px) {
+  :root[data-ui-style="modern"] .layout--workspace-maximized .account-capsule__label { display: none; }
+  :root[data-ui-style="modern"] .layout--workspace-maximized .account-capsule { padding-inline: 5px; }
+}
+
 /* One tab strip for tools and real WebView pages. Overview stands on its own. */
 .workbench-dock[hidden], .dock-surface[hidden] { display: none; }
 .workbench-dock { padding-bottom: 0; container-name: workspace-dock; }
@@ -169,7 +247,9 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 7px 9px;
+  padding: 5px 8px;
+  height: 44px;
+  background: var(--bg-elev);
   min-width: 0;
   flex: none;
   border-bottom: 1px solid var(--border-soft);
@@ -201,7 +281,7 @@
 .dock-icon:hover, .dock-tab:hover { background: var(--desk-hover); color: var(--fg); }
 .dock-tabs {
   display: flex;
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   gap: 4px;
   overflow-x: auto;
@@ -209,19 +289,29 @@
   overscroll-behavior-x: contain;
 }
 .dock-tabs::-webkit-scrollbar { display: none; }
+.dock-add, .dock-tabs:not(:has(+ .dock-add)) { margin-inline-end: auto; }
 .dock-tab {
   display: flex;
   align-items: center;
-  flex: 1 1 188px;
-  min-width: min(132px, 100%);
-  max-width: 224px;
-  padding: 0 4px 0 0;
-  height: 33px;
+  flex: 1 1 204px;
+  min-width: min(100%, clamp(104px, (100% - 4px) / 2, 132px));
+  max-width: 222px;
+  width: 204px;
+  padding-inline-end: 4px;
+  height: 32px;
+  border: 1px solid var(--border-soft);
   border-radius: 7px;
-  font-size: 13px;
+  background: color-mix(in srgb, var(--fg) 2.5%, var(--bg-elev));
+  font-size: 12.5px;
+  transition: color var(--dur-fast), background var(--dur-base), border-color var(--dur-base);
 }
-.dock-tab.is-selected { background: var(--desk-hover); color: var(--fg); }
-.dock-tab [role="tab"] { flex: 1; border-radius: 6px; padding: 0 6px 0 10px; height: 100%; }
+.dock-tab.is-selected {
+  background: color-mix(in srgb, var(--fg) 7%, var(--bg-elev));
+  color: var(--fg);
+  border-color: var(--desk-line);
+}
+.dock-tab.is-selected [role="tab"] > svg { color: var(--desk-blue); }
+.dock-tab [role="tab"] { flex: 1; border-radius: 6px; padding: 0 6px 0 9px; height: 100%; gap: 6px; }
 .dock-tab svg { flex: none; }
 .dock-tab [role="tab"] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dock-tab .dock-icon { width: 24px; height: 24px; color: var(--desk-quiet); }
@@ -229,6 +319,74 @@
 .dock-tab.is-selected [role="tab"] { color: var(--fg); font-weight: 500; }
 .dock-tab [data-controlled="true"] svg, .dock-tab .is-loading { color: var(--desk-blue); }
 .dock-tab [data-controlled="true"]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--desk-blue); }
+.browser-panel { container: browser / inline-size; }
+.browser-panel .browser-panel__toolbar, .browser-panel__tools {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  flex: none;
+  padding: 5px 8px;
+  gap: 3px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--desk-quiet);
+}
+.browser-panel__toolbar .browser-panel__address {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 30px;
+  margin-inline: 3px;
+  border-radius: 7px;
+  border-color: var(--desk-line);
+  background: var(--desk-hover);
+}
+.browser-panel__toolbar .browser-panel__address:focus-within {
+  background: var(--bg-elev);
+  border-color: var(--accent);
+}
+.browser-panel__address input { color: var(--fg); font-size: 12.5px; }
+.browser-panel__icon, .browser-panel__address button { border-radius: 6px; }
+.browser-panel :is(.browser-panel__icon,.browser-panel__zoom,.browser-panel__address button):is(:hover,:focus-visible,[aria-expanded="true"]) {
+  background: var(--desk-line);
+  color: var(--fg);
+}
+.browser-panel__tools { justify-content: end; }
+.browser-panel__tools .browser-panel__zoom {
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  height: 27px;
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
+}
+.browser-panel__toolbar .browser-panel__task {
+  flex: none;
+  flex-flow: row nowrap;
+  gap: 2px;
+  padding: 0 3px;
+  border: 0;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 7px;
+}
+.browser-panel__toolbar .browser-panel__task button { background: none; border: 0; padding: 0; }
+.browser-panel__toolbar .browser-panel__task span {
+  flex: none;
+  white-space: nowrap;
+  padding-inline-start: 5px;
+  font-size: 12px;
+}
+@container browser (max-width: 520px) {
+  .browser-panel__toolbar .browser-panel__task span { display: none; }
+  .browser-panel__toolbar .browser-panel__address > svg { display: none; }
+}
+@container browser (max-width: 380px) {
+  .browser-panel .browser-panel__toolbar { padding-inline: 4px; gap: 1px; }
+  .browser-panel__toolbar .browser-panel__address { margin-inline: 1px; gap: 0; padding-inline: 5px 0; }
+  .browser-panel__toolbar .browser-panel__icon, .browser-panel__address button { width: 24px; }
+  .browser-panel__toolbar .browser-panel__task { gap: 0; padding: 0; }
+}
 .dock-error { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 12px; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .dock-start { display: grid; height: 100%; padding: 16px 7%; overflow: auto; }
 .dock-start__content { width: min(100%, 620px); margin: auto; padding-bottom: min(14vh, 120px); }
@@ -277,9 +435,13 @@
   .dock-start h3 { margin-top: 24px; }
   .dock-start__content { padding-bottom: 6vh; }
 }
-@container workspace-dock (max-width: 375px) {
+@container workspace-dock (max-width: 440px) {
   .dock-header { gap: 2px; padding-inline: 5px; }
   .dock-header > .dock-icon { width: 27px; }
+  .dock-tab [role="tab"] { gap: 4px; padding-inline: 6px 2px; }
+  .dock-tab { padding-inline-end: 1px; }
+}
+@container workspace-dock (max-width: 375px) {
   .dock-start { padding-inline: 14px; }
 }
 :root[data-ui-style] .app button[data-browser-state="background"] {
@@ -447,3 +609,41 @@
 }
 :root[data-ui-style="modern"] .chat-pane .turn-process-summary .process-card__kind { font-weight: 500; }
 :root[data-ui-style="modern"] .chat-pane .turn-process-summary > :first-child { padding-inline-start: 0; }
+
+/* Match the metric popovers without moving the host of a native browser. */
+@media (prefers-reduced-motion: no-preference) {
+  .transcript:not(.transcript--hydrating) [data-sent="true"] .msg__body {
+    transform-origin: right bottom;
+    animation: message-send var(--dur-base) var(--ease-out) backwards;
+  }
+  .composer-runstatus__primary--stop > svg,
+  .composer__btn--send > svg,
+  .dock-start__content,
+  .browser-panel__tools,
+  .browser-panel__find,
+  .timeline-process-group__details,
+  .completed-turn__details {
+    transform-origin: top center;
+    animation: popover-in var(--dur-base) var(--ease-out) backwards;
+  }
+  .process-activity-label > span,
+  .dock-tab.is-selected [role="tab"] {
+    transform-origin: left center;
+    animation: popover-in var(--dur-fast) var(--ease-out) backwards;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .process-activity-dots::after {
+    content: "...";
+    display: inline-block;
+    margin-inline-start: 2px;
+    animation: activity-dots 1.65s steps(3, end) infinite;
+  }
+}
+@keyframes activity-dots {
+  from { clip-path: inset(0 66.66% 0 0); }
+  to { clip-path: inset(0 -33.33% 0 0); }
+}
+@keyframes message-send {
+  from { opacity: 0; transform: translateY(var(--motion-rise)) scale(.985); }
+}

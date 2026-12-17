@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, Database, Download, Gauge, RefreshCw, ShieldAlert, Wallet } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, Brain, ClipboardList, Database, Download, Gauge, MessageCircleQuestion, RefreshCw, ShieldAlert, Target, Wallet } from "lucide-react";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { useI18n } from "../lib/i18n";
 import { formatCny, sessionMetrics, occupancy, receiptCoverage } from "../lib/sessionMetrics";
@@ -16,12 +16,13 @@ function compact(n: number) {
   return n >= 1000000 ? +(n / 1000000).toFixed(2) + "M" : +(n / 1000).toFixed(1) + "K";
 }
 
-export function StatPopover({ name, icon, summary, title, value, children, onOpen, tone = "" }: {
+export function StatPopover({ name, icon, summary, title, value, description, children, onOpen, tone = "" }: {
   name: string;
   icon: ReactNode;
   summary: ReactNode;
   title: string;
   value?: string;
+  description?: string;
   children: ReactNode;
   onOpen?: () => void;
   tone?: string;
@@ -29,7 +30,7 @@ export function StatPopover({ name, icon, summary, title, value, children, onOpe
   const ref = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   return <>
-    <button ref={ref} type="button" aria-expanded={open} aria-haspopup="dialog" title={title}
+    <button ref={ref} type="button" aria-expanded={open} aria-haspopup="dialog" title={description || title} aria-label={[title, description || value].filter(Boolean).join(": ")}
       className={`session-rail__pill session-rail__pill--${name} ${tone}`}
       onClick={() => { if (!open) onOpen?.(); setOpen(!open); }}>
       {icon}{summary}
@@ -139,13 +140,16 @@ function RelayWallet({ tabId, requests, historyGap, running }: { tabId: string; 
     : pending || running ? t("stats.settling")
     : !bill ? "..." : t("stats.noReceipt");
   const details = (value?: string) => formatCny(value, 6);
+  const available = wallet ? formatCny(wallet.cashAvailable) : failed ? "-" : "...";
+  const pendingLabel = settled && pending > 0 ? t("stats.pending") : "";
   return <StatPopover name="wallet" icon={<Wallet size={14}/>} title={t("stats.walletTitle")}
+    description={[`${t("stats.wallet")} ${available}`, `${chargeLabel} ${charge}`, pendingLabel].filter(Boolean).join(" · ")}
     onOpen={() => fetchRef.current()}
     value={wallet?.billingExempt ? t("stats.exempt") : undefined}
     summary={<>
-      <span>{t("stats.wallet")} {wallet ? formatCny(wallet.cashAvailable) : failed ? "-" : "..."}</span>
-      <span>{chargeLabel} {charge}</span>
-      {settled && pending > 0 && <span className="session-rail__extra">{t("stats.pending")}</span>}
+      <span><span className="session-rail__caption">{t("stats.wallet")} </span>{available}</span>
+      <span><span className="session-rail__caption">{chargeLabel} </span>{charge}{settled && incomplete && <span className="session-rail__partial">*</span>}</span>
+      {pendingLabel && <span className="session-rail__extra">{pendingLabel}</span>}
     </>}>
     {wallet ? <>
       <StatLine title={t("stats.available")} value={details(wallet.cashAvailable)}/>
@@ -168,6 +172,37 @@ function RelayWallet({ tabId, requests, historyGap, running }: { tabId: string; 
       : bill?.error && <StatLine title={t("stats.unknown")} value={t("stats.unavailableBill")}/>}
     <dt className="session-rail__refresh"><button type="button" title={t("stats.refresh")} onClick={() => fetchRef.current()}><RefreshCw size={12}/>{t("stats.refresh")}</button></dt>
   </StatPopover>;
+}
+
+// Fit the real, localized values, including late wallet receipts and live job flags.
+// Observe the available width, not the row we resize. Never truncate an amount.
+function useSessionRail() {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const rail = ref.current;
+    const row = rail?.firstElementChild;
+    if (!rail || !row) return;
+    const fit = () => {
+      const width = rail.clientWidth;
+      if (!width) return;
+      for (const density of ["full", "trim", "compact", "essential", "icons"]) {
+        rail.dataset.fit = density;
+        if (row.getBoundingClientRect().width <= width) break;
+      }
+    };
+    fit();
+    const resize = new ResizeObserver(fit);
+    resize.observe(rail);
+    const content = new MutationObserver(fit);
+    content.observe(row, { subtree: true, childList: true, characterData: true });
+    document.fonts.addEventListener("loadingdone", fit);
+    return () => {
+      resize.disconnect();
+      content.disconnect();
+      document.fonts.removeEventListener("loadingdone", fit);
+    };
+  }, []);
+  return ref;
 }
 
 export function StatusBar({
@@ -226,12 +261,17 @@ export function StatusBar({
   const balanceLabel = balance?.available ? balance.display : "";
   const relay = context.modelRef?.startsWith("鲸栈/") === true;
   const jobsList = jobs ?? [];
+  const rail = useSessionRail();
+  const flag = (label: string, icon: ReactNode) => (
+    <span title={label} aria-label={label} role="img">{icon}<span className="session-rail__flag-label">{label}</span></span>
+  );
   const [expandedJobs, setExpandedJobs] = useState(false);
   useEffect(() => setExpandedJobs(false), [tabId]);
-  return <div className={`statusbar session-rail session-rail--${uiStyle}`} data-running={running}>
+  return <div ref={rail} className={`statusbar session-rail session-rail--${uiStyle}`} data-running={running}>
     <div className="session-rail__main">
       <StatPopover name="speed" title={t("stats.title")} icon={<Gauge size={14}/>} value={[rounds, steps].filter(Boolean).join(" · ")}
-        summary={<><span>{rounds}{steps && " " + steps}</span>{tps && <span className="session-rail__extra">· {tps}</span>}</>}>
+        description={[rounds, steps, tps].filter(Boolean).join(" · ")}
+        summary={<><span>{rounds}{steps && <span className="session-rail__steps"> {steps}</span>}</span>{tps && <span className="session-rail__extra">· {tps}</span>}</>}>
         {modelLabel && <StatLine title={t("status.modelTitle")} value={modelLabel}/>}
         <StatLine title={t("stats.model")} value={durationSampleCount ? seconds(stats?.modelDurationMs) : "-"} note={sample(durationSampleCount)}/>
         <StatLine title={t("stats.calls")} value={stats && !missing.includes("toolCount") ? stats.toolCount : "-"}/>
@@ -240,7 +280,8 @@ export function StatusBar({
         <StatLine title={t("stats.tps")} value={tps || "-"} note={sample(stats?.outputTPSSampleCount)}/>
       </StatPopover>
       <StatPopover name="tokens" title={t("stats.usage")} icon={<Database size={14}/>} value={total ? total.toLocaleString() + " tok" : "-"}
-        summary={<><span>{tokens}</span>{percent && <span className="session-rail__extra">· {t("context.cacheHit")} {percent}</span>}{m.partial && <span title={t("stats.partial")}>*</span>}</>}>
+        description={[tokens, percent && t("context.cacheHit") + " " + percent, m.partial && t("stats.partial")].filter(Boolean).join(" · ")}
+        summary={<><span>{tokens}</span>{percent && <span className="session-rail__extra session-rail__cache">· {t("context.cacheHit")} {percent}</span>}{m.partial && <span title={t("stats.partial")}>*</span>}</>}>
         <StatLine title={t("context.cacheHit")} value={percent || "-"}/>
         <StatLine title={t("stats.input")} value={m.promptKnown ? m.prompt.toLocaleString() : "-"}/>
         <StatLine title={t("stats.uncached")} value={m.uncached?.toLocaleString() ?? "-"} note={m.cachedKnown && !m.cacheComplete ? t("stats.partial") : undefined}/>
@@ -250,22 +291,23 @@ export function StatusBar({
         {ctx.available && <StatLine title={t("context.windowTitle")} note={t(ctx.lastMeasured ? "stats.lastMeasured" : ctx.estimated ? "stats.estimated" : "stats.mainPrompt")} value={ctx.used.toLocaleString() + (ctx.label ? " · " + ctx.label : "")}/>}
         {m.partial && stats && <StatLine title={t("stats.warnings")} value={m.historyGap || stats.usageRequestCount === m.requests ? t("stats.partial") : t("stats.loaded", {measured: stats.usageRequestCount, all: m.requests})}/>}
       </StatPopover>
-    </div>
-    {relay && tabId && <RelayWallet tabId={tabId} requests={m.requests} historyGap={!stats || m.historyGap} running={running}/>}
-    {!relay && (balanceLabel || (costAvailable && costLabel !== null)) && <StatPopover name="wallet" title={t("stats.walletTitle")} icon={<Wallet size={13}/>}
-      summary={<>{balanceLabel && <span>{t("stats.wallet")} {balanceLabel}</span>}{costLabel && <span>{t("stats.cost")} {costLabel}</span>}</>}>
-      {balanceLabel && <StatLine title={t("stats.wallet")} value={balanceLabel}/>}
-      {costLabel && cost != null && <StatLine title={t("stats.cost")} value={symbol + cost.toFixed(6)}/>}
-    </StatPopover>}
-    <div className="session-rail__flags">
-      {toolApprovalMode === "yolo" && <span className="session-rail__danger" title={t("status.yoloTitle")}><ShieldAlert size={14}/><span>{t("composer.accessYolo")}</span></span>}
-      {collaborationMode === "plan" && <span>{t("status.plan")}</span>}
-      {collaborationMode === "goal" && <span>{t("composer.goalMode")}</span>}
-      {askWorkflowEnabled && <span>{t("composer.askWorkflow")}</span>}
-      {stepThinkingEnabled && <span>{t("composer.stepThinking")}</span>}
-      {jobsList.length > 0 && <button type="button" className="session-rail__jobs" title={t("status.jobsTitle")} aria-expanded={expandedJobs} onClick={() => setExpandedJobs(!expandedJobs)}><Activity size={13}/>{jobsList.length}</button>}
-      {expandedJobs && jobsList.length > 0 && <ul className="session-rail__job-list">{jobsList.map(j => <li key={j.id}>{j.label} · {j.status}</li>)}</ul>}
-      {updateInfo?.available && onOpenUpdate && <button type="button" onClick={onOpenUpdate} aria-label={t("update.download", { version: updateInfo.latest })}><Download size={13}/></button>}
+      {relay && tabId && <RelayWallet tabId={tabId} requests={m.requests} historyGap={!stats || m.historyGap} running={running}/>}
+      {!relay && (balanceLabel || (costAvailable && costLabel !== null)) && <StatPopover name="wallet" title={t("stats.walletTitle")} icon={<Wallet size={13}/>}
+        description={[balanceLabel && t("stats.wallet") + " " + balanceLabel, costLabel && t("stats.cost") + " " + costLabel].filter(Boolean).join(" · ")}
+        summary={<>{balanceLabel && <span><span className="session-rail__caption">{t("stats.wallet")} </span>{balanceLabel}</span>}{costLabel && <span><span className="session-rail__caption">{t("stats.cost")} </span>{costLabel}</span>}</>}>
+        {balanceLabel && <StatLine title={t("stats.wallet")} value={balanceLabel}/>}
+        {costLabel && cost != null && <StatLine title={t("stats.cost")} value={symbol + cost.toFixed(6)}/>}
+      </StatPopover>}
+      <div className="session-rail__flags">
+        {toolApprovalMode === "yolo" && <span className="session-rail__danger" role="img" aria-label={t("status.yoloTitle")} title={t("status.yoloTitle")}><ShieldAlert size={14}/><span className="session-rail__flag-label">{t("composer.accessYolo")}</span></span>}
+        {collaborationMode === "plan" && flag(t("status.plan"), <ClipboardList size={14}/>)}
+        {collaborationMode === "goal" && flag(t("composer.goalMode"), <Target size={14}/>)}
+        {askWorkflowEnabled && flag(t("composer.askWorkflow"), <MessageCircleQuestion size={14}/>)}
+        {stepThinkingEnabled && flag(t("composer.stepThinking"), <Brain size={14}/>)}
+        {jobsList.length > 0 && <button type="button" className="session-rail__jobs" title={t("status.jobsTitle")} aria-expanded={expandedJobs} onClick={() => setExpandedJobs(!expandedJobs)}><Activity size={13}/>{jobsList.length}</button>}
+        {expandedJobs && jobsList.length > 0 && <ul className="session-rail__job-list">{jobsList.map(j => <li key={j.id}>{j.label} · {j.status}</li>)}</ul>}
+        {updateInfo?.available && onOpenUpdate && <button type="button" onClick={onOpenUpdate} title={t("update.download", { version: updateInfo.latest })} aria-label={t("update.download", { version: updateInfo.latest })}><Download size={13}/></button>}
+      </div>
     </div>
   </div>;
 }

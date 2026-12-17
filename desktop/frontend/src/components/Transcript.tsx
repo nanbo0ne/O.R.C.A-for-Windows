@@ -4,6 +4,7 @@ import type { CheckpointMeta, JobView, ProcessDisplayMode } from "../lib/types";
 import { activityIndicatorPhase, buildTimelineSegments, type ActivityIndicatorPhase, type TimelineProcessItem } from "../lib/transcriptTimeline";
 import { useLayoutEffect } from "react";
 import { useT } from "../lib/i18n";
+import { activitySummary } from "../lib/activitySummary";
 import { replaceAttachmentRefsForDisplay } from "../lib/attachmentDisplay";
 import { readinessNoticeText } from "../lib/readinessNotice";
 import { useTranscriptObstruction } from "../lib/useTranscriptObstruction";
@@ -155,7 +156,7 @@ function TimelineProcessGroup({
   const visible = items.filter(isProcessItem);
   if (visible.length === 0) return null;
 
-  let label = t(completed ? "process.timeline.details" : "process.compact.thinking");
+  let label = t(completed || activity?.phase ? "process.timeline.details" : "process.compact.thinking");
   const runningTool = [...visible].reverse().find((item): item is ToolItem => item.kind === "tool" && item.status === "running");
   const toolCount = visible.filter((item) => item.kind === "tool").length;
   if (toolCount === 1) label = t("process.timeline.oneTool");
@@ -188,7 +189,7 @@ function TimelineProcessGroup({
           {toolCount > 0 ? <ProcessToolIcon size={13} /> : <ProcessBrainIcon size={13} />}
         </span>
         <span className="timeline-process-group__label">{label}</span>
-        {running && <ProcessStatusIcon state="running" label={runningLabel} />}
+        {running && !activity?.phase && <ProcessStatusIcon state="running" label={runningLabel} />}
         <ChevronRight className="timeline-process-group__chevron" size={13} aria-hidden="true" />
       </button>
       {open && (
@@ -202,7 +203,7 @@ function TimelineProcessGroup({
 }
 
 type ProcessActivityStage = "entering" | "steady" | "exiting" | "idle";
-type ProcessActivityVisual = { phase?: ActivityIndicatorPhase; stage: ProcessActivityStage };
+type ProcessActivityVisual = { phase?: ActivityIndicatorPhase; stage: ProcessActivityStage; label?: string };
 
 function useActivityPhaseTransition(targetPhase?: ActivityIndicatorPhase): ProcessActivityVisual {
   const reducedMotion = useRef(typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches).current;
@@ -271,8 +272,14 @@ function useActivityPhaseTransition(targetPhase?: ActivityIndicatorPhase): Proce
 function ProcessActivityMark({ visual }: { visual: ProcessActivityVisual }) {
   if (!visual.phase) return null;
   return (
-    <div className={`process-activity-mark process-activity-mark--${visual.stage}`} aria-hidden="true">
-      <span key={visual.phase} className={`process-activity-spinner process-activity-spinner--${visual.phase}`} />
+    <div className={`process-activity-mark process-activity-mark--${visual.stage}`}>
+      <span key={visual.phase} className={`process-activity-spinner process-activity-spinner--${visual.phase}`} aria-hidden="true" />
+      <span className="process-activity-label" role="status" aria-atomic="true" title={visual.label}>
+        <span key={visual.label}>
+          {visual.label}
+          {visual.label && !/[.\u2026]$/.test(visual.label) && <span className="process-activity-dots" aria-hidden="true" />}
+        </span>
+      </span>
     </div>
   );
 }
@@ -503,6 +510,7 @@ function TimelineItems({
   setOpenAction,
   activityIndicatorEnabled = true,
   paused = false,
+  activityLabel,
 }: {
   items: readonly Item[];
   running: boolean;
@@ -519,13 +527,14 @@ function TimelineItems({
   setOpenAction: (action: OpenTurnAction | null) => void;
   activityIndicatorEnabled?: boolean;
   paused?: boolean;
+  activityLabel?: string;
 }) {
   const segments = useMemo(() => buildTimelineSegments(items, running).filter((segment) =>
     processDisplayMode === "detailed" || segment.kind !== "process" || segment.items.some((item) => item.kind !== "assistant" || item.text.trim()),
   ), [items, running, processDisplayMode]);
   const [processOpenOverrides, setProcessOpenOverrides] = useState<Map<string, boolean>>(() => new Map());
   const activityPhase = activityIndicatorPhase(items, activityIndicatorEnabled, running, paused);
-  const activity = useActivityPhaseTransition(activityPhase);
+  const activity = { ...useActivityPhaseTransition(activityPhase), label: activityPhase ? activityLabel : undefined };
   const currentTurnStart = segments.reduce((last, segment, index) => segment.kind === "user" ? index : last, -1);
   const activeProcessSegment = activity.phase
     ? [...segments.slice(currentTurnStart + 1)].reverse().find((segment) => segment.kind === "process")
@@ -566,7 +575,8 @@ function TimelineItems({
         activeTurn = turn;
         actionText = "";
         nodes.push(
-          <div className="timeline-entry timeline-entry--user" data-transcript-anchor={segment.item.id} key={segment.item.id}>
+          <div className="timeline-entry timeline-entry--user" data-transcript-anchor={segment.item.id} key={segment.item.id}
+            data-sent={(segment.item.sentLocally && running && segment === segments[currentTurnStart]) || undefined}>
             <UserMessage
               text={segment.item.text}
               failed={segment.item.failed}
@@ -691,6 +701,7 @@ export function Transcript({
   processDisplayMode = "compact",
   activityIndicatorEnabled = true,
   paused = false,
+  activityNotice,
   hydrating = false,
   followButton = true,
   jobs = [],
@@ -709,6 +720,7 @@ export function Transcript({
   processDisplayMode?: ProcessDisplayMode;
   activityIndicatorEnabled?: boolean;
   paused?: boolean;
+  activityNotice?: string;
   hydrating?: boolean;
   followButton?: boolean;
   jobs?: JobView[];
@@ -736,6 +748,10 @@ export function Transcript({
   const [showFollowButton, setShowFollowButton] = useState(false);
   const [activeJumpTurn, setActiveJumpTurn] = useState<number | null>(null);
   const t = useT();
+  const answering = Boolean(live?.text);
+  const activityLabel = useMemo(() => running && !paused && activityIndicatorEnabled
+    ? activityNotice || activitySummary(t, items, answering)
+    : undefined, [running, paused, activityIndicatorEnabled, activityNotice, t, items, answering]);
   const captureViewportAnchor = useCallback((el: HTMLDivElement | null) => {
     const content = contentRef.current;
     if (!el || !content || stick.current) return;
@@ -1063,6 +1079,7 @@ export function Transcript({
               setOpenAction={setOpenAction}
               activityIndicatorEnabled={activityIndicatorEnabled}
               paused={paused}
+              activityLabel={activityLabel}
             />
             {backgroundJobs.length > 0 && <BackgroundJobsCard jobs={backgroundJobs} />}
           </LiveStreamContext.Provider>

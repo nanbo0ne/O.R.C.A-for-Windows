@@ -53,6 +53,7 @@ const AutomationPanel = lazy(() => import("./components/AutomationPanel").then((
 const ToolLibraryPanel = lazy(() => import("./components/ToolLibraryPanel").then((m) => ({ default: m.ToolLibraryPanel })));
 import { WorkspaceDock, type RightDockMode } from "./components/WorkspaceDock";
 import { browserTaskRunning } from "./components/BrowserPanel";
+import { browserTaskLabel } from "./lib/browserTask";
 import { BetaConnectionsPanel } from "./components/BetaConnectionsPanel";
 import { NO_BETA, UNKNOWN_ACCOUNT_SUMMARY, readBetaAccountSummary, readBetaCapabilities, type BetaAccountSummary, type BetaCapabilities } from "./lib/betaBridge";
 import { WorkMonitor } from "./components/WorkMonitor";
@@ -2693,11 +2694,11 @@ export default function App() {
 		  uiStyle={desktopUIStyle}
           platform={desktopPlatform}
           browserPreviewChrome={browserPreviewChrome}
-          browserAvailable={browserAvailable}
+          browserAvailable={browserAvailable && !(workspacePanelRenderable && rightDockMode === "browser")}
           betaConnectionsAvailable={betaConnectionsAvailable}
           betaAccount={{ account: betaCapabilities.account, web: betaCapabilities.web, summary: betaAccountSummary }}
           onOpenBetaConnections={openBetaConnections}
-          browserTaskState={browserTaskState}
+          browserTaskState={workspacePanelRenderable && rightDockMode === "browser" ? "" : browserTaskState}
           browserActivity={workspacePanelRenderable && rightDockMode === "browser" ? "idle" : browserActivity}
           onStopBrowserTask={() => {
             const owner = browserOwnerTabId;
@@ -3004,6 +3005,12 @@ export default function App() {
                 processDisplayMode={processDisplayMode}
                 activityIndicatorEnabled={activityIndicatorEnabled}
                 paused={Boolean(state.meta?.paused)}
+                activityNotice={state.cancelRequested ? t("composer.stopping")
+                  : state.approval ? t("activity.waiting")
+                  : state.ask ? t("activity.reply")
+                  : state.retry ? t("status.retrying", state.retry)
+                  : browserTaskState === "awaiting_approval" || browserTaskState === "awaiting_upload"
+                    ? browserTaskLabel(t, browserTaskState) : undefined}
                 hydrating={state.hydrating}
                 jobs={state.jobs}
               />
@@ -3191,7 +3198,7 @@ export default function App() {
           browserAvailable={browserAvailable}
           maximized={workspacePanelMaximized}
           narrow={responsiveLayoutCompact || workspacePanelAvailableWidth < RIGHT_DOCK_MIN_RENDER_WIDTH}
-          obstructed={betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || workMonitorOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}
+          obstructed={betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}
           onBrowserState={handleBrowserSnapshot}
           onSelect={openRightDockMode}
           onCollapse={closeWorkspacePanel}

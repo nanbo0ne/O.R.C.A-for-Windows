@@ -1,8 +1,8 @@
 import { useImperativeHandle, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Plus, RotateCw, Search, SquareStop, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Copy, Ellipsis, ExternalLink, Globe, Hand, Plus, RotateCw, Search, SquareStop, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
 import { app, onBrowserChanged, onBrowserStateChanged, openExternal as openInSystemBrowser, setBrowserViewport, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
 import { useT } from "../lib/i18n";
-
+import { browserTaskLabel } from "../lib/browserTask";
 export interface BrowserPanelHandle {
   operate(op: "select" | "close" | "new", id?: string, url?: string): Promise<BrowserState | undefined>;
 }
@@ -73,7 +73,10 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   const state = snapshot.owner === ownerTabId ? snapshot.state : emptyBrowserState;
   const [address, setAddress] = useState("");
   const [findText, setFindText] = useState("");
-  const [findOpen, setFindOpen] = useState(false);
+  const [toolRow, setToolRow] = useState<"find" | "more" | null>(null);
+  const moreOpen = toolRow === "more";
+  const findOpen = toolRow === "find";
+  const moreRef = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState("");
   const [pendingAction, setPendingAction] = useState<{ kind: "clear" } | { kind: "external"; url: string } | null>(null);
   const [nativeCovered, setNativeCovered] = useState(false);
@@ -92,6 +95,8 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   const panelRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+  const taskActive = browserTaskRunning(state.taskState);
+  const taskLabel = browserTaskLabel(t, state.taskState);
   const shown = visible && !obstructed && !menuOpen && typeof document !== "undefined" && !document.hidden;
   const nativeVisible = shown && state.supported && activatedOwner === ownerTabId && !state.approval && !state.error && !active?.error && !pendingAction && !nativeCovered;
 
@@ -108,7 +113,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     setActivatedOwner("");
     setAddress("");
     setFindText("");
-    setFindOpen(false);
+    setToolRow(null);
     setSnapshot({ owner: ownerTabId, state: emptyBrowserState });
     setError("");
     setPendingAction(null);
@@ -160,7 +165,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
         if (ownerRef.current !== requestOwner || requestGeneration.current !== generation) return undefined;
         setSnapshot({ owner: requestOwner, state: next }); setError(next.error ?? "");
         if ((op === "new" || op === "select") && next.supported && next.tabs.length > 0) setActivatedOwner(requestOwner);
-        if (op === "navigate") setFindOpen(false);
+        if (op === "navigate") setToolRow(null);
         return next;
       } catch (e) {
         if (ownerRef.current === requestOwner && requestGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
@@ -267,6 +272,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     return () => { observer.disconnect(); window.removeEventListener("resize", send); void setBrowserViewport(ownerTabId, { x: 0, y: 0, width: 0, height: 0, scale: window.devicePixelRatio || 1, visible: false }).catch(() => {}); };
   }, [ownerTabId, nativeVisible, state.activeTabId, state.supported]);
   useEffect(() => { setAddress(active?.url ?? ""); }, [active?.id, active?.url]);
+  useEffect(() => { setToolRow(null); }, [visible, active?.id]);
   useEffect(() => { onTaskStateChange?.(browserTaskRunning(state.taskState) ? state.taskState ?? "" : ""); }, [onTaskStateChange, state.taskState]);
 
   const navigate = () => {
@@ -339,7 +345,14 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   };
   const onPanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
-      if (event.key === "Escape" && browserTaskRunning(state.taskState)) { event.preventDefault(); event.stopPropagation(); void command("cancelTask"); }
+      if (event.key === "Escape" && (moreOpen || findOpen)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setToolRow(null);
+        moreRef.current?.focus();
+        return;
+      }
+      if (event.key === "Escape" && taskActive) { event.preventDefault(); event.stopPropagation(); void command("cancelTask"); }
       return;
     }
     const key = event.key.toLowerCase();
@@ -348,7 +361,10 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       t: () => { void command("new"); },
       w: () => { if (active) void command("close", undefined, {}, active.id).then(next => { if (next?.tabs.length === 0) onLastClose?.(); }); },
       r: () => { void command("reload"); },
-      f: () => setFindOpen(true),
+      f: () => {
+        setToolRow("find");
+        panelRef.current?.querySelector<HTMLInputElement>(".browser-panel__find input")?.select();
+      },
       "+": () => zoom(1), "=": () => zoom(1), "-": () => zoom(-1),
     };
     const action = handled[key];
@@ -372,14 +388,24 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
         <input aria-label={t("browser.address")} value={address} onChange={(e) => setAddress(e.target.value)} placeholder={t("browser.addressPlaceholder")} />
         <button type="button" title={t("browser.copyAddress")} aria-label={t("browser.copyAddress")} onClick={() => void copyAddress()}><Copy size={13} /></button>
       </form>
-      <button type="button" className="browser-panel__icon" title={t("browser.find")} aria-label={t("browser.find")} onClick={() => setFindOpen((v) => !v)}><Search size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.zoomOut")} aria-label={t("browser.zoomOut")} onClick={() => zoom(-1)}><ZoomOut size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.zoomIn")} aria-label={t("browser.zoomIn")} onClick={() => zoom(1)}><ZoomIn size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.openExternal")} aria-label={t("browser.openExternal")} onClick={openExternal}><ExternalLink size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.clearData")} aria-label={t("browser.clearData")} onClick={() => setPendingAction({ kind: "clear" })}><Trash2 size={14} /></button>
+      {taskActive && <div className="browser-panel__task" role="group" aria-label={taskLabel}>
+        <span role="status">{taskLabel}</span>
+        <button type="button" className="browser-panel__icon" title={t("browser.stopTask")} aria-label={t("browser.stopTask")} onClick={() => void command("cancelTask")}><SquareStop size={15}/></button>
+        <button type="button" className="browser-panel__icon" title={t("browser.takeover")} aria-label={t("browser.takeover")} onClick={() => void command("takeover")}><Hand size={15}/></button>
+      </div>}
+      <button type="button" ref={moreRef} className="browser-panel__icon browser-panel__more" title={t("browser.more")} aria-label={t("browser.more")} aria-expanded={moreOpen}
+        onClick={() => setToolRow(moreOpen ? null : "more")}><Ellipsis size={17}/></button>
     </div>
-    {findOpen && <form className="browser-panel__find" onSubmit={(e) => { e.preventDefault(); void command("find", findText); }}><input autoFocus aria-label={t("browser.find")} value={findText} onChange={(e) => setFindText(e.target.value)} placeholder={t("browser.find")} /><button type="submit">{t("browser.findNext")}</button><button type="button" aria-label={t("browser.closeFind")} onClick={() => setFindOpen(false)}><X size={14} /></button></form>}
-    {browserTaskRunning(state.taskState) && <div className="browser-panel__task"><span>{t("browser.aiRunning", { state: state.taskState ?? "" })}</span><button type="button" onClick={() => void command("cancelTask")}>{t("browser.stopTask")}</button><button type="button" onClick={() => void command("takeover")}>{t("browser.takeover")}</button></div>}
+    {/* A flyout over a native HWND would have to hide the page. Reflow the viewport instead. */}
+    {moreOpen && <div className="browser-panel__tools" role="group" aria-label={t("browser.more")}>
+      <button type="button" className="browser-panel__icon" title={t("browser.find")} aria-label={t("browser.find")} onClick={() => setToolRow("find")}><Search size={14} /></button>
+      <button type="button" className="browser-panel__icon" title={t("browser.zoomOut")} aria-label={t("browser.zoomOut")} onClick={() => zoom(-1)}><ZoomOut size={14} /></button>
+      <button type="button" className="browser-panel__zoom" title={t("browser.resetZoom")} aria-label={t("browser.resetZoom")} onClick={() => void command("zoom", "1")}>{Math.round((active?.zoom || 1) * 100)}%</button>
+      <button type="button" className="browser-panel__icon" title={t("browser.zoomIn")} aria-label={t("browser.zoomIn")} onClick={() => zoom(1)}><ZoomIn size={14} /></button>
+      <button type="button" className="browser-panel__icon" title={t("browser.openExternal")} aria-label={t("browser.openExternal")} onClick={() => { setToolRow(null); openExternal(); }}><ExternalLink size={14} /></button>
+      <button type="button" className="browser-panel__icon" title={t("browser.clearData")} aria-label={t("browser.clearData")} onClick={() => { setToolRow(null); setPendingAction({ kind: "clear" }); }}><Trash2 size={14} /></button>
+    </div>}
+    {findOpen && <form className="browser-panel__find" onSubmit={(e) => { e.preventDefault(); void command("find", findText); }}><input autoFocus aria-label={t("browser.find")} value={findText} onChange={(e) => setFindText(e.target.value)} placeholder={t("browser.find")} /><button type="submit">{t("browser.findNext")}</button><button type="button" aria-label={t("browser.closeFind")} onClick={() => { setToolRow(null); moreRef.current?.focus(); }}><X size={14} /></button></form>}
     {state.approval && <div className="browser-panel__approval" role="alert"><div><strong>{t("browser.approvalTitle", { origin: state.approval.origin })}</strong><p>{state.approval.reason}</p></div><button type="button" onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: true })}><Check size={14} />{t("browser.allow")}</button><button type="button" onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: false })}>{t("browser.deny")}</button></div>}
     {pendingAction && <div className="browser-panel__approval" role="alertdialog" aria-modal="true"><div><strong>{pendingAction.kind === "clear" ? t("browser.clearConfirm") : t("browser.openExternalConfirm", { url: pendingAction.url })}</strong></div><button type="button" onClick={confirmAction}>{t("common.confirm")}</button><button type="button" onClick={() => setPendingAction(null)}>{t("common.cancel")}</button></div>}
     {(error || state.error || active?.error) && <div className="browser-panel__error" role="alert">{error || active?.error || state.error}</div>}

@@ -1,5 +1,6 @@
 import { historyMessagesToItems, initialState, reducer, type Item } from "../lib/useController";
 import { activityIndicatorPhase, buildTimelineSegments, timelineKinds } from "../lib/transcriptTimeline";
+import { activitySummary } from "../lib/activitySummary";
 import { readFileSync } from "node:fs";
 import { readinessNoticeText } from "../lib/readinessNotice";
 import { en } from "../locales/en";
@@ -414,7 +415,8 @@ equal("question rail does not scroll the transcript via scrollIntoView", transcr
 equal("older history auto-pages without forced collapsed cards", transcriptSource.includes("el.scrollTop < 320) loadEarlier()") && !transcriptSource.includes("<WarmTurnCard"), true);
 equal("question marker mouse events do not bubble into the rail", transcriptSource.includes("e.stopPropagation();"), true);
 equal("activity phase changes wait for the old single ring to fade out", transcriptSource.includes("}, 140);") && transcriptSource.includes("}, 160);"), true);
-equal("activity mark renders exactly one phase-keyed spinner element", transcriptSource.includes('<span key={visual.phase} className={`process-activity-spinner process-activity-spinner--${visual.phase}`} />'), true);
+equal("activity mark renders exactly one phase-keyed spinner element", transcriptSource.match(/<span key=\{visual\.phase\} className=\{`process-activity-spinner /g)?.length, 1);
+equal("activity mark has a separate accessible label", transcriptSource.includes('className="process-activity-label" role="status"'), true);
 equal("activity ring never flips animation direction in place", transcriptCss.includes("animation-direction"), false);
 equal("clockwise and counterclockwise rings use separate generated gradients", transcriptCss.includes("process-activity-spin-clockwise") && transcriptCss.includes("process-activity-spin-counterclockwise"), true);
 equal("completed turn header is light, bordered, and rounded", transcriptSource.includes("turnStatsHeaderStyle") && transcriptSource.includes("borderRadius: 6"), true);
@@ -424,6 +426,11 @@ equal("standalone stats render without a faux expand control", Boolean(standalon
 
 for (const dictionary of [en, zh]) {
   const translate = (key: keyof typeof en) => dictionary[key];
+  const command: Item = { kind:"tool", id:"shell", name:"bash", readOnly:false, args:"redacted", status:"running" };
+  equal("command label is localized without arguments", activitySummary(translate, [command], false), dictionary["activity.command"]);
+  equal("new question drops older activity", activitySummary(translate, [command, chronology[0]], false), dictionary["process.compact.thinking"]);
+  equal("streaming answer supersedes finished tools", activitySummary(translate, [{...command,status:"done"}], true), dictionary["process.compact.answering"]);
+  equal("unknown tool names never leak", activitySummary(translate, [{...command,name:"private"}], false), dictionary["process.compact.tool"]);
   equal("pending checklist notice uses the selected language", readinessNoticeText(en["notice.readinessPending"], translate), dictionary["notice.readinessPending"]);
   equal("actual failed action remains an explicit warning", readinessNoticeText(en["notice.readinessFailed"], translate), dictionary["notice.readinessFailed"]);
   equal("older diagnostic renders without exposing its raw task list", readinessNoticeText("final-answer readiness found a new failed action after targeted verification: synthetic task: pending", translate), dictionary["notice.readinessLegacyStopped"]);

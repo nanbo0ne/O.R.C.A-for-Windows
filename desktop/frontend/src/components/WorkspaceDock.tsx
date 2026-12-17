@@ -63,9 +63,15 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
     const strip = stripRef.current;
     const selected = strip?.querySelector<HTMLElement>(".is-selected");
     if (!strip || !selected || !visible) return;
-    const box = strip.getBoundingClientRect(), tab = selected.getBoundingClientRect();
-    if (tab.left < box.left) strip.scrollLeft += tab.left - box.left;
-    if (tab.right > box.right) strip.scrollLeft += tab.right - box.right;
+    const reveal = () => {
+      const box = strip.getBoundingClientRect(), tab = selected.getBoundingClientRect();
+      if (tab.left < box.left) strip.scrollLeft += tab.left - box.left;
+      if (tab.right > box.right) strip.scrollLeft += tab.right - box.right;
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
   }, [mode, browser?.activeTabId, pages.length, openTools.length, visible]);
 
   const visit = async (op: "new" | "select" | "close", id?: string, url?: string) => {

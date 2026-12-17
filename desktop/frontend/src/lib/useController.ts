@@ -52,7 +52,7 @@ type ItemLifecycle = {
 };
 
 export type Item = ItemLifecycle & (
-  | { kind: "user"; id: string; text: string; failed?: boolean }
+  | { kind: "user"; id: string; text: string; failed?: boolean; sentLocally?: boolean }
   | { kind: "assistant"; id: string; text: string; reasoning: string; streaming: boolean }
   | { kind: "steer"; id: string; text: string; optimistic?: boolean }
   | { kind: "phase"; id: string; text: string }
@@ -767,7 +767,7 @@ export function reducer(s: State, a: Action): State {
       return {
         ...s,
         seq: seq + 1,
-        items: [...s.items, { kind: "user", id: `u${seq}`, text: a.text }],
+        items: [...s.items, { kind: "user", id: `u${seq}`, text: a.text, sentLocally: true }],
         running: true,
         turnStartAt: Date.now(),
         turnProcessStartAt: 0,

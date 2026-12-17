@@ -73,9 +73,19 @@ const path = require('node:path');
       qa.check(report, painted(computed.toolbar.borderBottom) && painted(computed.address.background) && painted(computed.address.border) && painted(computed.download.border), 'Browser toolbar, address field and transfer card have visible computed borders/surfaces', { style, computed });
       await qa.screenshot(page, report, output, `${style}-1366.png`);
 
+      const more = page.getByRole('button', { name: 'More page actions' });
+      await more.click();
+      await page.locator('.browser-panel__tools').waitFor();
+      qa.check(report, await page.locator('.browser-panel[data-native-visible=true]').count() === 1, 'Page actions do not blank the viewport', {style});
       await page.getByRole('button', { name: 'Zoom in' }).click();
       await page.waitForFunction(() => window.__browserFixture.calls.some(c => c.op === 'zoom'));
       qa.check(report, await page.evaluate(() => window.__browserFixture.calls.find(c => c.op === 'zoom').value) === '1.1', 'Zoom sends a numeric factor', { style });
+      await page.keyboard.press('Control+F');
+      await page.locator('.browser-panel__find').waitFor();
+      qa.check(report, !await page.locator('.browser-panel__tools').isVisible(), 'Find replaces additional tools instead of stacking', {style});
+      await page.keyboard.press('Escape');
+      await page.locator('.browser-panel__find').waitFor({state:'hidden'});
+      qa.check(report, await more.evaluate(button=>button===document.activeElement), 'Escape returns focus to page actions', {style});
       await page.keyboard.press('Control+T');
       await page.waitForFunction(() => window.__browserFixture.calls.some(c => c.op === 'new'));
       await page.getByRole('button', { name: 'Deny download' }).click();
@@ -94,6 +104,7 @@ const path = require('node:path');
       await page.waitForTimeout(100);
       qa.check(report, await page.evaluate(() => window.__browserFixture.viewports.at(-1)?.visible === false), 'Native view hides while the Wails upload dialog is open', { style, lastViewport: await page.evaluate(() => window.__browserFixture.viewports.at(-1)) });
       await page.waitForFunction(() => window.__browserFixture.calls.some(c => c.op === 'upload-approve' && c.value === 'upload-fixture' && c.tabId === 'fixture-tab'));
+      await more.click();
       await page.locator('.browser-panel [aria-label="Clear browser data"]').click();
       await page.getByRole('alertdialog').waitFor();
       await page.waitForFunction(() => window.__browserFixture.viewports.at(-1)?.visible === false);
@@ -155,7 +166,12 @@ const path = require('node:path');
         const rect = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom }; };
         const activeTab = document.querySelector('.dock-tabs [role="tab"][aria-selected="true"]');
         const activeStyle = activeTab ? getComputedStyle(activeTab.parentElement) : null;
+        const appMenu = document.querySelector('.modern-chrome__menu-row');
+        const drag = document.querySelector('.modern-chrome__drag');
+        const full = !!document.querySelector('.layout--workspace-maximized');
         return {
+          full, dragWidth: drag?.getBoundingClientRect().width,
+          menuBottom: appMenu?.getBoundingClientRect().bottom, tabTop: rect('.dock-header').y,
           panel: rect('.browser-panel'), viewport: rect('.browser-panel__viewport'), dock: rect('.workbench-dock__body'),
           overflow: document.documentElement.scrollWidth - innerWidth,
           nativeVisible: document.querySelector('.browser-panel')?.getAttribute('data-native-visible') === 'true',
@@ -170,6 +186,12 @@ const path = require('node:path');
       qa.check(report, geometry.lastViewport?.visible === true && geometry.lastViewport.width > 100 && geometry.lastViewport.height > 100, 'Native viewport receives the measured visible geometry', { style, language, width, geometry });
       qa.check(report, Boolean(geometry.activeBackground && geometry.activeBackground !== 'rgba(0, 0, 0, 0)'), 'Selected tab has a resolved subtle background', { style, language, width, geometry });
       qa.check(report, openerHitTest.reachable, 'Browser entry button center remains reachable above overlays', { style, language, width, openerHitTest });
+      if (style === 'modern') {
+        qa.check(report, Math.abs(geometry.menuBottom - geometry.tabTop) <= 1 && geometry.dragWidth > 24,
+          'Tabs sit under the app menu with reachable drag space', {language, width, geometry});
+        qa.check(report, await page.locator('.modern-chrome__workspace-actions button:visible').count() === (geometry.full ? 0 : 2),
+          'No repeated browser, model or collapse actions', {language,width});
+      }
       report.cases.push({ style, language, width, geometry });
       await qa.screenshot(page, report, output, `${style}-${language}-${width}.png`);
       await context.close();

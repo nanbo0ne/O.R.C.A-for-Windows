@@ -2428,12 +2428,25 @@ a[href] {
 }
 .process-activity-mark {
   --activity-spinner-color: var(--accent);
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 18px;
-  margin: 3px 0 8px 18px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 20px;
+  margin: 3px 14px 8px 18px;
   opacity: 0.92;
+}
+.process-activity-label {
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: 13px;
+  line-height: 20px;
+}
+.process-activity-label > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .process-activity-mark--entering { animation: process-activity-fade-in 160ms ease-out both; }
 .process-activity-mark--steady { opacity: 0.92; }
@@ -2460,6 +2473,7 @@ a[href] {
   transition: none !important;
 }
 .process-activity-spinner {
+  flex: none;
   width: 15px;
   height: 15px;
   border-radius: 50%;

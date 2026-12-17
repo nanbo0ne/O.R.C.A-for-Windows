@@ -4,7 +4,21 @@ const qa = require('./transcript-layout.browser.cjs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-function sessionFixture(mock) {
+async function sessionFixture(mock) {
+  await mock.SetToolApprovalMode('yolo');
+  const listTabs = mock.ListTabs.bind(mock);
+  let runningTab, turnId;
+  mock.ListTabs = async () => (await listTabs()).map(tab => tab.id === runningTab ? {...tab, running:true} : tab);
+  mock.TurnStatusForTab = async id => ({running:id === runningTab, turnId});
+  mock.SubmitDisplayToTab = mock.SubmitToTab = async id => {
+    runningTab = id;
+    turnId = turnId ? 'end-qa' : 'progress-qa';
+  };
+  const relay = window.__browserRegression.emit;
+  window.__browserRegression.emit = event => {
+    if (event.kind === 'turn_done') runningTab = undefined;
+    relay(event);
+  };
   const f = window.__sessionFixture = {
     levels: ['auto', 'none', 'low', 'high', 'xhigh'], defaultLevel: 'xhigh',
     displayName: 'Qwen4-35B-A3B-uncensored-Q5_K_M-engram_Q8',
@@ -67,6 +81,88 @@ async function fits(report, label, locator) {
     bounds.y + bounds.h <= bounds.vh + 1 && bounds.w > 0 && bounds.overflow <= 1, label, bounds);
 }
 
+async function checkRail(page, report, label) {
+  const row = await page.locator('.session-rail').evaluate(rail => {
+    const box = rail.getBoundingClientRect();
+    const controls = [...rail.querySelectorAll('.session-rail__pill, .session-rail__danger')];
+    const rects = controls.map(el => el.getBoundingClientRect());
+    return {
+      width: box.width, height: box.height, fit: rail.dataset.fit,
+      text: rail.innerText, count: rects.length,
+      aligned: rects.every(r => r.width > 0 && Math.abs(r.top + r.height/2 - box.top - box.height/2) < 1),
+      fits: rects.every((r,i) => r.left >= box.left-1 && r.right <= box.right+1 && (!i || r.left >= rects[i-1].right)),
+      overflow: rail.scrollWidth - rail.clientWidth,
+    };
+  });
+  qa.check(report, row.count === 4 && row.aligned && row.fits && row.overflow < 2 && row.height <= 30, label + ' one aligned row with full access warning', row);
+  return row;
+}
+
+async function liveActivity(page, report, capture, language) {
+  const zh = language === 'zh';
+  const label = page.locator('.process-activity-label');
+  const emit = (...events) => qa.events(page, events.map(e => ({turnId: 'progress-qa', ...e})));
+  const dispatch = (id, name) => ({kind:'tool_dispatch', tool:{id, name, args:'{"command":"private-fixture"}'}});
+  const finish = (id, err = '') => ({kind:'tool_result', tool:{id, output:'private-result', err}});
+  const summary = async (expected) => {
+    await label.filter({hasText:expected}).waitFor();
+    const text = await label.innerText();
+    qa.check(report, !text.includes('private-') && await label.count() === 1,
+      language + ' single safe activity: ' + expected, {text});
+  };
+  await page.evaluate(() => {
+    window.__sentAnimations = [];
+    document.addEventListener('animationstart', e => {
+      if (e.animationName === 'message-send') window.__sentAnimations.push(e.target.innerText);
+    });
+  });
+  const send = async text => {
+    await page.locator('.composer__input').fill(text);
+    await page.locator('.composer__btn--send').click();
+    await qa.settle(page);
+  };
+  const message = zh ? '读取这份报告，再检查一下数据。' : 'Read the report and check the data.';
+  await send(message);
+  await summary(zh ? '正在思考' : 'Thinking');
+  await emit({kind:'turn_started'}, dispatch('read','read_file'));
+  await summary(zh ? '正在读取文件' : 'Reading a file');
+  await emit(finish('read'), dispatch('shell','bash'));
+  await summary(zh ? '已读取文件，正在运行命令' : 'File read · Running a command');
+  await qa.settle(page);
+  await checkRail(page,report,language+' live command');
+  const dots = () => label.locator('.process-activity-dots').evaluate(el=>getComputedStyle(el,'::after').animationName);
+  qa.check(report, await dots() === 'activity-dots', language+' visible waiting feedback');
+  const head = page.locator('.timeline-process-group:has(.process-activity-label) .timeline-process-group__head');
+  if (await head.getAttribute('aria-expanded') === 'true') await head.click();
+  await page.mouse.move(360,200);
+  await qa.settle(page);
+  await summary(zh ? '正在运行命令' : 'Running a command');
+  await capture('command');
+  await emit(finish('shell','private-error'));
+  await summary(zh ? '工具执行出错' : 'Tool failed');
+  await emit({kind:'retrying', retryAttempt:1, retryMax:3});
+  await summary('1/3');
+  await emit(dispatch('web','browser_task'));
+  await summary(zh ? '正在浏览网页' : 'Browsing the web');
+  await emit(finish('web'), {kind:'reasoning', reasoning:'private-reasoning'});
+  await summary(zh ? '已收到浏览器结果，正在思考下一步' : 'Browser returned · Considering the next step');
+  await emit({kind:'text',text:zh?'已检查报告。':'Report checked.'});
+  await summary(zh ? '正在整理回答' : 'Preparing the answer');
+  await emit({kind:'message',messageId:'final-qa',text:zh?'已检查报告。':'Report checked.'},
+    {kind:'turn_done',outcome:'success',finalMessageId:'final-qa'});
+  await label.waitFor({state:'detached'});
+  const sent = await page.evaluate(()=>window.__sentAnimations);
+  qa.check(report, sent.length === 1 && sent[0].includes(message), language+' send motion once only', {sent});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await send(zh ? '再试一次。' : 'Try again.');
+  await summary(zh ? '正在思考' : 'Thinking');
+  qa.check(report, await label.innerText() === (zh?'正在思考':'Thinking'), language+' no previous tool leaks across turns');
+  const motion = await page.evaluate(()=>[...document.querySelectorAll('.process-activity-label > span,.process-activity-spinner,[data-sent] .msg__body')].map(el=>getComputedStyle(el).animationName));
+  qa.check(report, await dots() === 'none' && motion.length >= 3 && motion.every(m=>m==='none'),language+' reduced motion', {motion});
+  await emit({kind:'turn_started', turnId:'end-qa'}, {kind:'turn_done',turnId:'end-qa',outcome:'cancelled'});
+  await label.waitFor({state:'detached'});
+}
+
 async function scenario(browser, url, report, output, style, language, width) {
   const zh = language === 'zh';
   const name = [style, language, width].join('-');
@@ -89,6 +185,17 @@ async function scenario(browser, url, report, output, style, language, width) {
     if (await page.locator('.workbench-dock').isVisible()) await closePanel();
     await qa.settle(page);
     await fits(report, name + ' footer', page.locator('.session-rail'));
+    await checkRail(page, report, name);
+    if (width === 1366) {
+      for (const w of [660, 530, 410, 340, 260, 188]) {
+        await page.locator('.session-rail').evaluate((el, w) => el.style.setProperty('max-width', w + 'px', 'important'), w);
+        await qa.settle(page);
+        const row = await checkRail(page, report, name + ' constrained ' + w);
+        if (w >= 410) qa.check(report, row.text.includes('17.66') && row.text.includes('0.02'), name + ' compact amounts ' + w, row);
+      }
+      await page.locator('.session-rail').evaluate(el => el.style.removeProperty('max-width'));
+      await qa.settle(page);
+    }
     await fits(report, name + ' composer selector', trigger);
     qa.check(report, (await wallet.innerText()).includes('0.02'), name + ' two decimal spend');
     await trigger.click();
@@ -160,6 +267,29 @@ async function scenario(browser, url, report, output, style, language, width) {
     await page.locator('.dock-tab.is-selected').filter({hasText:'User tab'}).waitFor();
     await qa.settle(page);
     qa.check(report, await page.locator('.dock-tabs [role=tab]').count() === 2, name + ' chat plus user browser tab');
+    const geometry = await page.evaluate(() => {
+      const box = selector => document.querySelector(selector)?.getBoundingClientRect();
+      const title = box('.modern-chrome__workspace-row'), dock = box('.dock-header');
+      const toolbar = box('.browser-panel__toolbar');
+      return { split: !!document.querySelector('.layout--workspace-open'), toolbarHeight: toolbar.height,
+        titleAligned: title && Math.abs(title.top-dock.top)<1 && Math.abs(title.bottom-dock.bottom)<1 && title.right<=dock.left+1 };
+    });
+    qa.check(report, geometry.toolbarHeight <= 46, name + ' navigation stays in one row', geometry);
+    if (geometry.split) {
+      if (style === 'modern') qa.check(report, geometry.titleAligned, name + ' titles share one row', geometry);
+      await checkRail(page, report, name + ' split');
+      if (zh) await capture('split');
+      if (style === 'modern' && width === 1366) {
+        await page.evaluate(()=>Object.assign(window.__sessionFixture.page,{taskState:'running', controlledTabId:'user'}));
+        await page.locator('.browser-panel__task').waitFor();
+        const nav = page.locator('.browser-panel__toolbar');
+        await fits(report, name+' browser task controls', nav);
+        qa.check(report, (await nav.boundingBox()).height<=46 && await nav.locator('.browser-panel__task button').count()===2,
+          name+' stop and takeover stay inline');
+        await page.evaluate(()=>Object.assign(window.__sessionFixture.page,{taskState:'idle', controlledTabId:''}));
+        await page.locator('.browser-panel__task').waitFor({state:'detached'});
+      }
+    }
     await closePanel();
     await page.locator('[data-browser-state=background]').waitFor();
     await globe.click();
@@ -179,6 +309,7 @@ async function scenario(browser, url, report, output, style, language, width) {
       await page.evaluate(()=>{window.__sessionFixture.conflict=true;});
       await wallet.click();
       await wallet.filter({hasText: '本对话已结算'}).waitFor();
+      await checkRail(page, report, name+' partial receipt');
       await page.keyboard.press('Escape');
       await page.locator('.session-rail__popover').waitFor({state:'hidden'});
       await page.evaluate(()=>{Object.assign(window.__sessionFixture,{receipts:0,conflict:false,untracked:true});});
@@ -193,12 +324,14 @@ async function scenario(browser, url, report, output, style, language, width) {
       await popup.waitFor();
       await wallet.filter({hasText:'结算中'}).waitFor();
       await qa.settle(page);
+      await checkRail(page, report, name+' pending');
       qa.check(report, !(await wallet.innerText()).includes('¥0.00'), name + ' unsettled charge is not zero');
       await page.keyboard.press('Escape');
       await page.reload();
       await wallet.waitFor();
       qa.check(report, (await page.locator('.session-rail__pill--tokens').innerText()).includes('189'), name + ' reload receives lifetime usage');
     }
+    if (style === 'modern' && width === 1366) await liveActivity(page,report,capture,language);
     report.cases.push(name);
   } catch (error) {
     await capture('failure');
