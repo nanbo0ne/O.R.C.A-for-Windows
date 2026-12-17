@@ -86,6 +86,7 @@ type Viewport struct {
 }
 
 type Observation struct {
+	OwnedTabIDs       []string  `json:"ownedTabIds,omitempty"`
 	TabID             string    `json:"tabId"`
 	URL               string    `json:"url"`
 	Title             string    `json:"title"`
@@ -132,16 +133,22 @@ type SelectOption struct {
 }
 
 type Action struct {
-	Kind       string  `json:"kind"`
-	ElementID  string  `json:"elementId"`
-	Text       string  `json:"text"`
-	Key        string  `json:"key"`
-	URL        string  `json:"url"`
-	X          float64 `json:"x"`
-	Y          float64 `json:"y"`
-	DeltaY     float64 `json:"deltaY"`
-	Generation uint64  `json:"generation"`
-	DocumentID string  `json:"documentId"`
+	TabID       string  `json:"tabId,omitempty"`
+	Width       int     `json:"width,omitempty"`
+	Height      int     `json:"height,omitempty"`
+	ToX         float64 `json:"toX,omitempty"`
+	ToY         float64 `json:"toY,omitempty"`
+	ToElementID string  `json:"toElementId,omitempty"`
+	Kind        string  `json:"kind"`
+	ElementID   string  `json:"elementId"`
+	Text        string  `json:"text"`
+	Key         string  `json:"key"`
+	URL         string  `json:"url"`
+	X           float64 `json:"x"`
+	Y           float64 `json:"y"`
+	DeltaY      float64 `json:"deltaY"`
+	Generation  uint64  `json:"generation"`
+	DocumentID  string  `json:"documentId"`
 }
 
 // NavigationGuard is called synchronously before any top-level navigation,

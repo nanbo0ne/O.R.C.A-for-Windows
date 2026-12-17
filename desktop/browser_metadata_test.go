@@ -259,6 +259,58 @@ func TestBrowserDownloadApprovalOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestBrowserDownloadApprovalDoesNotInvalidateDocument(t *testing.T) {
+	for _, status := range []string{"completed", "denied", "interrupted", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			s, b, id := browserFixture(t)
+			d := browserhost.Download{ID: "old", TabID: id, Status: "pending", RequiresApproval: true}
+			notify := func() { s.onEvent(browserhost.Event{TabID: id, Kind: "download", Download: &d}) }
+			notify()
+			task, end, err := s.beginTask(computerParentTestContext(t), "owner", "outer", id, "fake/model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer end(nil)
+			if n, err := s.awaitTaskDownloads(task); n != 0 || err != nil {
+				t.Fatalf("unrelated transfer affected task: %d %v", n, err)
+			}
+			d.ID = "new"
+			notify()
+			o, err := s.observeFresh(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.command = func(_, op, _ string) (string, error) {
+				if op == "state" {
+					t.Error("unnecessary document refresh during transfer")
+				}
+				if op == "download-approve" {
+					d.Status = status
+					d.RequiresApproval = false
+					notify()
+				}
+				return "", nil
+			}
+			arg, _ := json.Marshal(map[string]string{"id": d.ID, "path": filepath.Join(t.TempDir(), "result.txt")})
+			state := s.command(task.ctx, "owner", BrowserCommand{Op: "download-approve", TabID: id, Value: string(arg)})
+			if state.Error != "" {
+				t.Fatal(state.Error)
+			}
+			if err := s.current(task, o); err != nil {
+				t.Fatalf("download approval invalidated the page: %v", err)
+			}
+			n, err := s.awaitTaskDownloads(task)
+			if status == "completed" && (n != 1 || err != nil) || status != "completed" && (n != 0 || err == nil) {
+				t.Fatalf("unexpected result: %d %v", n, err)
+			}
+			s.onEvent(browserhost.Event{Kind: "navigation", TabID: id, URL: "https://example.test/next"})
+			if !errors.Is(s.current(task, o), browserhost.ErrStaleObservation) {
+				t.Fatal("real navigation must invalidate observation")
+			}
+		})
+	}
+}
+
 func TestBrowserCanvasDetectionAndCoordinateMapping(t *testing.T) {
 	o := browserObserved{Observation: browserhost.Observation{TabID: "t", DocumentID: "d", Generation: 1, Text: "Canvas UI", Elements: []browserhost.Element{{ID: "canvas", Role: "canvas"}}, Screenshot: []byte("validated by observationForModel"), ViewportWidth: 640, ViewportHeight: 480, ScreenshotWidth: 1280, ScreenshotHeight: 960}}
 	if !browserNeedsVision(o.Observation) {

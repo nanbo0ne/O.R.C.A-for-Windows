@@ -39,6 +39,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/promptprofile"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/sandbox"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/skill"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
@@ -66,7 +67,7 @@ type Options struct {
 	// OpenAI-compatible server (llama.cpp reports meta.n_ctx) fills the
 	// context gauge without the user refreshing the model list first.
 	ProbeMissingContext bool
-	Sink       event.Sink
+	Sink                event.Sink
 	// EffortOverride is a session-local reasoning effort override. Nil means use
 	// the resolved provider config; a non-nil empty string means provider default.
 	EffortOverride *string
@@ -261,7 +262,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		return nil, err
 	}
 
-	execProv, err := NewProviderWithProxy(entry, proxySpec)
+	execProv, err := newProviderWithEffort(entry, proxySpec, opts.EffortOverride != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -859,12 +860,19 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		ProjectChecks:                projectChecks,
 		RequirePostWriteVerification: codingMode,
 		ContextWindow:                entry.ContextWindow,
-		SoftCompactRatio:             cfg.Agent.SoftCompactRatio,
-		CompactRatio:                 cfg.Agent.CompactRatio,
-		CompactForceRatio:            cfg.Agent.CompactForceRatio,
-		ArchiveDir:                   config.ArchiveDir(),
-		PauseWait:                    opts.PauseWait,
-		ImageLoader:                  mainImageLoader,
+		RuntimeContext: func() agent.RuntimeContext {
+			if entry.Kind != "openai" || entry.Model != "lens-main" {
+				return agent.RuntimeContext{}
+			}
+			live := openai.LiveReasoning(entry.Name, entry.BaseURL, entry.APIKey(), entry.Model)
+			return agent.RuntimeContext{ContextWindow: live.ContextWindow, Generation: live.Generation}
+		},
+		SoftCompactRatio:  cfg.Agent.SoftCompactRatio,
+		CompactRatio:      cfg.Agent.CompactRatio,
+		CompactForceRatio: cfg.Agent.CompactForceRatio,
+		ArchiveDir:        config.ArchiveDir(),
+		PauseWait:         opts.PauseWait,
+		ImageLoader:       mainImageLoader,
 	}, sink)
 
 	// Custom slash commands (.orca/commands + user dir). Best-effort: a malformed
@@ -1271,6 +1279,29 @@ func NewProvider(e *config.ProviderEntry) (provider.Provider, error) {
 // NewProviderWithProxy builds a provider.Provider with the configured ordinary
 // network proxy settings.
 func NewProviderWithProxy(e *config.ProviderEntry, proxy netclient.ProxySpec) (provider.Provider, error) {
+	return newProviderWithEffort(e, proxy, false)
+}
+
+func newProviderWithEffort(e *config.ProviderEntry, proxy netclient.ProxySpec, manualSelection bool) (provider.Provider, error) {
+	// Unknown capabilities are a choice offered by the session picker, not
+	// permission to send an undeclared level from an old config or subagent.
+	resolved, source := config.CatalogEffortEntry(e)
+	selection := resolved.Effort
+	if source == "manual" && e.Model == "lens-main" && manualSelection && e.Effort == "none" {
+		// Keep the explicit off preference while the initial catalog is in
+		// flight. buildRequest only sends it after this slot declares "none".
+		selection = "none"
+	}
+	if source == "manual" && !manualSelection {
+		if e.Model == "lens-main" {
+			// A saved provider setting is not a manual choice for a new slot.
+			selection = ""
+		} else {
+			source = ""
+		}
+	} else {
+		e = resolved
+	}
 	return provider.New(e.Kind, provider.Config{
 		Name:    e.Name,
 		BaseURL: e.BaseURL,
@@ -1283,7 +1314,8 @@ func NewProviderWithProxy(e *config.ProviderEntry, proxy netclient.ProxySpec) (p
 			"api_key_env":        e.APIKeyEnv,
 			"thinking":           e.Thinking,
 			"effort":             config.EffectiveEffort(e),
-			"effort_selection":   e.Effort,
+			"effort_selection":   selection,
+			"catalog_effort":     source != "",
 			"supported_efforts":  e.SupportedEfforts,
 			"reasoning_protocol": config.ReasoningProtocolForEntry(e),
 			"proxy_spec":         proxy,

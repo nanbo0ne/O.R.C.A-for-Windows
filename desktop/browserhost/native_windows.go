@@ -62,6 +62,8 @@ type nativeTab struct {
 	document      string
 	zoom          float64
 	loading       bool
+	navigationID  uint64
+	presentation  uint64
 	closed        bool
 	closeErr      error
 	width, height float64
@@ -335,6 +337,7 @@ func (h *Host) Create(ctx context.Context, profile, id, address string) error {
 						return
 					}
 					h.tabs[id] = tab
+					_ = tab.controller.PutBounds(wv.RECT{Right: 640, Bottom: 480})
 					_ = raw(unsafe.Pointer(tab.controller), tab.controller.Vtbl.PutIsVisible, 0)
 					if address != "" {
 						e = tab.view.Navigate(address)
@@ -431,7 +434,15 @@ func (h *Host) Navigate(ctx context.Context, id, address string) error {
 		if !h.allowed(id, address) {
 			return errors.New("browser origin approval required")
 		}
-		return t.view.Navigate(address)
+		// Close the pre-NavigationStarting observation window as well.
+		t.world = 0
+		t.generation++
+		t.loading = true
+		if err := t.view.Navigate(address); err != nil {
+			t.loading = false
+			return err
+		}
+		return nil
 	})
 }
 func (h *Host) tab(id string) (*nativeTab, error) {
@@ -451,6 +462,7 @@ func (h *Host) Present(ctx context.Context, v Viewport) error {
 			if t.closed || t.controller == nil {
 				continue
 			}
+			t.presentation++
 			show := v.Visible && id == v.TabID && v.Width > 0 && v.Height > 0
 			if show {
 				if err := h.eventSafety.check(t); err != nil {
@@ -471,6 +483,9 @@ func (h *Host) Present(ctx context.Context, v Viewport) error {
 				return errors.New("invalid browser scale")
 			}
 			win.SetWindowPos(t.hwnd, win.HWND_TOP, int32(math.Round(v.X*s)), int32(math.Round(v.Y*s)), int32(math.Round(v.Width*s)), int32(math.Round(v.Height*s)), win.SWP_NOACTIVATE|win.SWP_SHOWWINDOW)
+			if t.width != v.Width || t.height != v.Height {
+				t.generation++
+			}
 			t.width = v.Width
 			t.height = v.Height
 			_ = t.controller.PutBounds(wv.RECT{Right: int32(math.Round(v.Width * s)), Bottom: int32(math.Round(v.Height * s))})
@@ -510,6 +525,7 @@ func (h *Host) configure(t *nativeTab) error {
 			return 0
 		}
 		t.generation++
+		_ = raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&t.navigationID)))
 		t.document = t.id + "-" + strconv.FormatUint(t.generation, 10)
 		t.world = 0
 		t.loading = true
@@ -519,9 +535,18 @@ func (h *Host) configure(t *nativeTab) error {
 		return err
 	}
 	if err := register(t.view.Vtbl.AddNavigationCompleted, func(sender, arg uintptr) uintptr {
+		a := (*wv.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(arg))
+		var navigationID uint64
+		if a != nil {
+			_ = raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&navigationID)))
+		}
+		if navigationID != t.navigationID {
+			return 0
+		}
+		t.world = 0
+		t.generation++
 		t.loading = false
 		e := h.tabEvent(t, "loaded")
-		a := (*wv.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(arg))
 		if a != nil && !readBool(unsafe.Pointer(a), a.Vtbl.GetIsSuccess) {
 			var status int32
 			_ = raw(unsafe.Pointer(a), a.Vtbl.GetWebErrorStatus, uintptr(unsafe.Pointer(&status)))
@@ -532,6 +557,14 @@ func (h *Host) configure(t *nativeTab) error {
 			}
 		}
 		h.event(e)
+		return 0
+	}); err != nil {
+		return err
+	}
+	if err := register(t.view.Vtbl.AddContentLoading, func(sender, arg uintptr) uintptr {
+		// A world made between NavigationStarting and commit belongs to the old document.
+		t.world = 0
+		t.generation++
 		return 0
 	}); err != nil {
 		return err
@@ -646,7 +679,7 @@ func (h *Host) cdp(ctx context.Context, id, method string, params any) (json.Raw
 				return 0
 			}
 			if int32(hr) < 0 {
-				done <- reply{err: fmt.Errorf("browser operation failed: 0x%x", hr)}
+				done <- reply{err: fmt.Errorf("browser operation %s failed: 0x%08x", method, uint32(hr))}
 			} else {
 				done <- reply{body: json.RawMessage(windows.UTF16PtrToString((*uint16)(unsafe.Pointer(result))))}
 			}
@@ -695,6 +728,9 @@ func (h *Host) evaluate(ctx context.Context, id, expression string) (json.RawMes
 }
 
 func (h *Host) Command(ctx context.Context, id, op, value string) (string, error) {
+	if op == "viewport-restore" {
+		return "", h.setPageViewport(ctx, id, 0, 0)
+	}
 	if strings.HasPrefix(op, "upload-") {
 		return h.uploadCommand(ctx, id, op, value)
 	}
@@ -748,11 +784,13 @@ func (h *Host) Command(ctx context.Context, id, op, value string) (string, error
 
 func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 	var o Observation
-	var visible bool
 	err := h.call(ctx, func() error {
 		t, e := h.tab(id)
 		if e != nil {
 			return e
+		}
+		if t.loading {
+			return ErrStaleObservation
 		}
 		t.generation++
 		o.TabID = id
@@ -760,14 +798,26 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 		o.Generation = t.generation
 		o.URL = readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource)
 		o.Title = readString(unsafe.Pointer(t.view), t.view.Vtbl.GetDocumentTitle)
-		visible = readBool(unsafe.Pointer(t.controller), t.controller.Vtbl.GetIsVisible)
 		return nil
 	})
 	if err != nil {
 		return o, err
 	}
+	ctx = context.WithValue(ctx, actionFenceKey{}, actionFence{document: o.DocumentID, generation: o.Generation})
+	restore, err := h.wakeRenderer(ctx, id)
+	defer restore()
+	if err != nil {
+		return o, err
+	}
 	data, err := h.evaluate(ctx, id, observeScript)
 	if err != nil {
+		// Read-only observation can be retried, never an uncertain dispatched input.
+		_ = h.call(ctx, func() error {
+			if t, e := h.tab(id); e == nil && (t.loading || t.document != o.DocumentID || t.generation != o.Generation) {
+				err = ErrStaleObservation
+			}
+			return nil
+		})
 		return o, err
 	}
 	var snapshot struct {
@@ -794,10 +844,10 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 	o.ViewportWidth, o.ViewportHeight = snapshot.ViewportWidth, snapshot.ViewportHeight
 	o.ScrollX, o.ScrollY = snapshot.ScrollX, snapshot.ScrollY
 	o.ScrollWidth, o.ScrollHeight = snapshot.ScrollWidth, snapshot.ScrollHeight
-	if visible && o.ScreenshotBlocked == "" {
+	if o.ScreenshotBlocked == "" {
 		o.ScreenshotBlocked = h.screenshotBoundary(ctx, id)
 	}
-	if visible && o.ScreenshotBlocked == "" {
+	if o.ScreenshotBlocked == "" {
 		captureCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		// PNG: gateways that count images exactly often accept only a bounded
 		// PNG (a JPEG is rejected before the model sees it).
@@ -831,7 +881,12 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 }
 
 func (h *Host) Execute(ctx context.Context, id string, a Action) error {
-	err := h.call(ctx, func() error {
+	restore, err := h.wakeRenderer(ctx, id)
+	defer restore()
+	if err != nil {
+		return err
+	}
+	err = h.call(ctx, func() error {
 		t, e := h.tab(id)
 		if e != nil {
 			return e
@@ -883,7 +938,7 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) || x < 0 || y < 0 {
 		return errors.New("invalid browser coordinates")
 	}
-	if a.Kind == "click" || a.Kind == "type" || a.Kind == "select" || a.Kind == "scroll" {
+	if a.Kind == "click" || a.Kind == "dblclick" || a.Kind == "hover" || a.Kind == "clear" || a.Kind == "type" || a.Kind == "search" || a.Kind == "select" || a.Kind == "scroll" || a.Kind == "drag" {
 		data, e := h.evaluate(ctx, id, "({width:innerWidth,height:innerHeight})")
 		if e != nil {
 			return e
@@ -902,6 +957,18 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 		}
 	}
 	switch a.Kind {
+	case "search":
+		key, _ := json.Marshal(a.ElementID)
+		value, _ := json.Marshal(a.Text)
+		_, err = h.evaluate(ctx, id, `(()=>{const e=window.__orcaObserved?.get(`+string(key)+`);if(!(e instanceof HTMLInputElement)||!e.isConnected||e.disabled||e.readOnly||!['search','text'].includes(e.type)||/cc-|one-time-code/i.test(e.autocomplete||'')||!e.form)throw Error('search requires an enabled input form');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,`+string(value)+`);e.dispatchEvent(new Event('input',{bubbles:true}));e.form.requestSubmit();})()`)
+		return err
+	case "viewport":
+		return h.setPageViewport(ctx, id, a.Width, a.Height)
+	case "find":
+		_, err = h.Command(ctx, id, "find", a.Text)
+		return err
+	case "drag":
+		return h.drag(ctx, id, x, y, a.ToX, a.ToY, a.ToElementID)
 	case "waitfor":
 		return h.waitFor(ctx, id, a.Text, a.DeltaY)
 	case "upload":
@@ -921,8 +988,13 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 				return err
 			}
 			if a.Kind != "hover" {
-				if err = h.inputPair(ctx, id, "Input.dispatchMouseEvent", map[string]any{"x": x, "y": y, "button": "left", "clickCount": count}, "mousePressed", "mouseReleased"); err != nil {
-					return err
+				for click := 1; click <= count; click++ {
+					if err = h.inputPair(ctx, id, "Input.dispatchMouseEvent", map[string]any{"x": x, "y": y, "button": "left", "clickCount": click}, "mousePressed", "mouseReleased"); err != nil {
+						if click > 1 {
+							return uncertainBrowserInput(err)
+						}
+						return err
+					}
 				}
 			}
 		}

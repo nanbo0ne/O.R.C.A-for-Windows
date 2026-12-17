@@ -37,6 +37,7 @@ func IsModelFetchEndpointMiss(err error) bool {
 
 type ModelMetadata struct {
 	ID                     string
+	Reasoning              CatalogReasoning
 	ContextWindow          int
 	ContextWindowConfirmed bool
 	ContextReason          string
@@ -135,8 +136,29 @@ func FetchModelMetadataURL(ctx context.Context, endpoint, apiKey string) ([]Mode
 		toolUse, toolUseReason := modelBooleanCapability(m, []string{"tool_calling", "tools", "function_calling"})
 		structured, structuredReason := modelBooleanCapability(m, []string{"structured_output", "structured_outputs", "json_schema"})
 		pricing, pricingReason := modelPricingMetadata(m)
+		var reasoning CatalogReasoning
+		if raw, ok := m["reasoning"]; ok {
+			data, _ := json.Marshal(raw)
+			_ = json.Unmarshal(data, &reasoning)
+		}
+		var card CatalogCapabilities
+		if attrs, ok := m["capabilities"].(map[string]any); ok {
+			if _, declared := attrs["reasoning_status"]; declared {
+				raw, _ := json.Marshal(attrs)
+				if json.Unmarshal(raw, &card) != nil {
+					card = CatalogCapabilities{Status: "unknown"}
+				}
+			}
+		}
+		weight, _ := m["originalName"].(string)
+		if weight == "" {
+			weight, _ = m["display_name"].(string)
+		}
+		generation, _ := m["generation"].(float64)
+		reasoning = card.Resolve(reasoning, id, weight, int64(generation), contextWindow)
 		items = append(items, ModelMetadata{
-			ID: id, ContextWindow: contextWindow, ContextWindowConfirmed: contextWindow > 0, ContextReason: contextReason,
+			Reasoning: reasoning,
+			ID:        id, ContextWindow: contextWindow, ContextWindowConfirmed: contextWindow > 0, ContextReason: contextReason,
 			Vision: vision, VisionReason: visionReason, ToolUse: toolUse, ToolUseReason: toolUseReason,
 			StructuredOutput: structured, StructuredOutputReason: structuredReason, Pricing: pricing, PricingReason: pricingReason,
 		})

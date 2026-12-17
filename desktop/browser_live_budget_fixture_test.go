@@ -113,10 +113,16 @@ type browserLiveProvider struct {
 	deepseek bool
 	serial   chan struct{}
 	trace    *browserLiveTrace
+	limits   browserLiveStreamLimits
+	lens     bool
 }
 
 func (p *browserLiveProvider) Name() string { return p.inner.Name() }
+func (p *browserLiveProvider) RequiresBrowserToolChoice() bool {
+	return requiresBrowserToolChoice(p.inner)
+}
 func (p *browserLiveProvider) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	queued := time.Now()
 	p.trace.enter(browserLiveRequestPhase(req))
 	select {
 	case p.serial <- struct{}{}:
@@ -136,52 +142,10 @@ func (p *browserLiveProvider) Stream(ctx context.Context, req provider.Request) 
 	p.budget.mu.Lock()
 	p.budget.metrics.ProviderCalls++
 	p.budget.mu.Unlock()
-	streamCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	source, err := p.inner.Stream(streamCtx, req)
-	if err != nil {
-		p.trace.fail(err, false)
-		cancel()
-		<-p.serial
-		p.budget.finish(nil, p.deepseek)
-		return nil, err
+	if p.lens {
+		ctx = provider.WithoutRequestReplay(ctx)
 	}
-	out := make(chan provider.Chunk, 64)
-	go func() {
-		var usage *provider.Usage
-		defer func() { cancel(); p.budget.finish(usage, p.deepseek); <-p.serial; close(out) }()
-		for {
-			select {
-			case <-streamCtx.Done():
-				p.trace.fail(streamCtx.Err(), false)
-				return
-			case chunk, ok := <-source:
-				if !ok {
-					return
-				}
-				if chunk.Type == provider.ChunkUsage && chunk.Usage != nil {
-					// Streaming usage snapshots replace, not accumulate, within a request.
-					copy := *chunk.Usage
-					usage = &copy
-				}
-				if chunk.Type == provider.ChunkError {
-					p.trace.fail(chunk.Err, false)
-				}
-				if chunk.Type == provider.ChunkToolCall && chunk.ToolCall != nil {
-					p.trace.recordCanvasDecision(*chunk.ToolCall)
-				}
-				select {
-				case out <- chunk:
-				case <-streamCtx.Done():
-					p.trace.fail(streamCtx.Err(), false)
-					return
-				}
-				if chunk.Type == provider.ChunkDone {
-					return
-				}
-			}
-		}
-	}()
-	return out, nil
+	return p.stream(ctx, req, queued)
 }
 
 func newBrowserLiveProvider(ctx context.Context, model browserLiveModel, budget *browserLiveBudget, traces ...*browserLiveTrace) (provider.Provider, func(), error) {
@@ -193,13 +157,23 @@ func newBrowserLiveProvider(ctx context.Context, model browserLiveModel, budget 
 	if err != nil {
 		return nil, nil, errors.New("invalid explicit model endpoint")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	// Neither the synthetic local relay nor LAN model uses the user's proxy setup.
-	// Official HTTPS traffic may use explicit process proxy env, never config files.
-	if !model.deepseek {
-		transport.Proxy = nil
+	client := browserLiveHTTPClient(model.deepseek)
+	transport := client.Transport.(*http.Transport)
+	var catalog map[string]openai.CatalogReasoning
+	if model.label == "lens" {
+		if model.key != "" {
+			return nil, nil, errors.New("Lens catalog fixture requires no key")
+		}
+		trace.enter("model_catalog")
+		start := time.Now()
+		catalog, err = browserLiveLensCatalog(ctx, client, base, model.model)
+		if err != nil {
+			trace.fail(err, false)
+			transport.CloseIdleConnections()
+			return nil, nil, err
+		}
+		trace.recordCatalog(browserLiveCatalogTiming{ElapsedMS: time.Since(start).Milliseconds(), Reasoning: catalog[model.model]})
 	}
-	client := &http.Client{Transport: transport, Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	secret := browserID()
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		deny := func(code int) {
@@ -217,8 +191,9 @@ func newBrowserLiveProvider(ctx context.Context, model browserLiveModel, budget 
 			return
 		}
 		var envelope struct {
-			Model     string `json:"model"`
-			MaxTokens int    `json:"max_tokens"`
+			Model           string `json:"model"`
+			MaxTokens       int    `json:"max_tokens"`
+			ReasoningEffort string `json:"reasoning_effort"`
 		}
 		if json.Unmarshal(body, &envelope) != nil || envelope.Model != model.model || envelope.MaxTokens < 1 || envelope.MaxTokens > 2048 {
 			deny(400)
@@ -241,32 +216,62 @@ func newBrowserLiveProvider(ctx context.Context, model browserLiveModel, budget 
 		if model.key != "" {
 			upstream.Header.Set("Authorization", "Bearer "+model.key)
 		}
+		httpStart := time.Now()
+		hd := browserLiveHTTPTiming{HeadersMS: -1, FirstBodyByteMS: -1, Direct: !model.deepseek, CatalogEnabled: model.label == "lens", ReasoningEffort: browserLiveReasoningLabel(envelope.ReasoningEffort)}
+		defer func() { hd.ElapsedMS = time.Since(httpStart).Milliseconds(); trace.recordHTTP(hd) }()
 		response, err := client.Do(upstream)
+		hd.HeadersMS = time.Since(httpStart).Milliseconds()
 		if err != nil {
+			hd.Outcome = browserLiveStreamOutcome(err)
 			deny(502)
 			return
 		}
 		defer response.Body.Close()
+		hd.Status = response.StatusCode
 		// No redirect forwarding, cookies or upstream diagnostic headers.
 		if response.StatusCode >= 300 && response.StatusCode < 400 {
+			hd.Outcome = "redirect_denied"
 			deny(403)
 			return
 		}
 		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
 		w.WriteHeader(response.StatusCode)
-		_, _ = io.Copy(browserLiveFlushWriter{w}, response.Body)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, copyErr := io.Copy(browserLiveFlushWriter{w}, &browserLiveTimedBody{Reader: response.Body, start: httpStart, timing: &hd})
+		hd.Outcome = browserLiveStreamOutcome(copyErr)
 	}))
 	extra := map[string]any{"proxy_spec": netclient.ProxySpec{Mode: netclient.ModeOff}}
 	if model.deepseek {
 		extra["reasoning_protocol"] = "deepseek"
 	}
-	inner, err := openai.New(provider.Config{Name: model.label, BaseURL: relay.URL + "/v1", Model: model.model, APIKey: secret, Extra: extra})
-	closeAll := func() { relay.CloseClientConnections(); relay.Close(); transport.CloseIdleConnections() }
+	name := model.label
+	if catalog != nil {
+		name = "browser-live-lens-" + browserID()
+		// The adapter talks to an authenticated private relay. Bind declarations
+		// to THAT URL/key, not the upstream identity, or LiveReasoning rejects them.
+		openai.PublishReasoning(name, relay.URL+"/v1", secret, catalog)
+		extra["catalog_effort"] = true
+	}
+	inner, err := openai.New(provider.Config{Name: name, BaseURL: relay.URL + "/v1", Model: model.model, APIKey: secret, Extra: extra})
+	closeAll := func() {
+		relay.CloseClientConnections()
+		relay.Close()
+		transport.CloseIdleConnections()
+		if catalog != nil {
+			openai.PublishReasoning(name, relay.URL+"/v1", secret, nil)
+		}
+	}
 	if err != nil {
 		closeAll()
 		return nil, nil, errors.New("could not construct isolated provider")
 	}
-	return &browserLiveProvider{inner: inner, budget: budget, deepseek: model.deepseek, serial: make(chan struct{}, 1), trace: trace}, closeAll, nil
+	p := &browserLiveProvider{inner: inner, budget: budget, deepseek: model.deepseek, lens: model.label == "lens", serial: make(chan struct{}, 1), trace: trace}
+	if model.deepseek {
+		p.limits = browserLiveStreamLimits{firstToken: 60 * time.Second, idle: 60 * time.Second, total: 60 * time.Second}
+	}
+	return p, closeAll, nil
 }
 
 func browserLiveRequestPhase(req provider.Request) string {
@@ -278,6 +283,8 @@ func browserLiveRequestPhase(req provider.Request) string {
 			return "tool_capability_probe"
 		case "report_image":
 			return "image_capability_probe"
+		case "browser_verdict":
+			return "completion_verification"
 		case "browser_action", "browser_complete":
 			return "browser_action_decision"
 		}

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -116,17 +117,23 @@ func New(cfg provider.Config) (provider.Provider, error) {
 			model = "deepseek-flash"
 		}
 	}
+	catalogEffort, _ := cfg.Extra["catalog_effort"].(bool)
+	if catalogEffort {
+		// Auto leaves the decision with the current server generation.
+		effort, _ = cfg.Extra["effort_selection"].(string)
+	}
 	return &client{
-		name:        name,
-		apiKey:      cfg.APIKey,
-		keyEnv:      keyEnv,
-		baseURL:     baseURL,
-		model:       model,
-		deepseek:    deepseek,
-		minimax:     minimax,
-		effort:      effort,
-		http:        httpClient,
-		idleTimeout: defaultStreamIdleTimeout,
+		catalogEffort: catalogEffort,
+		name:          name,
+		apiKey:        cfg.APIKey,
+		keyEnv:        keyEnv,
+		baseURL:       baseURL,
+		model:         model,
+		deepseek:      deepseek,
+		minimax:       minimax,
+		effort:        effort,
+		http:          httpClient,
+		idleTimeout:   defaultStreamIdleTimeout,
 	}, nil
 }
 
@@ -144,6 +151,7 @@ func newHTTPClient(cfg provider.Config) (*http.Client, error) {
 }
 
 type client struct {
+	catalogEffort   bool
 	name            string
 	apiKey          string
 	keyEnv          string // api_key_env name, surfaced in auth errors
@@ -158,6 +166,12 @@ type client struct {
 }
 
 func (c *client) Name() string { return c.name }
+
+// RequiresBrowserToolChoice is opt-in: a model name alone is not a Lens capability.
+func (c *client) RequiresBrowserToolChoice() bool {
+	return c.catalogEffort && c.model == "lens-main" &&
+		LiveReasoning(c.name, c.baseURL, c.apiKey, c.model).Generation > 0
+}
 
 func normalizeReasoningProtocol(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -177,6 +191,7 @@ var bufPool = sync.Pool{
 }
 
 func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	ctx = provider.WithHTTPReceiptRequest(ctx, req)
 	ctx = monitor.WithRequest(ctx, req.RequestID, string(req.Purpose))
 	// A missing reasoning field does not establish that reasoning was lost:
 	// imported, non-thinking, and synthetic messages can legitimately omit it.
@@ -341,9 +356,16 @@ func (c *client) buildRequest(req provider.Request) chatRequest {
 		Tools:           tools,
 		Stream:          true,
 		StreamOptions:   &streamOptions{IncludeUsage: true},
-		Temperature:     req.Temperature,
 		MaxTokens:       req.MaxTokens,
 		ReasoningEffort: c.effort,
+	}
+	// Only enforce the structured contract for the browser's explicit schemas.
+	lensBrowser := req.Purpose == provider.RequestPurposeBrowser && c.RequiresBrowserToolChoice()
+	if lensBrowser && len(tools) > 0 {
+		out.ToolChoice = "required"
+	}
+	if lensBrowser || req.Temperature != 0 {
+		out.Temperature = &req.Temperature
 	}
 	switch {
 	case c.deepseek:
@@ -373,6 +395,19 @@ func (c *client) buildRequest(req provider.Request) chatRequest {
 		out.ReasoningEffort = ""
 		if c.deepseek || c.minimax {
 			out.Thinking = &thinkingMode{Type: "disabled"}
+		} else if c.catalogEffort && req.ReasoningEffortOverride == nil {
+			// Omitting this field on Lens can enable the server's default thinking.
+			spec := LiveReasoning(c.name, c.baseURL, c.apiKey, c.model)
+			if !spec.Disabled && slices.Contains(spec.Efforts, "none") {
+				out.ReasoningEffort = "none"
+			}
+		}
+	} else if c.catalogEffort && out.ReasoningEffort != "" {
+		// Existing controllers outlive model switches on a managed slot.
+		spec := LiveReasoning(c.name, c.baseURL, c.apiKey, c.model)
+		out.ReasoningEffort = spec.Canonical(out.ReasoningEffort)
+		if spec.Disabled || (out.ReasoningEffort == "none" && len(spec.Efforts) == 0) || len(spec.Efforts) > 0 && !slices.Contains(spec.Efforts, out.ReasoningEffort) {
+			out.ReasoningEffort = ""
 		}
 	}
 	return out
@@ -628,13 +663,21 @@ func (r streamActivityReader) Read(p []byte) (int, error) {
 // Whichever side reports non-zero wins; miss is derived when only hit is given.
 // Reasoning tokens land in completion_tokens_details on thinking-mode models.
 func normaliseUsage(u *wireUsage) *provider.Usage {
-	hit := u.PromptCacheHitTokens
+	var hit int
 	miss := u.PromptCacheMissTokens
-	if hit == 0 && u.PromptTokensDetails != nil {
-		hit = u.PromptTokensDetails.CachedTokens
+	reported := u.PromptCacheHitTokens
+	if (reported == nil || *reported == 0) && u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
+		reported = u.PromptTokensDetails.CachedTokens
 	}
-	if miss == 0 && hit > 0 && u.PromptTokens > hit {
-		miss = u.PromptTokens - hit
+	if reported != nil {
+		hit = *reported
+		if miss == 0 && hit >= 0 && u.PromptTokens > hit {
+			// A reported zero is an all-miss input; omission is not.
+			miss = u.PromptTokens - hit
+		}
+	}
+	if hit < 0 || miss < 0 || hit > u.PromptTokens || miss > u.PromptTokens-hit {
+		hit, miss = 0, 0
 	}
 	reasoning := 0
 	reasoningAvailable := false
@@ -665,7 +708,8 @@ type chatRequest struct {
 	Tools           []chatTool     `json:"tools,omitempty"`
 	Stream          bool           `json:"stream"`
 	StreamOptions   *streamOptions `json:"stream_options,omitempty"`
-	Temperature     float64        `json:"temperature,omitempty"`
+	Temperature     *float64       `json:"temperature,omitempty"`
+	ToolChoice      string         `json:"tool_choice,omitempty"`
 	MaxTokens       int            `json:"max_tokens,omitempty"`
 	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
 	Thinking        *thinkingMode  `json:"thinking,omitempty"`
@@ -744,13 +788,13 @@ type streamResponse struct {
 // OpenAI/MiMo nested details - normaliseUsage chooses whichever side
 // reports values.
 type wireUsage struct {
-	PromptTokens          int `json:"prompt_tokens"`
-	CompletionTokens      int `json:"completion_tokens"`
-	TotalTokens           int `json:"total_tokens"`
-	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
-	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
+	PromptTokens          int  `json:"prompt_tokens"`
+	CompletionTokens      int  `json:"completion_tokens"`
+	TotalTokens           int  `json:"total_tokens"`
+	PromptCacheHitTokens  *int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens int  `json:"prompt_cache_miss_tokens"`
 	PromptTokensDetails   *struct {
-		CachedTokens int `json:"cached_tokens"`
+		CachedTokens *int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
 		ReasoningTokens *int `json:"reasoning_tokens"`

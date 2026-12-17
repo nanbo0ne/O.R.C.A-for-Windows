@@ -1,9 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useImperativeHandle, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Plus, RotateCw, Search, SquareStop, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
-import { app, onBrowserChanged, openExternal as openInSystemBrowser, setBrowserViewport, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
+import { app, onBrowserChanged, onBrowserStateChanged, openExternal as openInSystemBrowser, setBrowserViewport, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
 import { useT } from "../lib/i18n";
 
-interface Props { ownerTabId: string; visible: boolean; obstructed?: boolean; onTaskStateChange?: (state: string) => void }
+export interface BrowserPanelHandle {
+  operate(op: "select" | "close" | "new", id?: string, url?: string): Promise<BrowserState | undefined>;
+}
+interface Props {
+  ownerTabId: string;
+  visible: boolean;
+  obstructed?: boolean;
+  onTaskStateChange?: (state: string) => void;
+  onSnapshot?: (state: BrowserState) => void;
+  panelHandle?: Ref<BrowserPanelHandle>;
+  onLastClose?: () => void;
+}
 
 const emptyBrowserState: BrowserState = { supported: false, tabs: [], activeTabId: "", busy: false, downloads: [], uploads: [] };
 
@@ -54,7 +65,7 @@ export function normalizeBrowserState(input: BrowserState | null | undefined): B
   };
 }
 
-export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskStateChange }: Props) {
+export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskStateChange, onSnapshot, panelHandle, onLastClose }: Props) {
   const t = useT();
   const [snapshot, setSnapshot] = useState({ owner: ownerTabId, state: emptyBrowserState });
   // Effects from the first render after an owner change must not activate the
@@ -95,6 +106,9 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     if (activationRetryTimer.current !== null) window.clearTimeout(activationRetryTimer.current);
     activationRetryTimer.current = null;
     setActivatedOwner("");
+    setAddress("");
+    setFindText("");
+    setFindOpen(false);
     setSnapshot({ owner: ownerTabId, state: emptyBrowserState });
     setError("");
     setPendingAction(null);
@@ -160,11 +174,14 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     return promise;
   }, [ownerTabId, state.activeTabId]);
 
+  useImperativeHandle(panelHandle, () => ({
+    operate: (op, id, url) => command(op, url, {}, id),
+  }), [command]);
+  useEffect(() => { onSnapshot?.(state); }, [onSnapshot, state]);
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     if (!visible || !state.supported || !ownerTabId || activatedOwner === ownerTabId || initialActivationRequest.current?.owner === ownerTabId) return;
-    // The task already owns its native tab. Showing it must not issue a manual
-    // selection command, which is correctly rejected while that lease is held.
+    // Reopening a busy tab is a visibility change, not a manual takeover.
     if (state.busy) {
       if (browserTaskRunning(state.taskState) && state.tabs.some((tab) => tab.id === state.activeTabId)) setActivatedOwner(ownerTabId);
       return;
@@ -192,9 +209,10 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     return () => document.removeEventListener("visibilitychange", update);
   }, []);
   useEffect(() => {
+    if (!visible) return;
     const update = () => {
       const surface = viewRef.current?.getBoundingClientRect();
-      const open = [...document.querySelectorAll(".modern-chrome__menu[open], [role='menu'], .context-menu")].some((element) => {
+      const open = [...document.querySelectorAll(".modern-chrome__menu[open], [role='menu'], .context-menu, [data-anchored-popover='active'], [role='dialog'], [role='alertdialog'], [role='listbox']")].some((element) => {
         const details = element.closest("details");
         if (details && !details.open) return false;
         if ((element as HTMLElement).hidden || element.getAttribute("aria-hidden") === "true") return false;
@@ -205,17 +223,20 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       setMenuOpen(open);
     };
     const observer = new MutationObserver(update);
-    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open", "class", "role"] });
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open", "class", "role", "data-ready", "aria-hidden", "hidden"] });
     const resizeObserver = new ResizeObserver(update);
     if (viewRef.current) resizeObserver.observe(viewRef.current);
     window.addEventListener("resize", update);
     update();
     return () => { observer.disconnect(); resizeObserver.disconnect(); window.removeEventListener("resize", update); };
-  }, []);
+  }, [visible]);
   useEffect(() => {
-    const off = onBrowserChanged(() => { void refresh(); });
-    return off;
-  }, [refresh]);
+    const changed = onBrowserChanged(() => { void refresh(); });
+    const update = onBrowserStateChanged(event => {
+      if (event.ownerTabId === ownerTabId && ownerRef.current === ownerTabId) void refresh();
+    });
+    return () => { changed(); update(); };
+  }, [refresh, ownerTabId]);
   useEffect(() => {
     if (!shown) return;
     const timer = window.setInterval(() => {
@@ -325,7 +346,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     const handled: Record<string, () => void> = {
       l: () => { const input = panelRef.current?.querySelector<HTMLInputElement>(".browser-panel__address input"); input?.focus(); input?.select(); },
       t: () => { void command("new"); },
-      w: () => { if (active) void command("close", undefined, {}, active.id); },
+      w: () => { if (active) void command("close", undefined, {}, active.id).then(next => { if (next?.tabs.length === 0) onLastClose?.(); }); },
       r: () => { void command("reload"); },
       f: () => setFindOpen(true),
       "+": () => zoom(1), "=": () => zoom(1), "-": () => zoom(-1),
@@ -335,13 +356,13 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   };
 
   return <section className="browser-panel" ref={panelRef} aria-label={t("browser.title")} data-native-visible={nativeVisible} onKeyDown={onPanelKeyDown}>
-    <div className="browser-panel__tabstrip" role="tablist" aria-label={t("browser.tabs")}>
+    {!panelHandle && <div className="browser-panel__tabstrip" role="tablist" aria-label={t("browser.tabs")}>
       {state.tabs.map((tab) => <div className={`browser-panel__tab${tab.id === state.activeTabId ? " browser-panel__tab--active" : ""}`} key={tab.id}>
         <button type="button" role="tab" aria-selected={tab.id === state.activeTabId} title={tab.title || tab.url} onClick={() => void command("select", undefined, {}, tab.id)}>{tab.title || tab.url || t("browser.newTab")}</button>
         <button type="button" className="browser-panel__icon" aria-label={t("browser.closeTab")} title={t("browser.closeTab")} onClick={() => void command("close", undefined, {}, tab.id)}><X size={13} /></button>
       </div>)}
       <button type="button" className="browser-panel__icon" title={t("browser.newTab")} aria-label={t("browser.newTab")} onClick={() => void command("new")}><Plus size={15} /></button>
-    </div>
+    </div>}
     <div className="browser-panel__toolbar">
       <button type="button" className="browser-panel__icon" disabled={!active?.canGoBack} title={t("browser.back")} aria-label={t("browser.back")} onClick={() => void command("back")}><ArrowLeft size={15} /></button>
       <button type="button" className="browser-panel__icon" disabled={!active?.canGoForward} title={t("browser.forward")} aria-label={t("browser.forward")} onClick={() => void command("forward")}><ArrowRight size={15} /></button>

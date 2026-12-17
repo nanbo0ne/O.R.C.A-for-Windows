@@ -545,7 +545,7 @@ func New(kind string, cfg Config) (Provider, error) {
 	if nilutil.IsNil(p) {
 		return nil, fmt.Errorf("provider: factory %q returned nil provider", kind)
 	}
-	return p, nil
+	return decorateProvider(cfg, p), nil
 }
 
 // Kinds returns the registered kinds, sorted.

@@ -68,6 +68,8 @@ type WorkspaceTab struct {
 	currentTelemetryTurn   int
 	currentTelemetryTurnID string
 	telemMu                sync.Mutex
+	telemetrySessionID     string
+	retiredTelemetryTurns  map[string]bool
 
 	model            string // active model ref (for meta)
 	effort           *string
@@ -251,6 +253,7 @@ type turnTelemetryItem = event.TurnItem
 type turnTelemetryRecord = event.TurnRecord
 
 type tabTelemetrySnapshot struct {
+	SessionID       string                  `json:"sessionId,omitempty"`
 	Version         int                     `json:"version"`
 	ReadFiles       []readFileRecord        `json:"readFiles"`
 	Usage           sessionUsageStats       `json:"usage"`
@@ -269,9 +272,23 @@ func lastUsageTelemetryEvent(events []usageTelemetryEvent) (usageTelemetryEvent,
 	return usageTelemetryEvent{}, false
 }
 
+func restoreTabEffort(entry *config.ProviderEntry, sameModel bool, value *string) *string {
+	if sameModel {
+		resolved, source := config.CatalogEffortEntry(entry)
+		if source == "manual" && entry.Model == "lens-main" && value != nil && *value == "none" {
+			return cloneStringPtr(value)
+		}
+		entry = resolved
+	}
+	return compatibleTabEffort(entry, value)
+}
+
 func compatibleTabEffort(entry *config.ProviderEntry, value *string) *string {
 	if value == nil {
 		return nil
+	}
+	if resolved, source := config.CatalogEffortEntry(entry); source != "manual" {
+		entry = resolved
 	}
 	normalized, err := config.NormalizeEffort(entry, config.EffortDisplay(&config.ProviderEntry{Effort: *value}))
 	if err != nil {
@@ -339,6 +356,10 @@ func (t *WorkspaceTab) recordUsage(e event.Event) {
 	u := e.Usage
 	requestID := strings.TrimSpace(e.RequestID)
 	t.telemMu.Lock()
+	if t.retiredTelemetryTurns[e.TurnID] || t.retiredTelemetryTurns[e.ParentTurnID] {
+		t.telemMu.Unlock()
+		return
+	}
 	if requestID != "" {
 		for _, previous := range t.usageTelemetryEvents {
 			if previous.RequestID == requestID {
@@ -454,6 +475,9 @@ func (t *WorkspaceTab) recordChildState(e event.Event) {
 	defer t.telemMu.Unlock()
 	switch e.Kind {
 	case event.ChildStarted:
+		if t.retiredTelemetryTurns[e.TurnID] || t.retiredTelemetryTurns[e.ParentTurnID] {
+			return
+		}
 		if t.pendingChildTurns == nil {
 			t.pendingChildTurns = make(map[string]map[string]struct{})
 		}
@@ -469,6 +493,9 @@ func (t *WorkspaceTab) recordChildState(e event.Event) {
 			}
 		}
 	case event.ChildDone:
+		if t.retiredTelemetryTurns[e.TurnID] || t.retiredTelemetryTurns[e.ParentTurnID] {
+			return
+		}
 		children := t.pendingChildTurns[turnID]
 		if children == nil {
 			return
@@ -559,6 +586,9 @@ func (t *WorkspaceTab) recordLifecycle(e event.Event, now int64, checkpointTurn 
 	t.telemMu.Lock()
 	defer t.telemMu.Unlock()
 	if e.Kind == event.TurnStarted {
+		if t.retiredTelemetryTurns[e.TurnID] || t.retiredTelemetryTurns[e.ParentTurnID] {
+			return
+		}
 		t.currentTelemetryTurnID = e.TurnID
 		if len(t.turnTelemetry) == 0 || t.turnTelemetry[len(t.turnTelemetry)-1].TurnID != e.TurnID {
 			t.turnTelemetry = append(t.turnTelemetry, turnTelemetryRecord{TurnID: e.TurnID, CheckpointTurn: checkpointTurn, State: event.TurnStateInProgress, StartedAt: now})
@@ -683,12 +713,29 @@ func (t *WorkspaceTab) telemetrySnapshot() tabTelemetrySnapshot {
 			}
 		}
 	}
-	return tabTelemetrySnapshot{Version: 7, ReadFiles: records, Usage: usage, UsageEvents: events, Turns: turns, RuntimeSwitches: runtimeSwitches, RiskReviews: riskReviews}
+	return tabTelemetrySnapshot{Version: 8, SessionID: t.telemetrySessionID, ReadFiles: records, Usage: usage, UsageEvents: events, Turns: turns, RuntimeSwitches: runtimeSwitches, RiskReviews: riskReviews}
 }
 
 func (t *WorkspaceTab) rewindTelemetryBefore(turn int) {
 	t.telemMu.Lock()
 	defer t.telemMu.Unlock()
+	if t.retiredTelemetryTurns == nil {
+		t.retiredTelemetryTurns = map[string]bool{}
+	}
+	for _, rec := range t.turnTelemetry {
+		if rec.CheckpointTurn >= turn {
+			t.retiredTelemetryTurns[rec.TurnID] = true
+		}
+	}
+	for _, rec := range t.usageTelemetryEvents {
+		if rec.Turn >= turn && rec.TurnID != "" {
+			t.retiredTelemetryTurns[rec.TurnID] = true
+		}
+	}
+	for id := range t.retiredTelemetryTurns {
+		delete(t.pendingChildTurns, id)
+		delete(t.unknownChildTurns, id)
+	}
 	filteredReads := t.readTelemetry[:0]
 	for _, rec := range t.readTelemetry {
 		if rec.Turn < turn {
@@ -794,6 +841,8 @@ type tabEventSink struct {
 	ctx   context.Context
 }
 
+func (s *tabEventSink) EmitRequestLifecycle(e event.Event) { s.Emit(e) }
+
 func (s *tabEventSink) RecordRiskReviewAudit(audit event.RiskReviewAudit) {
 	tab, sp := s.telemetryTab()
 	if tab == nil {
@@ -808,12 +857,40 @@ func (s *tabEventSink) RecordRiskReviewAudit(audit event.RiskReviewAudit) {
 }
 
 func (s *tabEventSink) Emit(e event.Event) {
+	var sourceID string
+	if s.app != nil {
+		s.app.mu.RLock()
+		tab := s.app.tabs[s.tabID]
+		var ctrl *control.Controller
+		if tab != nil {
+			ctrl = tab.Ctrl
+		}
+		s.app.mu.RUnlock()
+		sourceID = ctrl.SessionIdentity()
+		if tab != nil && !tab.acceptTelemetryEvent(ctrl, e) {
+			return
+		}
+		if agent.IsRequestLifecycle(e) {
+			if ctrl != nil {
+				if !ctrl.RecordUsageEventForSession(sourceID, e) {
+					return
+				}
+			}
+			if e.Kind == event.ChildDone {
+				s.app.scheduleTabSnapshot(s.tabID)
+			}
+			return
+		}
+	}
 	s.observeWorkMonitor(e)
 	if e.Kind == event.ChildStarted || e.Kind == event.ChildDone {
 		// Child lifecycle is an internal accounting receipt. It must not become a
 		// frontend event, but it must be persisted so a parent finishing at the
 		// same time cannot expose pending cost.
 		s.recordChildTelemetry(e)
+		if e.Kind == event.ChildDone && s.app != nil {
+			s.app.scheduleTabSnapshot(s.tabID)
+		}
 		return
 	}
 	var tab *WorkspaceTab
@@ -827,6 +904,11 @@ func (s *tabEventSink) Emit(e event.Event) {
 		s.app.mu.RUnlock()
 		if s.app.conversationBroker != nil {
 			s.app.conversationBroker.Observe(s.tabID, ctrl, e)
+		}
+		if ctrl != nil {
+			if !ctrl.RecordUsageEventForSession(sourceID, e) {
+				return
+			}
 		}
 		if tab != nil {
 			tab.recordLifecycle(e, time.Now().UnixMilli(), s.currentCheckpointTurn())
@@ -1737,7 +1819,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	tab.model = model
 	tab.Label = model
 	if entry, ok := cfg.ResolveModel(model); ok {
-		tab.effort = compatibleTabEffort(entry, tab.effort)
+		tab.effort = restoreTabEffort(entry, requestedModel == model, tab.effort)
 	}
 	a.saveTabsLocked()
 	a.mu.Unlock()
@@ -1929,10 +2011,11 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			}
 			// Restore existing telemetry if resuming a session.
 			telemetryPath := path + ".telemetry.json"
-			if snapshot := loadTelemetry(telemetryPath); len(snapshot.ReadFiles) > 0 || snapshot.Usage.RequestCount > 0 || len(snapshot.Turns) > 0 || len(snapshot.RuntimeSwitches) > 0 || len(snapshot.RiskReviews) > 0 {
+			if snapshot := compatibleSessionTelemetry(ctrl, loadTelemetry(telemetryPath)); len(snapshot.ReadFiles) > 0 || snapshot.Usage.RequestCount > 0 || len(snapshot.Turns) > 0 || len(snapshot.RuntimeSwitches) > 0 || len(snapshot.RiskReviews) > 0 {
 				runtimeSwitches, interrupted := interruptRuntimeSwitches(snapshot.RuntimeSwitches, time.Now().UnixMilli())
 				snapshot.RuntimeSwitches = runtimeSwitches
 				tab.telemMu.Lock()
+				tab.telemetrySessionID = ctrl.SessionIdentity()
 				tab.readTelemetry = snapshot.ReadFiles
 				tab.usageTelemetry = snapshot.Usage
 				tab.usageTelemetryEvents = snapshot.UsageEvents
@@ -4646,36 +4729,39 @@ func topicSummaryKey(scope, workspaceRoot, topicID string) string {
 
 // ContextPanelInfo is the right-side panel's data for one tab.
 type ContextPanelInfo struct {
-	UsedTokens                      int               `json:"usedTokens"`
-	WindowTokens                    int               `json:"windowTokens"`
-	WindowConfirmed                 bool              `json:"windowConfirmed"`
-	WindowSource                    string            `json:"windowSource,omitempty"`
-	ModelRef                        string            `json:"modelRef,omitempty"`
-	PromptTokens                    int               `json:"promptTokens"`
-	CompletionTokens                int               `json:"completionTokens"`
-	TotalTokens                     int               `json:"totalTokens"`
-	ReasoningTokens                 int               `json:"reasoningTokens"`
-	ReasoningTokensAvailable        bool              `json:"reasoningTokensAvailable,omitempty"`
-	LastRequestAvailable            bool              `json:"lastRequestAvailable,omitempty"`
-	LastRequestTotalTokens          int               `json:"lastRequestTotalTokens,omitempty"`
-	CacheHitTokens                  int               `json:"cacheHitTokens"`
-	CacheMissTokens                 int               `json:"cacheMissTokens"`
-	SessionPromptTokens             int               `json:"sessionPromptTokens,omitempty"`
-	SessionCompletionTokens         int               `json:"sessionCompletionTokens,omitempty"`
-	SessionReasoningTokens          int               `json:"sessionReasoningTokens,omitempty"`
-	SessionReasoningTokensAvailable bool              `json:"sessionReasoningTokensAvailable,omitempty"`
-	SessionReasoningTokensPartial   bool              `json:"sessionReasoningTokensPartial,omitempty"`
-	SessionCacheHitTokens           int               `json:"sessionCacheHitTokens,omitempty"`
-	SessionCacheMissTokens          int               `json:"sessionCacheMissTokens,omitempty"`
-	RequestCount                    int               `json:"requestCount"`
-	ElapsedMs                       int64             `json:"elapsedMs"`
-	SessionCost                     float64           `json:"sessionCost"`
-	CostAvailable                   bool              `json:"costAvailable"`
-	SessionCurrency                 string            `json:"sessionCurrency,omitempty"`
-	SessionCostUsd                  float64           `json:"sessionCostUsd,omitempty"`
-	Mock                            bool              `json:"mock,omitempty"`
-	ReadFiles                       []readFileRecord  `json:"readFiles"`
-	ChangedFiles                    []ChangedFileInfo `json:"changedFiles"`
+	SessionStats                    agent.SessionStats `json:"sessionStats"`
+	ContextUsedAvailable            bool               `json:"contextUsedAvailable"`
+	ContextUsedSource               string             `json:"contextUsedSource"`
+	UsedTokens                      int                `json:"usedTokens"`
+	WindowTokens                    int                `json:"windowTokens"`
+	WindowConfirmed                 bool               `json:"windowConfirmed"`
+	WindowSource                    string             `json:"windowSource,omitempty"`
+	ModelRef                        string             `json:"modelRef,omitempty"`
+	PromptTokens                    int                `json:"promptTokens"`
+	CompletionTokens                int                `json:"completionTokens"`
+	TotalTokens                     int                `json:"totalTokens"`
+	ReasoningTokens                 int                `json:"reasoningTokens"`
+	ReasoningTokensAvailable        bool               `json:"reasoningTokensAvailable,omitempty"`
+	LastRequestAvailable            bool               `json:"lastRequestAvailable,omitempty"`
+	LastRequestTotalTokens          int                `json:"lastRequestTotalTokens,omitempty"`
+	CacheHitTokens                  int                `json:"cacheHitTokens"`
+	CacheMissTokens                 int                `json:"cacheMissTokens"`
+	SessionPromptTokens             int                `json:"sessionPromptTokens,omitempty"`
+	SessionCompletionTokens         int                `json:"sessionCompletionTokens,omitempty"`
+	SessionReasoningTokens          int                `json:"sessionReasoningTokens,omitempty"`
+	SessionReasoningTokensAvailable bool               `json:"sessionReasoningTokensAvailable,omitempty"`
+	SessionReasoningTokensPartial   bool               `json:"sessionReasoningTokensPartial,omitempty"`
+	SessionCacheHitTokens           int                `json:"sessionCacheHitTokens,omitempty"`
+	SessionCacheMissTokens          int                `json:"sessionCacheMissTokens,omitempty"`
+	RequestCount                    int                `json:"requestCount"`
+	ElapsedMs                       int64              `json:"elapsedMs"`
+	SessionCost                     float64            `json:"sessionCost"`
+	CostAvailable                   bool               `json:"costAvailable"`
+	SessionCurrency                 string             `json:"sessionCurrency,omitempty"`
+	SessionCostUsd                  float64            `json:"sessionCostUsd,omitempty"`
+	Mock                            bool               `json:"mock,omitempty"`
+	ReadFiles                       []readFileRecord   `json:"readFiles"`
+	ChangedFiles                    []ChangedFileInfo  `json:"changedFiles"`
 }
 
 type ChangedFileInfo struct {
@@ -4729,7 +4815,7 @@ func (a *App) ContextPanel(tabID string) ContextPanelInfo {
 			info.CacheMissTokens = u.CacheMissTokens
 		}
 	}
-	telemetry := tab.telemetrySnapshot()
+	telemetry := compatibleSessionTelemetry(ctrl, tab.telemetrySnapshot())
 	if last, ok := lastUsageTelemetryEvent(telemetry.UsageEvents); ok && !info.LastRequestAvailable {
 		info.LastRequestAvailable = true
 		info.PromptTokens = last.PromptTokens
@@ -4743,7 +4829,9 @@ func (a *App) ContextPanel(tabID string) ContextPanelInfo {
 	if records := telemetry.ReadFiles; records != nil {
 		info.ReadFiles = records
 	}
-	usage := telemetry.Usage
+	stats, usage := sessionStatistics(ctrl, telemetry)
+	info.SessionStats = stats
+	info.UsedTokens, info.ContextUsedAvailable, info.ContextUsedSource = contextUsageView(ctrl, telemetry, info.UsedTokens)
 	info.TotalTokens = usage.TotalTokens
 	info.SessionPromptTokens = usage.PromptTokens
 	info.SessionCompletionTokens = usage.CompletionTokens

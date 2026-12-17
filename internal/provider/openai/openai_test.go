@@ -300,11 +300,12 @@ func TestStreamRepairsDanglingToolCalls(t *testing.T) {
 
 // TestNormaliseUsageDeepSeekShape covers DeepSeek's top-level cache fields.
 func TestNormaliseUsageDeepSeekShape(t *testing.T) {
+	hit := 900
 	u := normaliseUsage(&wireUsage{
 		PromptTokens:          1000,
 		CompletionTokens:      200,
 		TotalTokens:           1200,
-		PromptCacheHitTokens:  900,
+		PromptCacheHitTokens:  &hit,
 		PromptCacheMissTokens: 100,
 	})
 	if u.CacheHitTokens != 900 || u.CacheMissTokens != 100 {
@@ -316,13 +317,14 @@ func TestNormaliseUsageDeepSeekShape(t *testing.T) {
 // completion_tokens_details path used by OpenAI and MiMo. Miss is derived
 // from prompt - hit when only hit is provided.
 func TestNormaliseUsageMiMoShape(t *testing.T) {
+	hit := 600
 	u := normaliseUsage(&wireUsage{
 		PromptTokens:     1000,
 		CompletionTokens: 500,
 		TotalTokens:      1500,
 		PromptTokensDetails: &struct {
-			CachedTokens int `json:"cached_tokens"`
-		}{CachedTokens: 600},
+			CachedTokens *int `json:"cached_tokens"`
+		}{CachedTokens: &hit},
 		CompletionTokensDetails: &struct {
 			ReasoningTokens *int `json:"reasoning_tokens"`
 		}{ReasoningTokens: func() *int { value := 180; return &value }()},
@@ -335,6 +337,29 @@ func TestNormaliseUsageMiMoShape(t *testing.T) {
 	}
 	if !u.ReasoningTokensAvailable {
 		t.Fatal("nested reasoning usage must be marked available")
+	}
+}
+
+func TestCacheZeroIsNotOmission(t *testing.T) {
+	for _, tc := range []struct {
+		body      string
+		hit, miss int
+	}{
+		{`{"prompt_tokens":42,"prompt_cache_hit_tokens":0}`, 0, 42},
+		{`{"prompt_tokens":42,"prompt_tokens_details":{"cached_tokens":0}}`, 0, 42},
+		{`{"prompt_tokens":42,"prompt_tokens_details":{}}`, 0, 0},
+		{`{"prompt_tokens":42,"prompt_tokens_details":{"cached_tokens":null}}`, 0, 0},
+		{`{"prompt_tokens":42,"prompt_cache_hit_tokens":99}`, 0, 0},
+		{`{"prompt_tokens":42,"prompt_cache_hit_tokens":42}`, 42, 0},
+	} {
+		var w wireUsage
+		if err := json.Unmarshal([]byte(tc.body), &w); err != nil {
+			t.Fatal(err)
+		}
+		u := normaliseUsage(&w)
+		if u.CacheHitTokens != tc.hit || u.CacheMissTokens != tc.miss {
+			t.Errorf("%s: %d/%d", tc.body, u.CacheHitTokens, u.CacheMissTokens)
+		}
 	}
 }
 

@@ -249,6 +249,9 @@ type Agent struct {
 	// pauses instead of looping. softCompactNoticed gates the one-shot soft-ratio
 	// notice so it fires once per approach, not every turn.
 	contextWindow          int
+	runtimeContext         func() RuntimeContext
+	runtimeState           atomic.Pointer[RuntimeContext]
+	usageIdentity          atomic.Pointer[string]
 	softCompactRatio       float64
 	compactRatio           float64
 	compactForceRatio      float64
@@ -331,12 +334,23 @@ func (a *Agent) SetSession(s *Session) {
 	a.sessMu.Lock()
 	defer a.sessMu.Unlock()
 	a.session = s
+	if sink, ok := a.sink.(*sessionUsageSink); ok {
+		a.sink = &sessionUsageSink{next: sink.next, session: s}
+	}
+	a.lastUsage.Store(nil)
+	a.sessCacheHit.Store(0)
+	a.sessCacheMiss.Store(0)
 }
 
 // LastUsage returns the most recent per-turn token telemetry the provider
 // reported (nil if no turn has run yet). Context gauges use PromptTokens so the
 // displayed occupancy matches provider accounting.
-func (a *Agent) LastUsage() *provider.Usage { return a.lastUsage.Load() }
+func (a *Agent) LastUsage() *provider.Usage {
+	if u := a.Session().LastUsage(); u != nil {
+		return u
+	}
+	return copyUsage(a.lastUsage.Load())
+}
 
 // SetLastUsageForTest seeds the latest provider usage for tests that need to
 // assert provider-token accounting.
@@ -345,12 +359,18 @@ func (a *Agent) SetLastUsageForTest(u *provider.Usage) { a.lastUsage.Store(u) }
 // SessionCache returns the cumulative cache hit/miss prompt tokens across every
 // API call this session — the basis for the status line's aggregate hit-rate.
 func (a *Agent) SessionCache() (hit, miss int) {
-	return int(a.sessCacheHit.Load()), int(a.sessCacheMiss.Load())
+	u := a.Session().UsageStats()
+	return u.CacheHitTokens, u.CacheMissTokens
 }
 
 // ContextWindow returns the configured context-window size in tokens. 0
 // means compaction is disabled for this agent.
-func (a *Agent) ContextWindow() int { return a.contextWindow }
+func (a *Agent) ContextWindow() int {
+	if live := a.runtimeState.Load(); live != nil {
+		return live.ContextWindow
+	}
+	return a.contextWindow
+}
 
 // PricingInfo reports whether this agent has a reliable configured price table.
 // It does not snapshot time-based rates; each request still freezes those in the
@@ -479,6 +499,7 @@ type Options struct {
 	// Context management. ContextWindow <= 0 disables compaction. Ratios and
 	// RecentKeep fall back to defaults when unset.
 	ContextWindow     int
+	RuntimeContext    func() RuntimeContext
 	SoftCompactRatio  float64
 	CompactRatio      float64
 	CompactForceRatio float64
@@ -531,7 +552,7 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 	if strings.TrimSpace(maxStepsKey) == "" {
 		maxStepsKey = "agent.max_steps"
 	}
-	return &Agent{
+	a := &Agent{
 		prov:                         prov,
 		tools:                        tools,
 		session:                      session,
@@ -548,6 +569,7 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 		projectChecks:                append([]instruction.VerifyCheck(nil), opts.ProjectChecks...),
 		requirePostWriteVerification: opts.RequirePostWriteVerification,
 		contextWindow:                opts.ContextWindow,
+		runtimeContext:               opts.RuntimeContext,
 		softCompactRatio:             opts.SoftCompactRatio,
 		compactRatio:                 opts.CompactRatio,
 		compactForceRatio:            opts.CompactForceRatio,
@@ -559,6 +581,8 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 		imageCache:                   map[string]provider.ImageContent{},
 		steerClosed:                  true,
 	}
+	a.sink = &sessionUsageSink{next: sink, session: session}
+	return a
 }
 
 // Run appends the user input and drives the tool loop until the model returns a
@@ -572,6 +596,7 @@ func (a *Agent) Run(ctx context.Context, input string) error {
 }
 
 func (a *Agent) RunRich(ctx context.Context, input RichInput) (runErr error) {
+	ctx = context.WithValue(ctx, usageSessionKey{}, rootUsageSession(a.sink))
 	ctx, endTurn := WithParentTurn(ctx)
 	defer endTurn()
 	var releaseTask func()
@@ -978,6 +1003,30 @@ func completionFailure(ctx context.Context, err error) error {
 // accumulated text and reasoning are also returned so the caller can round-trip
 // reasoning on the next turn.
 func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string, turnReasoning, string, []provider.ToolCall, *provider.Usage, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", turnReasoning{}, "", nil, nil, false, false, provider.CancellationError(ctx)
+	}
+	a.refreshRuntimeContext()
+	if err := ctx.Err(); err != nil {
+		return "", turnReasoning{}, "", nil, nil, false, false, provider.CancellationError(ctx)
+	}
+	measurement := newRequestMeasurement(requestID, true)
+	if runtime := a.runtimeState.Load(); runtime != nil {
+		measurement.request.Runtime = *runtime
+	}
+	messages := a.hydrateImageMessages(ctx, a.session.Messages)
+	measurement.request.PromptChars = charsOfMessages(messages)
+	measurement.request.ContextEpoch = a.session.ContextEpoch()
+	measurement.request.ModelIdentity = a.UsageIdentity()
+	turnID, _ := ParentTurn(ctx)
+	a.sink.Emit(event.Event{Kind: event.ChildStarted, RequestID: requestID, ParentTurnID: turnID, ChildID: RequestLifecyclePrefix + a.session.ConversationID()})
+	defer func() {
+		a.session.RecordRequest(measurement.receipt())
+		a.sink.Emit(event.Event{Kind: event.ChildDone, RequestID: requestID, ParentTurnID: turnID, ChildID: RequestLifecyclePrefix + a.session.ConversationID(), Usage: measurement.receipt().Usage})
+		u := a.session.UsageStats()
+		a.sessCacheHit.Store(int64(u.CacheHitTokens))
+		a.sessCacheMiss.Store(int64(u.CacheMissTokens))
+	}()
 	ctx = provider.WithRetryNotify(ctx, func(info provider.RetryInfo) {
 		a.sink.Emit(event.Event{Kind: event.Retrying, RetryAttempt: info.Attempt, RetryMax: info.Max})
 	})
@@ -990,12 +1039,12 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 		ContextEpoch:   a.session.ContextEpoch(),
 		RequestID:      requestID,
 		Purpose:        provider.RequestPurposeTurn,
-		Messages:       a.hydrateImageMessages(ctx, a.session.Messages),
+		Messages:       messages,
 		Tools:          a.tools.Schemas(),
 		Temperature:    a.temperature,
 	})
 	if err != nil {
-		return "", turnReasoning{}, "", nil, nil, false, false, completionFailure(requestCtx, err)
+		return "", turnReasoning{}, "", nil, nil, false, false, a.runtimeContextError(completionFailure(requestCtx, err))
 	}
 
 	// A PostLLMCall hook rewrites the whole reasoning block, so when one is wired
@@ -1029,6 +1078,7 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 		return stored, display
 	}
 	cancelled := func() (string, turnReasoning, string, []provider.ToolCall, *provider.Usage, bool, bool, error) {
+		measurement.finish()
 		stored, _ := finishReasoning()
 		return text.String(), stored, signature, nil, usage, false, partialToolStarted, provider.CancellationError(requestCtx)
 	}
@@ -1043,6 +1093,7 @@ streamLoop:
 			return cancelled()
 		case next, ok := <-ch:
 			if !ok {
+				measurement.finish()
 				break streamLoop
 			}
 			chunk = next
@@ -1050,6 +1101,7 @@ streamLoop:
 		if ctx.Err() != nil {
 			return cancelled()
 		}
+		measurement.observe(chunk)
 		switch chunk.Type {
 		case provider.ChunkDone:
 			break streamLoop
@@ -1080,17 +1132,19 @@ streamLoop:
 			partialToolStarted = true
 			calls = append(calls, *chunk.ToolCall)
 		case provider.ChunkUsage:
-			usage = chunk.Usage
-			a.lastUsage.Store(chunk.Usage)
-			a.sessCacheHit.Add(int64(chunk.Usage.CacheHitTokens))
-			a.sessCacheMiss.Add(int64(chunk.Usage.CacheMissTokens))
+			// The stream contract returns the provider's original receipt. The
+			// independent measurement merges snapshots for accounting, not control flow.
+			if chunk.Usage != nil {
+				usage = chunk.Usage
+			}
 		case provider.ChunkError:
-			if provider.ReplayForbidden(chunk.Err) {
+			streamErr := a.runtimeContextError(chunk.Err)
+			if provider.ReplayForbidden(streamErr) {
 				// Preserve received progress without offering tools or recovery from
 				// an uncertain request, even when it also wraps an interruption.
 				cancelRequest()
 				stored, _ := finishReasoning()
-				return text.String(), stored, signature, nil, usage, false, partialToolStarted, chunk.Err
+				return text.String(), stored, signature, nil, usage, false, partialToolStarted, streamErr
 			}
 			if provider.IsStreamInterrupted(chunk.Err) {
 				stored, _ := finishReasoning()

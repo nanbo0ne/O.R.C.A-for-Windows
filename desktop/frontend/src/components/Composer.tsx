@@ -378,7 +378,7 @@ export function Composer({
   onClearGoal,
   onSwitchModel,
   onSetEffort,
-  onConfigureEffort,
+  onRefreshEffort,
   insertRequest,
   pasteRequest = 0,
   disabled,
@@ -428,7 +428,7 @@ export function Composer({
   onClearGoal: () => void;
   onSwitchModel: (name: string, displayLabel?: string) => void;
   onSetEffort: (level: string) => void;
-  onConfigureEffort?: () => void;
+  onRefreshEffort?: () => void;
   insertRequest?: ComposerInsertRequest | null;
   pasteRequest?: number;
   disabled?: boolean;
@@ -1952,7 +1952,7 @@ export function Composer({
                   disabled={disabled || running || effortSaving}
                 >
                   <Gauge size={14} />
-                  <span>{level}</span>
+                  <span>{level === "auto" ? t("status.effortAutomatic") : level === "none" ? t("status.effortOff") : level}</span>
                   {level === currentEffort && <Check size={13} />}
                 </button>
               ))}
@@ -2386,7 +2386,7 @@ export function Composer({
             </div>}
             {uiStyle === "classic" && hasEffort && (
               <div className="composer-meta__control composer-meta__control--effort">
-                <EffortSwitcher effort={effort} disabled={Boolean(disabled)} saving={effortSaving} running={running} onPick={onSetEffort} />
+                <EffortSwitcher onRefresh={onRefreshEffort} effort={effort} disabled={Boolean(disabled)} saving={effortSaving} running={running} onPick={onSetEffort} />
               </div>
             )}
             {uiStyle === "classic" && intentChips.length > 0 && (
@@ -2443,7 +2443,7 @@ export function Composer({
         <div className={`composer-card__actions${uiStyle === "modern" ? " composer-card__actions--modern" : " composer-card__actions--classic"}`}>
           {uiStyle === "modern" && <div className="composer-modern-parameters">
             <div className="composer-modern-parameter composer-modern-parameter--effort">
-              <EffortSwitcher effort={effort} disabled={Boolean(disabled)} saving={effortSaving} running={running} onPick={onSetEffort} onConfigure={onConfigureEffort} showDefault />
+              <EffortSwitcher onRefresh={onRefreshEffort} effort={effort} disabled={Boolean(disabled)} saving={effortSaving} running={running} onPick={onSetEffort} showDefault />
             </div>
             <div className="composer-modern-parameter composer-modern-parameter--model">
               <ModelSwitcher label={modelLabel} tabId={tabId} onPick={onSwitchModel} showTooltip />

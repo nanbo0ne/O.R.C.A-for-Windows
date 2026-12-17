@@ -212,7 +212,37 @@ export interface ToolLibrarySettings {
   proactiveToolUseEnabled: boolean;
 }
 
+export interface SessionStats {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  reasoningTokensAvailable: boolean;
+  reasoningTokensPartial: boolean;
+  cacheHitTokens: number;
+  cacheMissTokens: number;
+  requestCount: number;
+  usageRequestCount: number;
+  promptTokensComplete?: boolean;
+  completionTokensComplete?: boolean;
+  totalTokensComplete?: boolean;
+  cacheHitTokensComplete?: boolean;
+  turnCount: number;
+  toolCount: number;
+  toolDurationMs: number;
+  modelDurationMs: number;
+  averageTTFTMs: number | null;
+  outputTPS: number | null;
+  ttftSampleCount: number;
+  outputTPSSampleCount: number;
+  modelDurationSampleCount: number;
+  missing: string[] | null;
+}
+
 export interface ContextPanelInfo {
+  sessionStats?: SessionStats;
+  contextUsedAvailable?: boolean;
+  contextUsedSource?: string;
   usedTokens: number;
   windowTokens: number;
   windowConfirmed?: boolean;
@@ -354,6 +384,9 @@ export interface WorkspaceView {
 }
 
 export interface ContextInfo {
+  sessionStats?: SessionStats;
+  contextUsedAvailable?: boolean;
+  contextUsedSource?: string;
   used: number;
   window: number;
   windowConfirmed?: boolean;
@@ -681,6 +714,7 @@ export interface ModelInfo {
 }
 
 export interface EffortInfo {
+  source?: "manual" | "catalog" | "disabled";
   supported: boolean;
   current: string; // "auto" | "low" | "medium" | "high" | "xhigh" | "max"
   default: string;

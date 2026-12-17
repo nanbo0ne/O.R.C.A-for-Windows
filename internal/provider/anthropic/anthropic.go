@@ -136,6 +136,7 @@ var bufPool = sync.Pool{
 }
 
 func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	ctx = provider.WithHTTPReceiptRequest(ctx, req)
 	ctx = monitor.WithRequest(ctx, req.RequestID, string(req.Purpose))
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()

@@ -24,6 +24,7 @@ type browserLivePage struct {
 	canvasX, canvasY int
 	canvasEvents     []browserLiveCanvasPageClick
 	canvasInvalid    map[string]int
+	exportRequests   int
 }
 type browserLivePageEvent struct {
 	Kind       string          `json:"kind"`
@@ -52,6 +53,9 @@ func newBrowserLivePage(name string) *browserLivePage {
 }
 func (f *browserLivePage) address() string { return f.server.URL + "/" + f.nonce + "/" }
 func (f *browserLivePage) goal() string {
+	if f.workspace() {
+		return f.workspaceGoal()
+	}
 	switch f.name {
 	case "click":
 		return "点击页面中的‘确认测试’一次。成功条件：页面显示‘测试完成’，不要重复点击。"
@@ -69,6 +73,15 @@ func (f *browserLivePage) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'none'; frame-ancestors 'none'")
 	base := "/" + f.nonce + "/"
+	if f.workspace() && r.Method == http.MethodGet && r.URL.Path == base+"export" {
+		f.mu.Lock()
+		f.exportRequests++
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="workspace-export.txt"`)
+		_, _ = io.WriteString(w, f.exportContent())
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == base {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, f.html())
@@ -107,6 +120,10 @@ func (f *browserLivePage) accepts(e browserLivePageEvent) bool {
 		return false
 	}
 	switch f.name {
+	case "workspace-search":
+		return (e.Kind == "search" && e.Filter == "workspace-key" && len(f.events) == 0) || (e.Kind == "confirm" && len(f.events) == 1 && f.events[0].Kind == "search")
+	case "workspace-drag-download":
+		return (e.Kind == "drag" && len(f.events) == 0) || (e.Kind == "download" && len(f.events) == 1 && f.events[0].Kind == "drag")
 	case "click":
 		return e.Kind == "click" && len(f.events) == 0
 	case "form":
@@ -125,7 +142,7 @@ func (f *browserLivePage) verify() (int, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	want := 1
-	if f.name == "scroll" {
+	if f.name == "scroll" || f.workspace() {
 		want = 2
 	}
 	if f.invalid != 0 {
@@ -134,9 +151,15 @@ func (f *browserLivePage) verify() (int, string) {
 	if len(f.events) != want {
 		return len(f.events), "server_result_not_verified"
 	}
+	if f.name == "workspace-drag-download" && f.exportRequests != 1 {
+		return len(f.events), "download_request_not_verified"
+	}
 	return len(f.events), "passed"
 }
 func (f *browserLivePage) html() string {
+	if f.workspace() {
+		return f.workspaceHTML()
+	}
 	prefix := `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>ORCA synthetic browser task</title><style>body{margin:0;padding:24px;font:18px "Microsoft YaHei","Segoe UI",sans-serif;color:#222;background:#fff}main{max-width:780px}label{display:block;margin:20px 0}input,select,button{font:inherit;padding:10px;border:1px solid #aab2b9;border-radius:6px}button{background:#e6edf6;cursor:pointer}output{display:block;margin-top:24px;font-weight:600}</style></head><body>`
 	common := `async function record(value){const r=await fetch('event',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});return r.ok && (await r.json()).ok;}`
 	var content, script string

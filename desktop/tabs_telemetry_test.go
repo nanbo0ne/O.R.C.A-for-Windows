@@ -697,8 +697,8 @@ func TestContextPanelUsesLastUsageBreakdownWithTelemetryTotal(t *testing.T) {
 	app := &App{tabs: map[string]*WorkspaceTab{"tab": tab}}
 
 	panel := app.ContextPanel("tab")
-	if panel.TotalTokens != 140 {
-		t.Fatalf("context panel total tokens = %d, want telemetry total 140", panel.TotalTokens)
+	if panel.TotalTokens != 154 {
+		t.Fatalf("context panel total tokens = %d, want anonymous history 140 plus new receipt 14", panel.TotalTokens)
 	}
 	if panel.PromptTokens != 10 || panel.CompletionTokens != 4 || panel.ReasoningTokens != 2 {
 		t.Fatalf("context panel breakdown = prompt:%d completion:%d reasoning:%d, want last usage 10/4/2",

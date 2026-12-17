@@ -75,7 +75,7 @@ import type {
 export interface BrowserTab { id: string; title: string; url: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; error?: string }
 export interface BrowserDownload { id: string; tabId: string; url: string; filename: string; path: string; status: string; phase?: string; error?: string; bytesReceived: number; totalBytes: number; requiresApproval: boolean }
 export interface BrowserUpload { id: string; tabId: string; url: string; origin: string; documentId: string; generation: number; frameId: string; backendNodeId: number; multiple: boolean; accept: string; status: string; error?: string; requiresApproval: boolean }
-export interface BrowserState { supported: boolean; tabs: BrowserTab[]; activeTabId: string; busy: boolean; downloads: BrowserDownload[]; uploads: BrowserUpload[]; error?: string; approval?: { id: string; origin: string; reason: string }; taskState?: string }
+export interface BrowserState { supported: boolean; tabs: BrowserTab[]; activeTabId: string; controlledTabId?: string; pageViewports?: Record<string, { width: number; height: number }>; busy: boolean; downloads: BrowserDownload[]; uploads: BrowserUpload[]; error?: string; approval?: { id: string; origin: string; reason: string }; taskState?: string }
 export interface BrowserCommand { op: string; tabId?: string; value?: string; approvalId?: string; allow?: boolean }
 export interface BrowserViewport { x: number; y: number; width: number; height: number; scale: number; visible: boolean }
 
@@ -126,6 +126,42 @@ export interface WhaleStackStatusView {
   email?: string;
   name?: string;
   models?: string[];
+}
+
+export interface WhaleStackWalletView {
+  currency: string;
+  supported: boolean;
+  cashBalance: string;
+  cashAvailable: string;
+  cashHeld: string;
+  giftBalance: string;
+  giftAvailable: string;
+  giftHeld: string;
+  applicableGift: string;
+  giftScopeKnown: boolean;
+  keyGroupId: number;
+  billingExempt: boolean | null;
+  giftScopes: Array<{groupIds: number[]; available: string; applicable: boolean}> | null;
+  error: string;
+}
+
+export interface WhaleStackSessionCostView {
+  tabId: string;
+  sessionId: string;
+  currency: string;
+  scope: string;
+  settled: string;
+  cashSettled: string;
+  giftSettled: string;
+  requests: number;
+  settledRequests: number;
+  pendingRequests: number;
+  reconcileRequests: number;
+  unknownRequests: number;
+  allTrackedSettled: boolean;
+  coverage?: "unknown_history" | "tracked_partial" | "tracked_settled" | "attribution_incomplete" | "identity_conflict";
+  error: string;
+  wallet?: WhaleStackWalletView;
 }
 
 export interface AppBindings {
@@ -251,6 +287,7 @@ export interface AppBindings {
   SetModelForTab(tabID: string, name: string): Promise<void>;
   Effort(): Promise<EffortInfo>;
   SetEffort(level: string): Promise<void>;
+  RefreshEffortCatalog?(tabID: string): Promise<void>;
   EffortForTab(tabID: string): Promise<EffortInfo>;
   SetEffortForTab(tabID: string, level: string): Promise<void>;
   Memory(): Promise<MemoryView>;
@@ -283,6 +320,8 @@ export interface AppBindings {
   WhaleStackFinishSignIn(device: string): Promise<ProviderView>;
   WhaleStackRefreshModels(): Promise<ProviderView>;
   WhaleStackStatus(): Promise<WhaleStackStatusView>;
+  WhaleStackWallet?(): Promise<WhaleStackWalletView>;
+  WhaleStackSessionCost?(tabId: string): Promise<WhaleStackSessionCostView>;
   WhaleStackSignOut(requestID: string): Promise<void>;
   ClearProviderKey(apiKeyEnv: string): Promise<void>;
   SetPermissionMode(mode: string): Promise<void>;

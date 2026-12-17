@@ -70,16 +70,13 @@ check(
   "modern workspace actions keep stable icon slots",
 );
 check(app.includes("topicbar__overflow-menu") && css.includes(".topicbar__action--direct-utility"), "topic actions expose a narrow overflow menu");
-check(css.includes(".statusbar {\n    max-width: none;\n    gap: 6px;\n    overflow: hidden"), "narrow status bar cannot wrap or overflow");
+const railCSS = readSource("workspace.css");
 check(
-  statusBar.includes('uiStyle === "classic" ? "statusbar__details--classic"') &&
-    css.includes("container-name: statusbar;") &&
-    css.includes("@container statusbar (max-width: 760px)") &&
-    css.includes(".statusbar__details--classic") &&
-    css.includes(".statusbar:has(.statusbar__details--classic[open])") &&
-    css.includes(".statusbar__group--primary,") &&
-    css.includes(".statusbar__compact"),
-  "classic status metrics compact by statusbar container and retain secondary details",
+  statusBar.includes('name="speed"') && statusBar.includes('name="tokens"') &&
+  statusBar.includes("AnchoredPopover") && statusBar.includes("stats.ttft") &&
+  railCSS.includes("container-name: session-rail") && railCSS.includes("@container session-rail") &&
+  railCSS.includes(".session-rail__extra"),
+  "both layouts retain interactive per-session metrics and compact secondary text on narrow footers",
 );
 check(
   statusBar.includes("function currencySymbol(currency?: string): string | null") &&

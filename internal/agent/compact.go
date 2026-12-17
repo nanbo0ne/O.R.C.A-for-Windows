@@ -128,7 +128,13 @@ const checkpointSystemPrompt = `你正在执行 CONTEXT CHECKPOINT 压缩。请�
 // configured fraction of the context window. It is a no-op when compaction is
 // disabled (no window) or usage is unavailable.
 func (a *Agent) maybeCompact(ctx context.Context, u *provider.Usage) {
-	if a.contextWindow <= 0 || u == nil || u.PromptTokens == 0 {
+	a.refreshRuntimeContext()
+	if a.RuntimeContextConfirmed() {
+		if _, measured, _ := a.ContextOccupancy(); !measured {
+			return
+		}
+	}
+	if a.ContextWindow() <= 0 || u == nil || u.PromptTokens == 0 {
 		return
 	}
 	if !a.compactionBackoffUntil.IsZero() {
@@ -137,7 +143,7 @@ func (a *Agent) maybeCompact(ctx context.Context, u *provider.Usage) {
 		}
 		a.compactionBackoffUntil = time.Time{}
 	}
-	high := int(float64(a.contextWindow) * a.compactRatio)
+	high := int(float64(a.ContextWindow()) * a.compactRatio)
 	if a.autoCompactCooldown {
 		if u.PromptTokens < high {
 			a.autoCompactCooldown = false
@@ -146,12 +152,12 @@ func (a *Agent) maybeCompact(ctx context.Context, u *provider.Usage) {
 				a.compactStuck = true
 				a.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: fmt.Sprintf(
 					"Auto-compaction paused: context_window=%d is still above the %.0f%% compact threshold immediately after a CONTEXT CHECKPOINT. Raise context_window or reduce large tool output to avoid repeated checkpoints.",
-					a.contextWindow, a.compactRatio*100)})
+					a.ContextWindow(), a.compactRatio*100)})
 			}
 			return
 		}
 	}
-	soft := int(float64(a.contextWindow) * a.softCompactRatio)
+	soft := int(float64(a.ContextWindow()) * a.softCompactRatio)
 	// Between the soft ratio and the trigger, report growing context once without
 	// rewriting the prefix — a compaction here would needlessly crater the cache.
 	if u.PromptTokens >= soft && u.PromptTokens < high && !a.softCompactNoticed {
@@ -171,7 +177,7 @@ func (a *Agent) maybeCompact(ctx context.Context, u *provider.Usage) {
 	if a.compactStuck {
 		return
 	}
-	force := u.PromptTokens >= int(float64(a.contextWindow)*a.compactForceRatio)
+	force := u.PromptTokens >= int(float64(a.ContextWindow())*a.compactForceRatio)
 	// Prune before folding: when eliding stale tool results alone clears the
 	// trigger, this turn's (paid) summarize call is skipped entirely.
 	ratio := a.tokPerChar()
@@ -199,7 +205,7 @@ func (a *Agent) maybeCompact(ctx context.Context, u *provider.Usage) {
 		a.compactStuck = true
 		a.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: fmt.Sprintf(
 			"context_window=%d is too small for compaction to help (the system prompt plus one turn already exceeds %.0f%% of it); raise context_window or shrink tool output. Auto-compaction paused until the prompt drops.",
-			a.contextWindow, a.compactRatio*100)})
+			a.ContextWindow(), a.compactRatio*100)})
 	}
 }
 
@@ -288,6 +294,7 @@ func estimateTextTokens(s string) int {
 // summarize so the UI can show a "compacting…" placeholder, and a Done event
 // (carrying the summary) replaces it.
 func (a *Agent) compact(ctx context.Context, trigger, instructions string, force bool) error {
+	a.refreshRuntimeContext()
 	msgs := a.session.Snapshot()
 	head, start, ok := a.planCompaction(msgs, minCompactMessages)
 	if !ok {
@@ -338,7 +345,7 @@ func (a *Agent) compact(ctx context.Context, trigger, instructions string, force
 		a.emitCompactionAborted(trigger)
 		return err
 	}
-	tail := trimTailForCheckpoint(msgs, head, start, checkpoint, a.contextWindow, a.tailFloor())
+	tail := trimTailForCheckpoint(msgs, head, start, checkpoint, a.ContextWindow(), a.tailFloor())
 	// The token-budget pass can trim more than the summarised region. Preserve
 	// every removed original, including those extra tail messages.
 	removed := msgs[head : len(msgs)-len(tail)]
@@ -493,9 +500,9 @@ func (a *Agent) planCompaction(msgs []provider.Message, min int) (head, start in
 	if len(msgs) > 0 && msgs[0].Role == provider.RoleSystem {
 		head = 1
 	}
-	if a.contextWindow > 0 {
+	if a.ContextWindow() > 0 {
 		budget := defaultTailTokens
-		if maxByWin := int(float64(a.contextWindow) * defaultCompactTarget); maxByWin < budget {
+		if maxByWin := int(float64(a.ContextWindow()) * defaultCompactTarget); maxByWin < budget {
 			budget = maxByWin
 		}
 		start = tailStart(msgs, head, budget, a.tokPerChar(), a.tailFloor())
@@ -555,11 +562,18 @@ func tailStart(msgs []provider.Message, head, budgetTokens int, tokPerChar float
 // Falls back to ~4 chars/token before
 // any usage is known, and ignores absurd ratios.
 func (a *Agent) tokPerChar() float64 {
-	if u := a.lastUsage.Load(); u != nil && u.PromptTokens > 0 {
-		if c := charsOfMessages(a.session.Messages); c > 0 {
-			if r := float64(u.PromptTokens) / float64(c); r > 0.05 && r < 2 {
-				return r
-			}
+	if _, measured, _ := a.ContextOccupancy(); !measured {
+		return fallbackTokPerChar
+	}
+	s := a.Session()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	// The denominator belongs to the measured request, not the history after
+	// appending its answer/tools or a later user message. Old receipts lack it.
+	r := s.usage.Requests[s.usage.ContextRequestID]
+	if r.Usage != nil && r.Usage.PromptTokens > 0 && r.PromptChars > 0 {
+		if ratio := float64(r.Usage.PromptTokens) / float64(r.PromptChars); ratio > 0.05 && ratio < 2 {
+			return ratio
 		}
 	}
 	return fallbackTokPerChar
@@ -699,6 +713,13 @@ func (a *Agent) summarizeAttempt(ctx context.Context, region []provider.Message,
 		sys += "\n\nCompatibility fallback: this is an internal continuation for context compression. Do not call tools, request approvals, modify files, or perform external actions. Return only a concise handoff summary."
 	}
 	requestID := event.NewRequestID()
+	measurement := newRequestMeasurement(requestID, false)
+	parentTurnID, _ := ParentTurn(ctx)
+	a.sink.Emit(event.Event{Kind: event.ChildStarted, RequestID: requestID, ParentTurnID: parentTurnID, ChildID: RequestLifecyclePrefix + a.session.ConversationID()})
+	defer func() {
+		a.session.RecordRequest(measurement.receipt())
+		a.sink.Emit(event.Event{Kind: event.ChildDone, RequestID: requestID, ParentTurnID: parentTurnID, ChildID: RequestLifecyclePrefix + a.session.ConversationID(), Usage: measurement.receipt().Usage})
+	}()
 	requestPricing := a.pricing.SnapshotAt(time.Now())
 	var usage *provider.Usage
 	defer func() {
@@ -736,15 +757,17 @@ func (a *Agent) summarizeAttempt(ctx context.Context, region []provider.Message,
 			return "", provider.NoRequestReplay(provider.CancellationError(ctx))
 		case next, ok := <-ch:
 			if !ok {
+				measurement.finish()
 				return "", completionFailure(ctx, provider.NoRequestReplay(errors.New("summary stream ended without a completion marker")))
 			}
 			chunk = next
 		}
+		measurement.observe(chunk)
 		switch chunk.Type {
 		case provider.ChunkText:
 			b.WriteString(chunk.Text)
 		case provider.ChunkUsage:
-			usage = chunk.Usage
+			usage = MergeUsage(usage, chunk.Usage)
 		case provider.ChunkError:
 			if chunk.Err == nil {
 				return "", completionFailure(ctx, provider.NoRequestReplay(errors.New("summary stream failed without an error detail")))

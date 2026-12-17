@@ -28,7 +28,7 @@ type PruneStats struct {
 // compaction is disabled (no context window).
 func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
 	var st PruneStats
-	if a.contextWindow <= 0 {
+	if a.ContextWindow() <= 0 {
 		return st, nil
 	}
 	msgs := a.session.Messages

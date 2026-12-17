@@ -79,7 +79,7 @@ async function bootstrap(mock, emit, fixture) {
 }
 
 async function appPage(browser, report, { url, style = 'modern', language = 'en', history = [], detailed = false, providerKinds,
-  providers, oldProviderDefault = false, width = 1366, browserAvailable = false, pickExportPath, slowNativeDialogs = false } = {}) {
+  beforeMount, providers, oldProviderDefault = false, width = 1366, browserAvailable = false, pickExportPath, slowNativeDialogs = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1, locale: language === 'zh' ? 'zh-CN' : 'en-US' });
   await context.addInitScript(({ style, language }) => {
     localStorage.setItem('orca-ui-style', style);
@@ -94,12 +94,18 @@ async function appPage(browser, report, { url, style = 'modern', language = 'en'
       return route.abort('blockedbyclient');
     }
     if (requestURL.pathname === '/src/lib/bridge.ts') {
+      // Vite's HMR timestamp must not create a second event bus: the fixture
+      // imports the canonical module before the real controller subscribes.
+      if (requestURL.searchParams.has('t')) {
+        return route.fulfill({ contentType: 'application/javascript', body: 'export * from "/src/lib/bridge.ts";' });
+      }
       const response = await route.fetch();
       return route.fulfill({ response, body: `${await response.text()}\nexport const __regressionMock = getMock();\nexport const __regressionEmit = emit;\n` });
     }
     if (requestURL.pathname === '/src/main.tsx') {
       const response = await route.fetch();
-      const setup = `const {__regressionMock, __regressionEmit} = await import('/src/lib/bridge.ts');\nawait (${bootstrap.toString()})(__regressionMock, __regressionEmit, ${JSON.stringify(fixture)});\n`;
+      let setup = `const {__regressionMock, __regressionEmit} = await import('/src/lib/bridge.ts');\nawait (${bootstrap.toString()})(__regressionMock, __regressionEmit, ${JSON.stringify(fixture)});\n`;
+      if (beforeMount) setup += `await (${beforeMount.toString()})(__regressionMock, __regressionEmit);\n`;
       return route.fulfill({ response, body: setup + await response.text() });
     }
     if (oldProviderDefault && requestURL.pathname === '/src/components/SettingsPanel.tsx') {
@@ -118,7 +124,12 @@ async function appPage(browser, report, { url, style = 'modern', language = 'en'
   page.on('requestfailed', request => report.requestFailures.push({ url: request.url(), error: request.failure()?.errorText }));
   await page.goto(url.href);
   await page.locator('.startup-splash').waitFor({ state: 'detached', timeout: 20000 });
-  await page.locator('.transcript').waitFor();
+  try {
+    await page.locator('.transcript').waitFor();
+  } catch (error) {
+    console.error(report.pageErrors, report.consoleErrors, report.requestFailures);
+    throw error;
+  }
   await page.waitForFunction(() => document.documentElement.dataset.uiStyle === window.localStorage.getItem('orca-ui-style'));
   await page.evaluate(() => document.fonts.ready);
   await settle(page);
@@ -131,7 +142,16 @@ async function panels(page, style, left, right) {
     : ['.modern-chrome__sidebar-toggle', '.modern-chrome__workspace-actions button[aria-pressed]'];
   for (const [index, expanded] of [left, right].entries()) {
     const button = page.locator(selectors[index]).last();
+    if (await button.isDisabled()) continue;
     if ((await button.getAttribute('aria-pressed') === 'true') !== expanded) await button.click();
+    if (index === 1 && expanded && page.viewportSize().width < 1180) {
+      // Compact mode opens a full-width surface; return to the transcript
+      // before measuring the reading rail and scroll position.
+      const dock = page.locator('.layout--workspace-maximized .workbench-dock:visible');
+      await dock.waitFor({ timeout: 4000 });
+      await dock.locator('.dock-header > .dock-icon').last().click();
+      await dock.waitFor({ state: 'hidden', timeout: 4000 });
+    }
   }
   await settle(page);
   return { left: await page.locator(selectors[0]).last().getAttribute('aria-pressed') === 'true',
@@ -308,11 +328,15 @@ async function run() {
     const { page, context } = await appPage(browser, report, { url, history: historyFixture() });
     await startRunning(page);
     check(report, await page.locator('.tool--running').count() === 1, 'Real controller events render one running tool');
+    const groups = page.locator('.timeline-process-group__head');
+    // History turn 4, second group, contains the synthetic failure. Compact
+    // mode folds settled groups; expand the one whose diagnostics we check.
+    await groups.nth(7).click({ timeout: 4000 });
     check(report, await page.locator('.tool--error').count() === 1, 'History decoder restores the failed tool');
     check(report, await page.locator('.timeline-process-group').count() === 19, 'History and live hidden reasoning merge adjacent tools without merging real text boundaries');
     check(report, await page.locator('.reasoning__body').count() === 0, 'Compact history hides reasoning');
-    await page.locator('.tool--error .process-card__head').click();
-    await page.locator('.tool--error .code code').first().waitFor();
+    await page.locator('.tool--error .process-card__head').click({ timeout: 4000 });
+    await page.locator('.tool--error .code code').first().waitFor({ timeout: 4000 });
     check(report, (await page.locator('.tool--error .code').allTextContents()).some(text => text.length > 1000), 'Expanded real tool output contains the unbroken long-line fixture');
 
     for (const state of ['running', 'failed']) {
@@ -321,6 +345,7 @@ async function run() {
           { kind: 'tool_result', turnId: 'live-turn', tool: { id: 'shell-live-second', name: 'bash', output: 'Error: live fixture failed', err: 'fixture failure', readOnly: false } },
           { kind: 'turn_done', turnId: 'live-turn', outcome: 'failed' },
         ]);
+        if ((await groups.last().getAttribute('aria-expanded')) === 'false') await groups.last().click();
         check(report, await page.locator('.tool--running').count() === 0 && await page.locator('.tool--error').count() === 2, 'Failed live turn retains both error diagnostics and stops its spinner');
       }
       for (const width of widths) {

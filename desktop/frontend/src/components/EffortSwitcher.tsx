@@ -10,7 +10,7 @@ export function EffortSwitcher({
   effort,
   disabled,
   onPick,
-  onConfigure,
+  onRefresh,
   showDefault = false,
   saving = false,
   running = false,
@@ -18,7 +18,7 @@ export function EffortSwitcher({
   effort?: EffortInfo;
   disabled: boolean;
   onPick: (level: string) => Promise<void> | void;
-  onConfigure?: () => void;
+  onRefresh?: () => void;
   showDefault?: boolean;
   saving?: boolean;
   running?: boolean;
@@ -31,6 +31,10 @@ export function EffortSwitcher({
   const closeTimerRef = useRef<number | null>(null);
   const levels = asArray(effort?.levels);
   const current = effort?.current || "auto";
+  const levelLabel = (level: string) => level === "auto" ? t("status.effortAutomatic") : level === "none" ? t("status.effortOff") : level;
+  const effectiveDefault = current === "auto" && effort?.source === "catalog" && effort.default && effort.default !== "auto"
+    ? levelLabel(effort.default) : "";
+  const triggerLabel = effectiveDefault ? `${levelLabel(current)} · ${effectiveDefault}` : levelLabel(current);
   const supported = Boolean(effort?.supported && levels.length > 0);
   const locked = disabled || saving || running;
   const hint = saving ? t("status.effortSaving") : running ? t("status.effortRunningHint") : undefined;
@@ -50,7 +54,8 @@ export function EffortSwitcher({
     clearCloseTimer();
     setClosing(false);
     setOpen(true);
-  }, [clearCloseTimer, locked]);
+    onRefresh?.();
+  }, [clearCloseTimer, locked, onRefresh]);
 
   const closeMenu = useCallback((afterClose?: () => void) => {
     if (menuRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
@@ -113,7 +118,7 @@ export function EffortSwitcher({
         title={hint ? `${hint} ${title}` : title}
         aria-busy={saving}
         aria-description={hint}
-        aria-label={`${t("status.effortTitle")}: ${supported ? current : t("status.effortModelDefault")}`}
+        aria-label={`${t("status.effortTitle")}: ${supported ? triggerLabel : t("status.effortModelDefault")}`}
         aria-haspopup={supported ? "listbox" : "dialog"}
         aria-expanded={open && !closing && !locked}
         onKeyDown={(event) => {
@@ -122,7 +127,9 @@ export function EffortSwitcher({
         onClick={() => (open || closing ? closeMenu() : openMenu())}
       >
         <Gauge size={13} className="modelsw__kind" />
-        <span className="modelsw__label">{saving ? t("status.effortSaving") : supported ? current : t("status.effortModelDefault")}</span>
+        <span className="modelsw__label">{saving ? t("status.effortSaving") : !supported ? t("status.effortModelDefault") : <>
+          {levelLabel(current)}{effectiveDefault && <span className="effortsw__effective"> · {effectiveDefault}</span>}
+        </>}</span>
         <ChevronsUpDown size={11} />
       </button>
       <AnchoredPopover
@@ -134,26 +141,30 @@ export function EffortSwitcher({
         align="end"
       >
         {supported ? <div ref={menuRef} onKeyDown={navigate} role="listbox" aria-label={t("status.effortTitle")}>
+          <div className="effortsw__heading">
+            <span>{t("status.effortTitle")}</span>
+            {effort?.source === "manual" && <small>{t("status.effortManual")}</small>}
+            {effort?.source === "catalog" && <small>{t("status.effortOnline")}</small>}
+          </div>
           {levels.map((level) => (
             <button
               key={level}
               type="button"
               role="option"
+              data-level={level}
               aria-selected={level === current}
               disabled={locked || closing}
               title={level === "auto" ? autoTitle : undefined}
               className={`modelsw__item ${level === current ? "modelsw__item--current" : ""}`}
               onClick={() => pick(level)}
             >
-              <span className="modelsw__model">{level}</span>
+              <span className="modelsw__model">{levelLabel(level)}</span>
+              {level !== "auto" && level === effort?.default && <span className="effortsw__badge">{t("status.effortModelDefault")}</span>}
               {level === current && <Check size={13} className="modelsw__check" />}
             </button>
           ))}
         </div> : <div ref={menuRef} className="effortsw__default" role="dialog" aria-label={t("status.effortTitle")}>
           <p>{t("status.effortModelDefaultHint")}</p>
-          {onConfigure && <button type="button" disabled={locked || closing} className="modelsw__item" onClick={() => closeMenu(onConfigure)}>
-            {t("settings.modelsProviders")}
-          </button>}
         </div>}
       </AnchoredPopover>
     </div>

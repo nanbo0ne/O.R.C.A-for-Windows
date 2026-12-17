@@ -3,12 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import { asArray } from "../lib/array";
+import { occupancy, sessionMetrics } from "../lib/sessionMetrics";
 import { app } from "../lib/bridge";
-import {
-  computeContextPanelUsage,
-  formatContextPanelMoney,
-  resolveContextPanelRequestCount,
-} from "../lib/contextPanelUsage";
+import { formatContextPanelMoney } from "../lib/contextPanelUsage";
 import { useT, type Translator } from "../lib/i18n";
 import type { DictKey } from "../locales/en";
 import type { ContextInfo, ContextPanelInfo, WireUsage } from "../lib/types";
@@ -28,10 +25,6 @@ interface ContextPanelProps {
   onOpenWorkspaceChangeFile?: (path: string) => void;
 }
 
-function fmtTokens(n: number): string {
-  if (n >= 1000) return `${Math.round(n / 1000)}k`;
-  return String(n);
-}
 
 function fmtTime(ms?: number): string {
   if (!ms) return "";
@@ -144,52 +137,26 @@ export function ContextPanel({
   }, [refresh, refreshKey]);
 
   const info = infoState && infoState.tabId === tabId ? infoState.info : null;
-  const {
-    usedTokens,
-    contextAvailable,
-    windowTokens,
-    totalTokens,
-    reasoningTokens,
-    sessionReasoningTokensAvailable,
-    sessionReasoningTokensPartial,
-    cacheHitTokens,
-    cacheMissTokens,
-    currentPromptTokens,
-    currentOutputTokens,
-    currentTotalTokens,
-    currentRequestAvailable,
-    currentReasoningTokens,
-    currentReasoningTokensAvailable,
-  } = computeContextPanelUsage({ context, info, usage, sessionTokens });
-  const currency = (info?.sessionCurrency || context?.sessionCurrency || sessionCurrency || usage?.currency || "").trim();
-  const costAvailable = currency.length > 0 && (info?.costAvailable === true || context?.costAvailable === true || usage?.costAvailable === true);
-  const cost = info?.costAvailable === true
-    ? (info.sessionCost ?? info.sessionCostUsd ?? 0)
-    : context?.costAvailable === true
-      ? (context.sessionCost ?? context.sessionCostUsd ?? sessionCost ?? 0)
-      : usage?.costAvailable === true
-        ? (sessionCost ?? usage.cost ?? usage.costUsd ?? 0)
-        : 0;
+  const metrics = sessionMetrics(context, info);
+  const { total, prompt, reasoning, partialReasoning, hasReasoning, output, residual, requests, cachePercent } = metrics;
+  const windowUsage = occupancy(context, info);
+  const compactPct = context?.compactRatio ? Math.round(context.compactRatio * 100) : 0;
   const readFiles = asArray(info?.readFiles);
   const changedFiles = asArray(info?.changedFiles);
-
-  const hasContextWindow = windowTokens > 0;
-  const usagePct = hasContextWindow ? Math.min(100, Math.round((usedTokens / windowTokens) * 100)) : null;
-  const compactPct = context?.compactRatio ? Math.round(context.compactRatio * 100) : 0;
-  const cachePct = cacheHitTokens + cacheMissTokens > 0
-    ? Math.round((cacheHitTokens / (cacheHitTokens + cacheMissTokens)) * 100)
-    : 0;
-  const eventTimes = [
-    ...readFiles.map((file) => file.time),
-    ...changedFiles.map((file) => file.latestTime ?? 0),
-  ].filter((time) => time > 0);
-  const derivedElapsed = eventTimes.length > 1 ? Math.max(...eventTimes) - Math.min(...eventTimes) : 0;
-  const elapsed = info?.elapsedMs && info.elapsedMs > 0 ? info.elapsedMs : derivedElapsed;
-  const requestCount = resolveContextPanelRequestCount(info, context);
-  const hasCacheData = cacheHitTokens + cacheMissTokens > 0;
-  const cumulativeReasoning = sessionReasoningTokensAvailable
-    ? `${reasoningTokens.toLocaleString()}${sessionReasoningTokensPartial ? ` (${t("context.reasoningPartial")})` : ""}`
-    : t("context.reasoningNotProvided");
+  const currency = (context?.sessionCurrency || info?.sessionCurrency || sessionCurrency || usage?.currency || "").trim();
+  const cost = context?.costAvailable ? context.sessionCost ?? context.sessionCostUsd ?? sessionCost
+    : info?.costAvailable ? info.sessionCost ?? info.sessionCostUsd : undefined;
+  const elapsed = context?.elapsedMs ?? info?.elapsedMs ?? 0;
+  const totalKnown = metrics.totalKnown;
+  const fullTotal = metrics.stats ? total : total || (context?.sessionTokens ?? sessionTokens ?? info?.totalTokens ?? 0);
+  const unavailable = t("stats.unavailable");
+  const outputLabel = !hasReasoning ? "context.outputIncludesReasoning" : partialReasoning ? "stats.outputPartial" : "context.output";
+  const segments = [
+    { name: "prompt", tokens: prompt },
+    { name: "completion", tokens: output },
+    { name: "reasoning", tokens: reasoning },
+    { name: "other", tokens: residual },
+  ];
   const readRows = readFiles.map((f, i) => ({
     key: `${f.path}-${i}`,
     path: f.path,
@@ -204,69 +171,51 @@ export function ContextPanel({
     time: fmtTime(f.latestTime),
     detail: asArray(f.turns).length > 0 ? `T${asArray(f.turns).join(",")}` : "",
   }));
-  const health = contextHealth(usagePct ?? 0, cachePct, readRows.length);
+  const health = contextHealth(windowUsage.pct ?? 0, cachePercent ?? 0, readRows.length);
 
   return (
     <div className="context-panel">
       <div className="context-panel__body">
         <section className="context-panel__overview">
           <section className="context-panel__usage">
-            <SectionHeading title={t("context.windowTitle")} meta={t("context.windowSubtitle")} />
+            <SectionHeading title={t("context.windowTitle")} meta={windowUsage.label} />
             <div className="context-panel__usage-visual">
-              <div className="context-panel__usage-summary">
-                <div className="context-panel__usage-copy">
-                  <strong>{contextAvailable ? fmtTokens(usedTokens) : t("context.reasoningNotProvided")}</strong>
-                  {hasContextWindow && <span>/ {fmtTokens(windowTokens)} tokens</span>}
-                </div>
-                {usagePct !== null && <div className="context-panel__percent">{usagePct}%</div>}
+              <div className="context-panel__usage-copy">
+                <strong>{windowUsage.available ? windowUsage.used.toLocaleString() : unavailable}</strong>
+                {windowUsage.window > 0 && <span>/ {windowUsage.window.toLocaleString()} tokens</span>}
               </div>
-              {hasContextWindow && <div className="context-panel__usage-track" aria-hidden="true">
-                <span className="context-panel__usage-segment context-panel__usage-segment--prompt" style={{ width: `${usagePct ?? 0}%` }} />
-                {compactPct > 0 && <span className="context-panel__compact-marker" style={{ left: `${Math.min(100, Math.max(0, compactPct))}%` }} />}
-              </div>}
-              {compactPct > 0 && (
-                <div className="context-panel__usage-note">
-                  <span>{t("context.compaction")}</span>
-                  <strong>{compactPct}%</strong>
+              {windowUsage.window > 0 && (
+                <div className="context-panel__usage-track" aria-hidden="true">
+                  <span className="context-panel__usage-segment context-panel__usage-segment--prompt" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }} />
+                  {compactPct > 0 && <span className="context-panel__compact-marker" style={{ left: Math.min(100, compactPct) + "%" }} />}
                 </div>
               )}
+              <div className="context-panel__usage-note">
+                <span className={`session-health session-health--${health.tone}`}>{!windowUsage.available ? unavailable : windowUsage.estimated ? t(windowUsage.lastMeasured ? "stats.lastMeasured" : "stats.estimated") : t(health.shortKey, health.vars)}</span>
+                {compactPct > 0 && <span>{t("stats.limit")} {compactPct}%</span>}
+              </div>
             </div>
           </section>
           <section className="context-panel__section">
-            <SectionHeading title={t("context.latestRequest")} />
-            {currentRequestAvailable ? <div className="context-panel__breakdown">
-              <TokenLegend label={t("context.prompt")} value={currentPromptTokens} color="prompt" />
-              <TokenLegend label={t(currentReasoningTokensAvailable ? "context.output" : "context.outputIncludesReasoning")} value={currentOutputTokens} color="completion" />
-              <TokenLegend label={t("context.reasoning")} value={currentReasoningTokensAvailable ? currentReasoningTokens.toLocaleString() : t("context.reasoningNotProvided")} color="reasoning" />
+            <SectionHeading title={t("context.cumulativeUsage")} meta={metrics.partial ? t("stats.partial") : undefined} />
+            {metrics.split && <div className="session-distribution" aria-hidden="true">
+              {segments.filter((s) => s.tokens > 0).map((s) => <span key={s.name} data-segment={s.name} style={{ flexGrow: s.tokens }} />)}
+            </div>}
+            <div className="context-panel__breakdown">
+              <TokenLegend label={t("stats.input")} value={metrics.promptKnown ? prompt : unavailable} color="prompt" />
+              <TokenLegend label={t(outputLabel)} value={metrics.completionKnown ? output : unavailable} color="completion" />
+              <TokenLegend label={t("stats.reasoning")} value={hasReasoning ? reasoning.toLocaleString() + (partialReasoning ? " · " + t("context.reasoningPartial") : "") : t("context.reasoningNotProvided")} color="reasoning" />
+              {residual > 0 && metrics.split && <TokenLegend label={t("stats.other")} value={residual} color="other" />}
               <div className="context-panel__total">
                 <span>{t("context.total")}</span>
-                <strong>{currentTotalTokens.toLocaleString()}</strong>
+                <strong>{totalKnown || fullTotal > 0 ? fullTotal.toLocaleString() : unavailable}</strong>
               </div>
-            </div> : <div className="context-panel__breakdown">
-              <TokenLegend label={t("context.total")} value={t("context.reasoningNotProvided")} color="other" />
-            </div>}
-          </section>
-          <section className="context-panel__section">
-            <SectionHeading title={t("context.cumulativeUsage")} />
+            </div>
             <div className="context-panel__stats">
-              <MetricCard label={t("context.sessionTokens")} value={totalTokens > 0 ? totalTokens.toLocaleString() : "-"} />
-              <MetricCard label={t("context.reasoningSubset")} value={cumulativeReasoning} />
-              <MetricCard label={t("context.requests")} value={requestCount > 0 ? String(requestCount) : "-"} />
+              {cachePercent != null && <MetricCard label={t("context.cacheHit")} value={cachePercent + "%"} tone="accent" />}
+              <MetricCard label={t("context.requests")} value={requests ? String(requests) + (metrics.historyGap ? "+" : "") : "-"} />
               <MetricCard label={t("context.time")} value={fmtDuration(elapsed, t)} />
-            </div>
-          </section>
-          {(costAvailable || hasCacheData) && <section className="context-panel__section">
-            <SectionHeading title={t("context.costMetrics")} />
-            <div className="context-panel__stats">
-              {hasCacheData && <MetricCard label={t("context.cacheHit")} value={`${cachePct}%`} tone="accent" />}
-              {costAvailable && <MetricCard label={t("context.sessionCost")} value={formatContextPanelMoney(cost, currency)} />}
-            </div>
-          </section>}
-          <section className="context-panel__section context-panel__section--status">
-            <SectionHeading title={t("context.sessionStatus")} />
-            <div className="context-panel__stats">
-              <MetricCard label={t("context.health")} value={t(health.shortKey, health.vars)} tone={health.tone} />
-              <MetricCard label={t("context.compaction")} value={compactPct > 0 ? `${compactPct}%` : "-"} />
+              {cost != null && currency && !context?.modelRef?.startsWith("鲸栈/") && <MetricCard label={t("context.sessionCost")} value={formatContextPanelMoney(cost, currency)} />}
             </div>
           </section>
           <PreviewSection

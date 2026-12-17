@@ -48,17 +48,14 @@ func (s *browserService) handlePopup(t *browserTask) (retErr error) {
 	t.budget.actions++
 	t.popup = nil
 	t.tab = id
+	t.visited[id] = true
 	receipt := s.startExecutionLocked(t, "", "", browserhost.Action{Kind: "popup", URL: p.url})
 	_, origin, _ := browserURL(p.url)
 	t.origins[origin] = true
 	t.consents = append(t.consents, BrowserConsent{Origin: origin, Model: t.model, Reason: p.approval.Reason})
 	s.tabs[id] = &browserTab{Tab: browserhost.Tab{ID: id, URL: p.url, Zoom: 1}, owner: t.owner}
 	o.tabs = append(o.tabs, id)
-	o.active = id
 	o.taskState = "running"
-	v := o.viewport
-	v.TabID = id
-	show := s.shownOwner == t.owner && v.Visible
 	s.mu.Unlock()
 	defer func() { s.finishExecution(t, receipt, retErr) }()
 	if err := s.host.Create(t.ctx, filepath.Join(s.root, t.profile), id, p.url); err != nil {
@@ -70,11 +67,7 @@ func (s *browserService) handlePopup(t *browserTask) (retErr error) {
 		tab.created = true
 	}
 	s.mu.Unlock()
-	if show {
-		if err := s.host.Present(t.ctx, v); err != nil {
-			return err
-		}
-	}
+	s.notify(t.owner)
 	return s.waitTabReady(t.ctx, id)
 }
 func (s *browserService) waitTabReady(ctx context.Context, id string) error {
@@ -104,6 +97,40 @@ func (s *browserService) waitTabReady(ctx context.Context, id string) error {
 		}
 	}
 }
+
+// Wait only for downloads requested by this live task. The page's own success
+// text is not evidence that a file was approved and atomically published.
+func (s *browserService) awaitTaskDownloads(t *browserTask) (int, error) {
+	for {
+		s.mu.Lock()
+		if err := s.checkTaskLocked(t); err != nil {
+			s.mu.Unlock()
+			return 0, err
+		}
+		done, pending := 0, false
+		for id := range t.downloads {
+			switch s.downloads[id].Status {
+			case "completed":
+				done++
+			case "pending", "inProgress":
+				pending = true
+			default:
+				s.mu.Unlock()
+				return 0, errors.New("browser download not completed; do not repeat the download click")
+			}
+		}
+		s.mu.Unlock()
+		if !pending {
+			return done, nil
+		}
+		select {
+		case <-t.ctx.Done():
+			return 0, t.ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
 func (s *browserService) waitUploads(t *browserTask) error {
 	for {
 		s.mu.Lock()

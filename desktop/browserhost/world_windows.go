@@ -55,8 +55,12 @@ func (h *Host) approvedHitReason(ctx context.Context, id, ref string, x, y float
 		// a wheel scroll even though the point is on the approved node. The page
 		// can answer the same question with elementFromPoint, under the same
 		// ownership, disabled, frame and protected-input rules.
-		if fallback, ferr := h.approvedHitInPage(ctx, id, ref, x, y); ferr == nil {
-			return fallback, "page-hit:" + strconv.FormatBool(fallback)
+		// elementFromPoint retargets closed shadows to their host. A fallback
+		// cannot prove the real target when any opaque document boundary exists.
+		if h.screenshotBoundary(ctx, id) == "" {
+			if fallback, ferr := h.approvedHitInPage(ctx, id, ref, x, y); ferr == nil {
+				return fallback, "page-hit:" + strconv.FormatBool(fallback)
+			}
 		}
 		return false, "nodeAt:" + errText(err) + " id=" + strconv.FormatInt(hit.BackendNodeID, 10)
 	}
@@ -76,7 +80,7 @@ func (h *Host) approvedHitReason(ctx context.Context, id, ref string, x, y float
 	}()
 	data, err = h.cdp(ctx, id, "Runtime.callFunctionOn", map[string]any{
 		"objectId": resolved.Object.ID, "returnByValue": true, "arguments": []map[string]any{{"value": ref}},
-		"functionDeclaration": `function(ref){const hit=this.nodeType===3?this.parentElement:this;const target=ref?window.__orcaObserved?.get(ref):hit;if(!hit||!target||!target.isConnected||target.disabled)return false;if(hit.ownerDocument!==document||target.ownerDocument!==document)return false;if(hit.closest('iframe,frame,object,embed'))return false;const root=hit.getRootNode();const sameTree=hit===target||target.contains(hit);const ownShadow=root&&root.host&&(root.host===target||target.contains(root.host));if(!sameTree&&!ownShadow)return false;if(!ref&&hit.tagName!=='CANVAS')return false;const sensitive=e=>e&&(e.type==='password'||e.type==='file'||/cc-|one-time-code/i.test(e.autocomplete||''));return ![hit.closest('input,textarea,[contenteditable]'),target.closest('input,textarea,[contenteditable]'),hit.closest('label')?.control,target.closest('label')?.control].some(sensitive);}`,
+		"functionDeclaration": `function(ref){const hit=this.nodeType===3?this.parentElement:this;const target=ref?window.__orcaObserved?.get(ref):hit;if(!hit||!target||!target.isConnected||target.disabled)return false;if(hit.ownerDocument!==document||target.ownerDocument!==document)return false;if(hit.closest('iframe,frame,object,embed'))return false;const root=hit.getRootNode();if(root?.mode==='closed')return false;const sameTree=hit===target||target.contains(hit);const ownShadow=root&&root.host&&(root.host===target||target.contains(root.host));if(!sameTree&&!ownShadow)return false;if(!ref&&hit.tagName!=='CANVAS')return false;const sensitive=e=>e&&(e.type==='password'||e.type==='file'||/cc-|one-time-code/i.test(e.autocomplete||''));return ![hit.closest('input,textarea,[contenteditable]'),target.closest('input,textarea,[contenteditable]'),hit.closest('label')?.control,target.closest('label')?.control].some(sensitive);}`,
 	})
 	var result struct {
 		Result struct {

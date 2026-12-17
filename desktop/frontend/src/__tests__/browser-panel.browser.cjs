@@ -153,7 +153,7 @@ const path = require('node:path');
       await page.waitForFunction(() => document.querySelector('.browser-panel')?.getAttribute('data-native-visible') === 'true', { timeout: 8000 });
       const geometry = await page.evaluate(() => {
         const rect = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom }; };
-        const activeTab = document.querySelector('.browser-panel [role="tab"][aria-selected="true"]');
+        const activeTab = document.querySelector('.dock-tabs [role="tab"][aria-selected="true"]');
         const activeStyle = activeTab ? getComputedStyle(activeTab.parentElement) : null;
         return {
           panel: rect('.browser-panel'), viewport: rect('.browser-panel__viewport'), dock: rect('.workbench-dock__body'),
@@ -215,7 +215,7 @@ const path = require('node:path');
     let rejected = false;
     try { await blocked.page.locator('.app-chrome [aria-label="Browser"]').click({ trial: true, timeout: 700 }); }
     catch (error) { rejected = /intercepts pointer events/.test(error.message); }
-    qa.check(report, rejected && await blocked.page.locator('.browser-panel').count() === 0, 'Negative control rejects a permanently obstructed entry without bypassing actionability');
+    qa.check(report, rejected && await blocked.page.locator('.browser-panel').isHidden() && !await blocked.page.locator('[data-native-visible="true"]').count(), 'Negative control rejects a permanently obstructed entry without bypassing actionability');
     await blocked.context.close();
 
     const gated = await qa.appPage(browser, report, { url, style: 'classic', width: 1024, browserAvailable: false });

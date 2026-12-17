@@ -25,6 +25,7 @@ import (
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
 
 const (
@@ -208,11 +209,15 @@ func (a *App) persistWhaleSignIn(attempt *whaleSignInAttempt, session whaleStack
 }
 
 type whaleModel struct {
-	ID         string `json:"id"`
-	Display    string `json:"display_name"`
-	Context    int    `json:"context_length"`
-	Vision     *bool  `json:"vision"`
-	Generation int64  `json:"generation"`
+	Capabilities openai.CatalogCapabilities `json:"capabilities"`
+	Reasoning    openai.CatalogReasoning    `json:"reasoning"`
+	ID           string                     `json:"id"`
+	Identity     string                     `json:"model_identity"`
+	OriginalName string                     `json:"originalName"`
+	Display      string                     `json:"display_name"`
+	Context      int                        `json:"context_length"`
+	Vision       *bool                      `json:"vision"`
+	Generation   int64                      `json:"generation"`
 }
 type whaleCatalog []whaleModel
 
@@ -236,6 +241,15 @@ func publishWhaleCatalog(url, key string, c whaleCatalog) {
 	defer whaleLive.Unlock()
 	whaleLive.owner = whaleOwner(url, key)
 	whaleLive.rows = c
+	reasoning := make(map[string]openai.CatalogReasoning, len(c))
+	for _, m := range c {
+		weight := m.OriginalName
+		if weight == "" {
+			weight = m.Display
+		}
+		reasoning[m.ID] = m.Capabilities.Resolve(m.Reasoning, m.ID, weight, m.Generation, m.Context)
+	}
+	openai.PublishReasoning(whaleStackProvider, url, key, reasoning)
 }
 func loadedWhaleCatalog(url, key string) whaleCatalog {
 	whaleLive.RLock()
@@ -310,12 +324,41 @@ func (a *App) WhaleStackRefreshModels() (ProviderView, error) {
 	a.whaleSignIn.catalogRevision++
 	revision := a.whaleSignIn.catalogRevision
 	url, key := entry.BaseURL, entry.APIKey()
+	hadLens := entry.HasModel("lens-main")
 	a.whaleSignIn.mu.Unlock()
-	catalog, err := fetchWhaleCatalog(a.whaleSignInClient(), url, key)
-	if err != nil {
-		return ProviderView{}, err
+	// During a slot change the relay can publish an empty model list for a
+	// moment. Confirm a removal before persisting it, never retry inference.
+	var catalog whaleCatalog
+	for _, delay := range []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond} {
+		if delay > 0 {
+			if err := a.waitWhaleRefresh(revision, delay); err != nil {
+				return ProviderView{}, err
+			}
+		}
+		var err error
+		catalog, err = fetchWhaleCatalog(a.whaleSignInClient(), url, key)
+		if err != nil {
+			return ProviderView{}, err
+		}
+		if !hadLens || len(catalog) > 0 {
+			break
+		}
 	}
 	return a.commitWhaleCatalogRefresh(revision, url, key, catalog)
+}
+
+func (a *App) waitWhaleRefresh(revision uint64, delay time.Duration) error {
+	select {
+	case <-time.After(delay):
+	case <-a.bootContext().Done():
+		return context.Canceled
+	}
+	a.whaleSignIn.mu.Lock()
+	defer a.whaleSignIn.mu.Unlock()
+	if revision != a.whaleSignIn.catalogRevision {
+		return errors.New("登录账户或模型目录已变化，请重新刷新")
+	}
+	return nil
 }
 
 // Recheck ownership under the same locks as sign-in/out, including when a

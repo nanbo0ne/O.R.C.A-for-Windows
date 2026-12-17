@@ -643,7 +643,7 @@ window.addEventListener("unhandledrejection",e=>failures.push("promise:"+String(
 const report=(stage,error="")=>{
  const panel=document.querySelector(".browser-panel"),view=document.querySelector(".browser-panel__viewport"),input=document.querySelector(".browser-panel__address input");
  const onboarding=document.querySelector(".onboarding [role=dialog][aria-modal=true]"),skip=onboarding?.querySelector("button.onboarding__skip");
- const tabs=[...document.querySelectorAll(".browser-panel__tab [role=tab]")],tab=tabs.find(x=>x.getAttribute("aria-selected")==="true")||tabs[0],p=view?.getBoundingClientRect(),r=panel?.getBoundingClientRect();
+ const tabs=[...document.querySelectorAll(".dock-tab [role=tab]")].filter(x=>x.querySelector("svg.lucide-globe")),tab=tabs.find(x=>x.getAttribute("aria-selected")==="true")||tabs[0],p=view?.getBoundingClientRect(),r=panel?.getBoundingClientRect();
  return window.go.main.BrowserWailsUIFixture.ReportBrowserUI(JSON.stringify({stage,phase,error,onboardingVisible:!!onboarding,onboardingSkipLabel:skip?.textContent?.trim()||onboardingSkipLabel,tabCount:tabs.length,selectedTabs:tabs.filter(x=>x.getAttribute("aria-selected")==="true").length,nativeVisible:panel?.dataset.nativeVisible||"",owner:panel?.dataset.ownerTabId||"",address:input?.value||"",title:tab?.textContent||"",panelWidth:r?.width||0,panelHeight:r?.height||0,viewportX:p?.x||0,viewportY:p?.y||0,viewportWidth:p?.width||0,viewportHeight:p?.height||0}));
 };
 const wait=async(fn,label)=>{const end=Date.now()+12000;while(Date.now()<end){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,100));}const alerts=[...document.querySelectorAll("[role=alert]")].map(e=>e.innerText).join(" | ");throw new Error("timeout: "+label+"; alerts="+alerts+"; failures="+failures.join(" | "));};
@@ -651,16 +651,30 @@ try{
  phase="locate-onboarding-skip";const onboarding=await wait(()=>document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"first-run onboarding dialog");const skip=onboarding.querySelector("button.onboarding__skip");if(!skip)throw new Error("onboarding Skip button not found");const skipLabel=skip.textContent.trim();if(!/^(暂不配置，进入应用|Skip setup and open the app)$/.test(skipLabel))throw new Error("unexpected onboarding Skip label: "+skipLabel);if(skip.disabled)throw new Error("onboarding Skip button is disabled");skip.scrollIntoView({block:"center"});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const sr=skip.getBoundingClientRect(),hit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);if(sr.width<1||sr.height<1||sr.left<0||sr.top<0||sr.right>innerWidth||sr.bottom>innerHeight||!(hit===skip||skip.contains(hit)))throw new Error("onboarding Skip is not an unobstructed visible hit target");onboardingSkipLabel=skipLabel;phase="verify-onboarding-visible";await report("onboarding-visible");
  phase="click-real-onboarding-skip";skip.click();await wait(()=>!document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"onboarding overlay dismissal after Skip action");phase="verify-onboarding-dismissed";await report("onboarding-dismissed");
  phase="click-globe";const globe=await wait(()=>document.querySelector(".app-chrome__browser-toggle,.modern-chrome__workspace-actions button:has(svg.lucide-globe)"),"Globe button");const gr=globe.getBoundingClientRect(),ghit=document.elementFromPoint(gr.left+gr.width/2,gr.top+gr.height/2);if(gr.width<1||gr.height<1||gr.left<0||gr.top<0||gr.right>innerWidth||gr.bottom>innerHeight||!(ghit===globe||globe.contains(ghit)))throw new Error("Globe is not an unobstructed visible hit target after onboarding dismissal");globe.click();
- phase="open-browser-dock";const dock=await wait(()=>[...document.querySelectorAll(".workbench-dock__tab")].find(b=>/browser|浏览器/i.test(b.textContent||"")),"browser dock tab");dock.click();
- phase="wait-browser-panel";await wait(()=>document.querySelector(".browser-panel__address input"),"real BrowserPanel");
- phase="click-new-tab";const add=await wait(()=>document.querySelector(".browser-panel__tabstrip > button.browser-panel__icon"),"new browser tab control");add.click();
- phase="wait-selected-tab";await wait(()=>document.querySelector(".browser-panel__tab [role=tab][aria-selected=true]"),"browserhost tab created through UI");
+ phase="open-dock-start";await wait(()=>document.querySelector(".workbench-dock:not([hidden])"),"visible workspace dock");if(!document.querySelector(".dock-start")){const add=await wait(()=>document.querySelector(".dock-add"),"dock new tab control");add.click();}await wait(()=>document.querySelector(".dock-start"),"new workspace page");
+ phase="click-new-browser-page";const add=await wait(()=>document.querySelector(".dock-start__choices button:has(svg.lucide-globe)"),"new browser page choice");add.click();
+ phase="wait-browser-panel";await wait(()=>document.querySelector(".browser-panel__address input"),"real BrowserPanel toolbar");
+ phase="wait-selected-tab";await wait(()=>document.querySelector(".dock-tab [role=tab][aria-selected=true] svg.lucide-globe"),"browserhost page selected in workspace tabs");
  phase="submit-local-address";const input=document.querySelector(".browser-panel__address input"),setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set;setter.call(input,target);input.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:target}));input.closest("form").dispatchEvent(new SubmitEvent("submit",{bubbles:true,cancelable:true,submitter:input.closest("form").querySelector("button[type=submit]")}));
- phase="wait-local-navigation";await wait(()=>{const tab=document.querySelector(".browser-panel__tab [role=tab][aria-selected=true]");return input.value===target&&tab&&tab.textContent.includes("ORCA Browser UI fixture")?tab:null;},"httptest page title and address");
+ phase="wait-local-navigation";await wait(()=>{const tab=[...document.querySelectorAll(".dock-tab [role=tab][aria-selected=true]")].find(x=>x.querySelector("svg.lucide-globe"));return input.value===target&&tab&&tab.textContent.includes("ORCA Browser UI fixture")?tab:null;},"httptest page title and toolbar address");
  phase="verify-viewport-dom";await wait(()=>{const r=document.querySelector(".browser-panel__viewport").getBoundingClientRect();return r.width>200&&r.height>100?r:null;},"nonzero native viewport geometry");await report("navigated");
  phase="wait-native-capture";await window.go.main.BrowserWailsUIFixture.WaitForBrowserUICapture();
  phase="open-settings-overlay";const settings=await wait(()=>document.querySelector("button.sidebar__navitem svg.lucide-settings"),"Settings navigation button");settings.closest("button").click();await wait(()=>document.querySelector("[role=dialog][aria-modal=true]"),"Settings overlay");await new Promise(r=>setTimeout(r,500));await report("overlay");
 }catch(e){try{await report("error",String(e&&e.stack||e));}catch(_){}}
 })();`
 	return strings.Replace(script, "__TARGET__", string(encoded), 1)
+}
+
+func TestBrowserWailsUIFlowUsesUnifiedDockOffline(t *testing.T) {
+	script := browserWailsUIFlow("http://127.0.0.1:12345/synthetic/")
+	for _, old := range []string{"workbench-dock__tab", "browser-panel__tab"} {
+		if strings.Contains(script, old) {
+			t.Fatal("obsolete tab selector")
+		}
+	}
+	for _, selector := range []string{".dock-start", ".dock-tab [role=tab]", ".browser-panel__address input", ".browser-panel__viewport"} {
+		if !strings.Contains(script, selector) {
+			t.Fatal("missing current UI selector", selector)
+		}
+	}
 }

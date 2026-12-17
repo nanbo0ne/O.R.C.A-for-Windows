@@ -379,7 +379,7 @@ func taskLifecycleSink(parentID string, parent event.Sink, turn string) (event.S
 		}
 		nested.Emit(e)
 	})
-	return sink, func() {
+	return &requestLifecycleForwarder{Sink: sink, target: nested}, func() {
 		if valid {
 			parent.Emit(event.Event{Kind: event.ChildDone, TurnID: turn, ParentTurnID: turn, ChildID: id, ChildUsageReported: usageReported.Load()})
 		}
@@ -702,8 +702,19 @@ func subSinkFor(parentID string, parent event.Sink, parentTurnID ...string) even
 	if parent == nil {
 		return event.Discard
 	}
-	return event.FuncSink(func(e event.Event) {
+	var turn string
+	if len(parentTurnID) > 0 {
+		turn = parentTurnID[0]
+	}
+	return &requestLifecycleForwarder{target: parent, parentTurn: turn, Sink: event.FuncSink(func(e event.Event) {
+		if len(parentTurnID) > 0 && parentTurnID[0] != "" {
+			e.ParentTurnID = parentTurnID[0]
+		}
 		switch e.Kind {
+		case event.ChildStarted, event.ChildDone:
+			if IsRequestLifecycle(e) {
+				parent.Emit(e)
+			}
 		case event.ToolDispatch, event.ToolResult:
 			e.Tool.ParentID = parentID
 			e.Tool.ID = parentID + "/" + e.Tool.ID
@@ -714,5 +725,5 @@ func subSinkFor(parentID string, parent event.Sink, parentTurnID ...string) even
 			}
 			parent.Emit(e)
 		}
-	})
+	})}
 }

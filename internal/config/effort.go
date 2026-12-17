@@ -23,6 +23,37 @@ type EffortCapability struct {
 	Default   string
 }
 
+// CatalogEffortEntry returns a copy for the picker and wire adapter. Never
+// persist a moving slot's levels as provider-wide settings for other models.
+func CatalogEffortEntry(e *ProviderEntry) (entry *ProviderEntry, source string) {
+	if e == nil || e.Kind != "openai" || explicitReasoningProtocol(e) == ReasoningProtocolNone ||
+		ReasoningProtocolForEntry(e) == ReasoningProtocolDeepSeek || isMiniMaxEntry(e) {
+		return e, ""
+	}
+	cp := *e
+	spec := openai.LiveReasoning(e.Name, e.BaseURL, e.APIKey(), e.Model)
+	switch {
+	case spec.Disabled:
+		cp.ReasoningProtocol, cp.Effort, cp.DefaultEffort, cp.SupportedEfforts = ReasoningProtocolNone, "", "", nil
+		return &cp, "disabled"
+	case len(spec.Efforts) > 0:
+		cp.SupportedEfforts, cp.DefaultEffort = spec.Efforts, spec.Default
+		cp.Effort = spec.Canonical(cp.Effort)
+		source = "catalog"
+	case len(e.SupportedEfforts) > 0:
+		return e, ""
+	default:
+		cp.SupportedEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+		cp.DefaultEffort = ""
+		source = "manual"
+	}
+	cp.ReasoningProtocol = ReasoningProtocolOpenAI
+	if !containsString(cp.SupportedEfforts, cp.Effort) {
+		cp.Effort = ""
+	}
+	return &cp, source
+}
+
 type modelReasoningCapability struct {
 	Protocol string
 	Levels   []string
@@ -107,6 +138,9 @@ func NormalizeEffort(e *ProviderEntry, raw string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("usage: /effort auto|low|high|max")
 		}
+	}
+	if e != nil && e.Kind == "openai" && e.Model == "lens-main" {
+		level = openai.LiveReasoning(e.Name, e.BaseURL, e.APIKey(), e.Model).Canonical(level)
 	}
 	supported := normalizedSupportedEfforts(e)
 	if len(supported) > 0 {

@@ -28,6 +28,65 @@ func browserRequestExecutionEvidence(t *testing.T, r provider.Request) browserVe
 	return evidence
 }
 
+type structuredVerdictProvider struct{ *controlTestProvider }
+
+func (*structuredVerdictProvider) RequiresBrowserToolChoice() bool { return true }
+
+func TestBrowserStructuredVerificationIsReadOnlyAndBoundToTask(t *testing.T) {
+	const yes = `{"satisfied":true,"reason":"observed on fresh page"}`
+	for _, tc := range []struct {
+		name, id, tool, args, text string
+	}{
+		{"confirmed", "v", "browser_verdict", yes, ""},
+		{"negative", "v", "browser_verdict", `{"satisfied":false,"reason":"not observed"}`, ""},
+		{"duplicate", "v", "browser_verdict", `{"satisfied":false,"satisfied":true,"reason":"mixed"}`, ""},
+		{"prose", "v", "browser_verdict", yes, "failed"},
+		{"old ID", "proposal", "browser_verdict", yes, ""},
+		{"invalid", "v", "browser_verdict", "ok " + yes, ""},
+		{"action", "v", "browser_action", `{"kind":"click","elementId":"input"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b, _ := browserFixture(t)
+			autoBrowserConsent(s)
+			b.observe = func(o *browserhost.Observation) { o.Text = "fresh page evidence" }
+			verifications := 0
+			var proposal provider.Request
+			p := &structuredVerdictProvider{&controlTestProvider{stream: func(_ context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+				if ch, ok := browserProbeReply(r); ok {
+					return ch, nil
+				}
+				if len(r.Tools) > 1 && proposal.RequestID == "" {
+					proposal = r
+					return browserCall("proposal", "browser_complete", `{"summary":"actor claim"}`), nil
+				}
+				verifications++
+				if len(r.Tools) != 1 || r.Tools[0].Name != "browser_verdict" || len(r.Messages) != 3 || r.Messages[0].Role != provider.RoleSystem ||
+					!strings.Contains(r.Messages[2].Content, "fresh page evidence") || strings.Contains(fmt.Sprint(r.Messages), "actor claim") {
+					t.Fatal("verifier saw an action schema, a stale message or the actor's proposal")
+				}
+				if r.Purpose != provider.RequestPurposeBrowser || r.ParentTaskID == "" || r.ParentTaskID != proposal.ParentTaskID ||
+					r.ConversationID != proposal.ConversationID || r.RequestID == "" || r.RequestID == proposal.RequestID {
+					t.Fatal("verifier lost task or billing identity")
+				}
+				e := browserRequestExecutionEvidence(t, r)
+				if e.Goal != browserInput().Goal || e.CompletedDownloads != 0 {
+					t.Fatal("verification evidence mismatch")
+				}
+				return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: tc.text},
+					provider.Chunk{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: tc.id, Name: tc.tool, Arguments: tc.args}}), nil
+			}}}
+			if !requiresBrowserToolChoice(&browserUsageProvider{Provider: p}) {
+				t.Fatal("accounting wrapper dropped verification capability")
+			}
+			out, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "lens/lens-main")
+			ok := tc.name == "confirmed"
+			if (err == nil) != ok || (out != "") != ok || verifications != 1 || b.actions != 0 {
+				t.Fatalf("result %q, error %v; decisions %d, actions %d", out, err, verifications, b.actions)
+			}
+		})
+	}
+}
+
 func TestBrowserVerificationIncludesActualTraceDespiteSuccessfulPage(t *testing.T) {
 	for _, clicks := range []int{4, 20} {
 		t.Run(fmt.Sprint(clicks), func(t *testing.T) {
@@ -127,7 +186,7 @@ func TestBrowserVerificationRejectsIncompleteExecutionEvidence(t *testing.T) {
 			s.startExecutionLocked(task, "uncertain", "https://example.test", browserhost.Action{Kind: "click"})
 		}
 		s.mu.Unlock()
-		_, err = s.verificationMessages(task, browserInput(), provider.Message{Content: "success"})
+		_, err = s.verificationMessages(task, browserInput(), provider.Message{Content: "success"}, 0)
 		var rejected *browserVerificationError
 		if !errors.As(err, &rejected) || rejected.Kind != "execution_unconfirmed" {
 			t.Fatal("incomplete trace accepted", err)

@@ -131,6 +131,8 @@ func (s *Session) rewriteContextLocked(msgs []provider.Message, marker *DisplayE
 	ids := make([]string, len(msgs))
 	if marker != nil || len(msgs) != len(s.Messages) {
 		s.display.ContextEpoch++
+		s.usage.ContextTokens = nil
+		s.usage.ContextRequestID = ""
 	}
 	if marker != nil {
 		markerCopy := *marker
@@ -182,7 +184,7 @@ func (s *Session) ClonePrefix(boundary int) *Session {
 		d.Entries[i].Message.Files = cloneFileSnapshots(d.Entries[i].Message.Files)
 	}
 	d.ContextIDs = append([]string(nil), s.display.ContextIDs[:boundary]...)
-	return &Session{Messages: cloneMessageFileSnapshots(s.Messages[:boundary]), display: &d, rewriteVersion: s.rewriteVersion}
+	return &Session{Messages: cloneMessageFileSnapshots(s.Messages[:boundary]), display: &d, rewriteVersion: s.rewriteVersion, usage: s.prefixUsageLocked(end, boundary == len(s.Messages))}
 }
 
 // WithContext carries display history across a controller rebuild. Only the

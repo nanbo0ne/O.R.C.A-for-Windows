@@ -7,6 +7,7 @@ import (
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
 
 // WhaleStackSignOut forgets this device only. It never revokes the shared key
@@ -103,6 +104,7 @@ func (a *App) WhaleStackSignOut(requestID string) error {
 	whaleLive.Lock()
 	whaleLive.rows = nil
 	whaleLive.owner = [32]byte{}
+	openai.PublishReasoning(whaleStackProvider, "", "", nil)
 	whaleLive.Unlock()
 	credentialErr := removeDotEnv(whaleStackKeyEnv)
 	accountErr := os.Remove(whaleStackAccountPath())

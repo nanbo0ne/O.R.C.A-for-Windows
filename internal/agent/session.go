@@ -14,11 +14,13 @@ import (
 // the run-loop goroutine stay lock-free (serial with its own writes); cross-
 // goroutine access goes through Snapshot.
 type Session struct {
-	mu             sync.RWMutex
-	saveMu         sync.Mutex
-	Messages       []provider.Message
-	rewriteVersion int // bumped each time the log is rewritten (compact/fold)
-	display        *displayState
+	mu              sync.RWMutex
+	saveMu          sync.Mutex
+	Messages        []provider.Message
+	rewriteVersion  int // bumped each time the log is rewritten (compact/fold)
+	display         *displayState
+	usage           sessionUsage
+	activeUsageTurn string
 }
 
 // NewSession initializes a session with an optional system prompt.
@@ -80,6 +82,8 @@ func (s *Session) Replace(msgs []provider.Message) {
 		}
 	} else {
 		s.display = nil
+		s.usage.ContextTokens = nil
+		s.usage.ContextRequestID = ""
 	}
 	s.Messages = msgs
 }

@@ -123,6 +123,7 @@ interface State {
   cancelRequested: boolean;
   cancelSlow: boolean;
   turnEpoch: number;
+  sessionEpoch: number;
   effortPending: boolean;
   effortRequestId: number;
   turnActive: boolean;
@@ -164,6 +165,7 @@ export const initialState: State = {
   cancelRequested: false,
   cancelSlow: false,
   turnEpoch: 0,
+  sessionEpoch: 0,
   effortPending: false,
   effortRequestId: 0,
   turnActive: false,
@@ -879,7 +881,12 @@ export function reducer(s: State, a: Action): State {
     case "steer_failed": return { ...s, items: s.items.filter(item => !(item.kind === "steer" && item.optimistic && item.id === a.id)) };
     case "clearApproval": return { ...s, approval: undefined };
     case "clearAsk": return { ...s, ask: undefined };
-    case "reset": return { ...initialState, turnEpoch: s.turnEpoch + 1, effortPending: s.effortPending, effortRequestId: s.effortRequestId, meta: s.meta, context: { ...s.context, used: 0, sessionTokens: 0 }, balance: s.balance, effort: s.effort, jobs: s.jobs };
+    case "reset": return {
+      ...initialState, turnEpoch: s.turnEpoch + 1, sessionEpoch: s.sessionEpoch + 1, effortPending: s.effortPending,
+      effortRequestId: s.effortRequestId, meta: s.meta, balance: s.balance, effort: s.effort, jobs: s.jobs,
+      context: { ...initialState.context, window: s.context.window, windowConfirmed: s.context.windowConfirmed,
+        modelRef: s.context.modelRef, compactRatio: s.context.compactRatio },
+    };
     case "event": return applyEvent(s, a.e);
     default: return s;
   }
@@ -1028,11 +1035,12 @@ export function useController() {
   }, [bumpCheckpointRefreshSeq, dispatchTo]);
 
   const refreshContextForTab = useCallback(async (tabId: string) => {
+    const epoch = statesRef.current.get(tabId)?.sessionEpoch;
     const seq = (contextRefreshSeq.current.get(tabId) ?? 0) + 1;
     contextRefreshSeq.current.set(tabId, seq);
     lastContextRefreshAt.current.set(tabId, Date.now());
     const context = await app.ContextUsageForTab(tabId).catch(() => undefined);
-    if (contextRefreshSeq.current.get(tabId) !== seq || context === undefined) return;
+    if (contextRefreshSeq.current.get(tabId) !== seq || context === undefined || epoch !== statesRef.current.get(tabId)?.sessionEpoch) return;
     dispatchTo(tabId, { type: "context", context });
   }, [dispatchTo]);
 
@@ -1441,9 +1449,12 @@ export function useController() {
     } catch {
       return; // backend refused (workspace starting / failed) — keep the transcript
     }
-    if (tabId) dispatchTo(tabId, { type: "reset" });
-    if (tabId) await refreshMetaForTab(tabId, dispatchTo);
-  }, [activeTabId, bumpCheckpointRefreshSeq, dispatchTo]);
+    if (tabId) {
+      dispatchTo(tabId, { type: "reset" });
+      requestContextRefresh(tabId);
+      await refreshMetaForTab(tabId, dispatchTo);
+    }
+  }, [activeTabId, bumpCheckpointRefreshSeq, dispatchTo, requestContextRefresh]);
 
   const clearSession = useCallback(async () => {
     const tabId = activeTabId;
@@ -1453,8 +1464,11 @@ export function useController() {
     } catch {
       return;
     }
-    if (tabId) dispatchTo(tabId, { type: "reset" });
-  }, [activeTabId, bumpCheckpointRefreshSeq, dispatchTo]);
+    if (tabId) {
+      dispatchTo(tabId, { type: "reset" });
+      requestContextRefresh(tabId);
+    }
+  }, [activeTabId, bumpCheckpointRefreshSeq, dispatchTo, requestContextRefresh]);
 
   const listSessions = useCallback(async (): Promise<SessionMeta[]> => asArray<SessionMeta>(await app.ListSessions().catch(() => [])), []);
   const listTrashedSessions = useCallback(async (): Promise<SessionMeta[]> => asArray<SessionMeta>(await app.ListTrashedSessions().catch(() => [])), []);
@@ -1477,6 +1491,17 @@ export function useController() {
   const restoreSession = useCallback((path: string) => app.RestoreSession(path).catch(() => {}), []);
   const purgeTrashedSession = useCallback((path: string) => app.PurgeTrashedSession(path).catch(() => {}), []);
   const renameSession = useCallback((path: string, title: string) => app.RenameSession(path, title).catch(() => {}), []);
+
+  useEffect(() => {
+    const catalogChanged = () => {
+      const id = activeTabIdRef.current;
+      if (!id) return;
+      void refreshEffortForTab(id, dispatchTo).catch(() => undefined);
+      void refreshContextForTab(id);
+    };
+    window.addEventListener("orca:whalestack-models", catalogChanged);
+    return () => window.removeEventListener("orca:whalestack-models", catalogChanged);
+  }, [dispatchTo, refreshContextForTab]);
 
   const refreshMeta = useCallback(async () => {
     if (!activeTabId) return;

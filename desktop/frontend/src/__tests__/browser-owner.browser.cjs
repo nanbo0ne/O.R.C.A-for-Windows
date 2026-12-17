@@ -11,10 +11,14 @@ const fs = require('node:fs/promises');
     for (const style of ['modern', 'classic']) {
       const { page, context } = await qa.appPage(browser, report, { url, style, browserAvailable: true });
       await page.evaluate(async () => {
-        const { default: React } = await import('/node_modules/.vite/deps/react.js');
-        const { default: ReactDOM } = await import('/node_modules/.vite/deps/react-dom_client.js');
-        const { LocaleProvider } = await import('/src/lib/i18n.tsx');
-        const { BrowserPanel } = await import('/src/components/BrowserPanel.tsx');
+        // Reuse the modules actually mounted by Vite. Importing an unversioned
+        // i18n URL after HMR creates a second, unrelated React context.
+        const loaded = performance.getEntriesByType('resource');
+        const moduleURL = path => loaded.find(r => new URL(r.name).pathname === path)?.name ?? path;
+        const { default: React } = await import(moduleURL('/node_modules/.vite/deps/react.js'));
+        const { default: ReactDOM } = await import(moduleURL('/node_modules/.vite/deps/react-dom_client.js'));
+        const { LocaleProvider } = await import(moduleURL('/src/lib/i18n.tsx'));
+        const { BrowserPanel } = await import(moduleURL('/src/components/BrowserPanel.tsx'));
         const fixture = window.__browserOwnerFixture = { calls: [], viewports: [], reads: [] };
         const state = owner => ({ supported: true, tabs: [{ id: owner + '-tab', title: owner,
           url: 'about:blank', zoom: 1 }], activeTabId: owner + '-tab', busy: false, downloads: [], uploads: [] });

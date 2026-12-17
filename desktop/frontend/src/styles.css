@@ -23200,14 +23200,30 @@ a[href] {
   background: #edf0f2;
 }
 
-:root[data-ui-style="modern"] .effortsw__default {
-  width: min(260px, calc(100vw - 32px));
+:root .anchored-popover.effortsw__menu {
+  box-sizing: border-box;
+  width: min(236px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  min-width: 0;
+  max-height: min(380px, calc(100vh - 32px));
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+:root .anchored-popover.effortsw__menu:has(.effortsw__default) {
+  width: min(288px, calc(100vw - 24px));
+}
+
+.effortsw__default {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
   color: var(--fg-dim);
   font-size: 13px;
   line-height: 1.6;
 }
 
-:root[data-ui-style="modern"] .effortsw__default p {
+.effortsw__default p {
   margin: 8px 10px;
 }
 

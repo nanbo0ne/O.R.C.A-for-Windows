@@ -1337,7 +1337,13 @@ func (a *App) NewSession() error {
 		return workspaceNotReadyErr(tab)
 	}
 	// Tab is already blank — just persist and skip the new-session dance.
+	if ctrl.Running() {
+		return fmt.Errorf("finish or cancel the current turn before starting a new session")
+	}
 	if !ctrl.Running() && !messagesHaveConversationContent(ctrl.History()) {
+		if tab != nil {
+			tab.resetSessionTelemetry(ctrl.SessionIdentity())
+		}
 		a.persistTabSessionPath(tab, ctrl.SessionPath())
 		return nil
 	}
@@ -1365,6 +1371,7 @@ func (a *App) NewSession() error {
 		_ = saveProjectsFile(f)
 
 		ctrl.Close()
+		tab.resetSessionTelemetry("")
 		a.mu.Lock()
 		tab.Ctrl = nil
 		tab.Ready = false
@@ -1386,6 +1393,9 @@ func (a *App) NewSession() error {
 
 	if err := ctrl.NewSession(); err != nil {
 		return err
+	}
+	if tab != nil {
+		tab.resetSessionTelemetry(ctrl.SessionIdentity())
 	}
 	a.mu.Lock()
 	if tab != nil {
@@ -1431,6 +1441,9 @@ func (a *App) ClearSession() error {
 	}
 	if err := ctrl.ClearSession(); err != nil {
 		return err
+	}
+	if tab != nil {
+		tab.resetSessionTelemetry(ctrl.SessionIdentity())
 	}
 	a.persistTabSessionPath(tab, ctrl.SessionPath())
 	return nil
@@ -1517,6 +1530,9 @@ func (a *App) Rewind(turn int, scope string) error {
 	}
 	if tab != nil && (s == control.RewindConversation || s == control.RewindBoth) {
 		tab.rewindTelemetryBefore(turn)
+		tab.telemMu.Lock()
+		tab.telemetrySessionID = ctrl.SessionIdentity()
+		tab.telemMu.Unlock()
 		if sp := ctrl.SessionPath(); sp != "" {
 			_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
 		}
@@ -2511,13 +2527,16 @@ func firstNonEmpty(values ...string) string {
 // ContextInfo is the prompt-vs-window gauge payload plus session totals. Used
 // and Window both zero means no context-window data yet.
 type ContextInfo struct {
-	Used            int     `json:"used"`
-	Window          int     `json:"window"`
-	WindowConfirmed bool    `json:"windowConfirmed"`
-	WindowSource    string  `json:"windowSource,omitempty"`
-	ModelRef        string  `json:"modelRef,omitempty"`
-	SessionTokens   int     `json:"sessionTokens"`
-	CompactRatio    float64 `json:"compactRatio,omitempty"`
+	SessionStats         agent.SessionStats `json:"sessionStats"`
+	ContextUsedAvailable bool               `json:"contextUsedAvailable"`
+	ContextUsedSource    string             `json:"contextUsedSource"`
+	Used                 int                `json:"used"`
+	Window               int                `json:"window"`
+	WindowConfirmed      bool               `json:"windowConfirmed"`
+	WindowSource         string             `json:"windowSource,omitempty"`
+	ModelRef             string             `json:"modelRef,omitempty"`
+	SessionTokens        int                `json:"sessionTokens"`
+	CompactRatio         float64            `json:"compactRatio,omitempty"`
 
 	PromptTokens             int  `json:"promptTokens,omitempty"`
 	CompletionTokens         int  `json:"completionTokens,omitempty"`
@@ -2557,9 +2576,11 @@ func (a *App) ContextUsageForTab(tabID string) ContextInfo {
 	a.mu.RUnlock()
 
 	var info ContextInfo
+	var telemetry tabTelemetrySnapshot
 	if tab != nil {
-		telemetry := tab.telemetrySnapshot()
-		usage := telemetry.Usage
+		telemetry = compatibleSessionTelemetry(ctrl, tab.telemetrySnapshot())
+		stats, usage := sessionStatistics(ctrl, telemetry)
+		info.SessionStats = stats
 		info.SessionTokens = usage.TotalTokens
 		info.SessionPromptTokens = usage.PromptTokens
 		info.SessionCompletionTokens = usage.CompletionTokens
@@ -2584,6 +2605,7 @@ func (a *App) ContextUsageForTab(tabID string) ContextInfo {
 		}
 	}
 	if ctrl == nil {
+		info.Used, info.ContextUsedAvailable, info.ContextUsedSource = contextUsageView(ctrl, telemetry, info.Used)
 		return info
 	}
 	contextMetadata := ctrl.ContextMetadata()
@@ -2602,6 +2624,7 @@ func (a *App) ContextUsageForTab(tabID string) ContextInfo {
 		info.Window = window
 	}
 	info.CompactRatio = ctrl.CompactRatio()
+	info.Used, info.ContextUsedAvailable, info.ContextUsedSource = contextUsageView(ctrl, telemetry, info.Used)
 	if u := ctrl.LastUsage(); u != nil {
 		info.PromptTokens = u.PromptTokens
 		info.CompletionTokens = u.CompletionTokens
@@ -4469,6 +4492,7 @@ type ModelInfo struct {
 }
 
 type EffortInfo struct {
+	Source    string   `json:"source,omitempty"`
 	Supported bool     `json:"supported"`
 	Current   string   `json:"current"`
 	Default   string   `json:"default"`
@@ -4740,7 +4764,7 @@ func (a *App) Effort() EffortInfo {
 }
 
 func (a *App) EffortForTab(tabID string) EffortInfo {
-	entry, err := a.currentProviderEntryForTab(tabID)
+	entry, source, err := a.providerEffortForTab(tabID)
 	if err != nil {
 		return EffortInfo{Current: "auto", Levels: []string{}}
 	}
@@ -4752,7 +4776,20 @@ func (a *App) EffortForTab(tabID string) EffortInfo {
 	if levels == nil {
 		levels = []string{}
 	}
-	return EffortInfo{Supported: true, Current: config.EffortDisplay(entry), Default: cap.Default, Levels: levels}
+	return EffortInfo{Supported: true, Source: source, Current: config.EffortDisplay(entry), Default: cap.Default, Levels: levels}
+}
+
+// Only probe an already configured local catalog on an explicit picker open.
+// WhaleStack refreshes through the revision-checked signed-in account path.
+func (a *App) RefreshEffortCatalog(tabID string) error {
+	entry, source, err := a.providerEffortForTab(tabID)
+	if err != nil || entry.Name == whaleStackProvider || entry.Kind != "openai" || source == "" || entry.APIKey() != "" {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(a.bootContext(), 4*time.Second)
+	defer cancel()
+	_, err = entry.FetchModelMetadata(ctx)
+	return err
 }
 
 func (a *App) SetEffort(level string) error {
@@ -5373,6 +5410,11 @@ func (a *App) currentProviderEntry() (*config.ProviderEntry, error) {
 }
 
 func (a *App) currentProviderEntryForTab(tabID string) (*config.ProviderEntry, error) {
+	entry, _, err := a.providerEffortForTab(tabID)
+	return entry, err
+}
+
+func (a *App) providerEffortForTab(tabID string) (*config.ProviderEntry, string, error) {
 	a.mu.RLock()
 	ref := ""
 	workspaceRoot := ""
@@ -5385,23 +5427,24 @@ func (a *App) currentProviderEntryForTab(tabID string) (*config.ProviderEntry, e
 	a.mu.RUnlock()
 	cfg, err := config.LoadForRoot(workspaceRoot)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if strings.TrimSpace(ref) == "" {
 		ref = cfg.DefaultModel
 	}
 	resolved, _, ok := cfg.ResolveModelWithFallback(ref)
 	if !ok {
-		return nil, fmt.Errorf("unknown model %q", ref)
+		return nil, "", fmt.Errorf("unknown model %q", ref)
 	}
 	entry, ok := cfg.ResolveModel(resolved)
 	if !ok {
-		return nil, fmt.Errorf("unknown model %q", resolved)
+		return nil, "", fmt.Errorf("unknown model %q", resolved)
 	}
+	entry, source := config.CatalogEffortEntry(entry)
 	if normalized := compatibleTabEffort(entry, effortOverride); normalized != nil {
 		entry.Effort = *normalized
 	}
-	return entry, nil
+	return entry, source, nil
 }
 
 // SavePastedImage stores a browser clipboard image data URL under the active

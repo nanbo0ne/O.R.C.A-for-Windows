@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -34,6 +35,47 @@ func browserCheckFinishReason(reason string) error {
 	default:
 		return &browserResponseError{Kind: "abnormal_finish"}
 	}
+}
+
+func requiresBrowserToolChoice(p provider.Provider) bool {
+	c, ok := p.(interface{ RequiresBrowserToolChoice() bool })
+	return ok && c.RequiresBrowserToolChoice()
+}
+
+// This schema is a return channel only. It is never exposed to the action loop.
+var browserVerdictSchema = provider.ToolSchema{
+	Name:        "browser_verdict",
+	Description: "Report the independent verification result and the evidence for it. Missing or conflicting evidence means satisfied=false.",
+	Parameters:  json.RawMessage(`{"type":"object","required":["satisfied","reason"],"properties":{"satisfied":{"type":"boolean"},"reason":{"type":"string","minLength":1,"maxLength":2048}},"additionalProperties":false}`),
+}
+
+func (h *browserRunHistory) verify(ctx context.Context, prov provider.Provider, evidence []provider.Message) error {
+	if !requiresBrowserToolChoice(prov) {
+		// In particular, a bound web conversation must retain its original prefix.
+		evidence[0].Role = provider.RoleUser
+		evidence[0].Content += ` Return JSON only: {"satisfied":true|false,"reason":"evidence for outcome and restrictions, or violation/missing evidence"}. Never call tools.`
+		body, calls, err := h.collect(ctx, prov, evidence, nil)
+		if err != nil {
+			return err
+		}
+		return browserVerifyVerdict(body, calls)
+	}
+
+	// Do not prime the judge with the actor's proposed success or its old observations.
+	// Keep accounting, cancellation and replay protection bound to the same task.
+	judge := browserRunHistory{conversation: h.conversation, parent: h.parent, calls: h.calls}
+	evidence[0].Content += " Return exactly one browser_verdict call and no prose. You cannot take further actions."
+	body, calls, err := judge.collect(ctx, prov, evidence, []provider.ToolSchema{browserVerdictSchema})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(body) != "" || len(calls) != 1 || calls[0].Name != browserVerdictSchema.Name {
+		return &browserVerificationError{Kind: "invalid_verdict_call"}
+	}
+	if !json.Valid([]byte(calls[0].Arguments)) {
+		return &browserVerificationError{Kind: "invalid_json"}
+	}
+	return browserVerifyVerdict(calls[0].Arguments, nil)
 }
 
 func browserVerifyVerdict(body string, calls []provider.ToolCall) error {

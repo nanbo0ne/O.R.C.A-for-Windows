@@ -48,21 +48,29 @@ type BrowserConsent struct {
 	Reason string `json:"reason"`
 }
 type BrowserState struct {
-	Supported   bool                   `json:"supported"`
-	Tabs        []browserhost.Tab      `json:"tabs"`
-	ActiveTabID string                 `json:"activeTabId"`
-	Busy        bool                   `json:"busy"`
-	Error       string                 `json:"error"`
-	Approval    *BrowserApproval       `json:"approval"`
-	TaskState   string                 `json:"taskState"`
-	TaskID      string                 `json:"taskId,omitempty"`
-	Consents    []BrowserConsent       `json:"consents"`
-	Downloads   []browserhost.Download `json:"downloads"`
-	Uploads     []browserhost.Upload   `json:"uploads"`
+	PageViewports   map[string]BrowserPageViewport `json:"pageViewports"`
+	Supported       bool                           `json:"supported"`
+	Tabs            []browserhost.Tab              `json:"tabs"`
+	ActiveTabID     string                         `json:"activeTabId"`
+	Busy            bool                           `json:"busy"`
+	Error           string                         `json:"error"`
+	Approval        *BrowserApproval               `json:"approval"`
+	TaskState       string                         `json:"taskState"`
+	TaskID          string                         `json:"taskId,omitempty"`
+	ControlledTabID string                         `json:"controlledTabId,omitempty"`
+	Consents        []BrowserConsent               `json:"consents"`
+	Downloads       []browserhost.Download         `json:"downloads"`
+	Uploads         []browserhost.Upload           `json:"uploads"`
+}
+
+type BrowserPageViewport struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
 }
 
 func emptyBrowserState(err error) BrowserState {
 	v := BrowserState{Tabs: []browserhost.Tab{}, Consents: []BrowserConsent{}, Downloads: []browserhost.Download{}, Uploads: []browserhost.Upload{}, TaskState: "idle"}
+	v.PageViewports = map[string]BrowserPageViewport{}
 	if err != nil {
 		v.Error = err.Error()
 	}
@@ -84,9 +92,10 @@ type browserOwner struct {
 }
 type browserTab struct {
 	browserhost.Tab
-	owner   string
-	epoch   uint64
-	created bool
+	owner        string
+	epoch        uint64
+	created      bool
+	pageViewport BrowserPageViewport
 }
 type browserPending struct {
 	BrowserApproval
@@ -117,6 +126,10 @@ type browserTask struct {
 	stopState                                     string
 	popup                                         *browserPopup
 	lastConsent                                   time.Time
+	resized                                       map[string]bool
+	failure                                       error
+	visited                                       map[string]bool
+	downloads                                     map[string]bool // only transfers started while this task owned the page
 }
 
 // ioMu serializes native operations, never policy callbacks or cancellation.
@@ -321,6 +334,9 @@ func (s *browserService) stateLocked(owner string) BrowserState {
 	for _, id := range o.tabs {
 		if t := s.tabs[id]; t != nil {
 			v.Tabs = append(v.Tabs, t.Tab)
+			if t.pageViewport.Width > 0 {
+				v.PageViewports[id] = t.pageViewport
+			}
 		}
 	}
 	for _, d := range s.downloads {
@@ -343,6 +359,9 @@ func (s *browserService) stateLocked(owner string) BrowserState {
 	}
 	if t := o.task; t != nil {
 		v.TaskID = t.id
+		if s.leases[o.profile] == t {
+			v.ControlledTabID = t.tab
+		}
 		v.Consents = append(v.Consents, t.consents...)
 		if t.pending != nil {
 			p := t.pending.BrowserApproval
@@ -413,7 +432,19 @@ func (s *browserService) onEvent(e browserhost.Event) {
 	}
 	if e.Kind == "download" && e.Download != nil {
 		if e.Download.TabID == e.TabID {
-			s.downloads[e.Download.ID] = *e.Download
+			d := *e.Download
+			if _, known := s.downloads[d.ID]; !known && d.Status == "pending" && d.RequiresApproval {
+				if ownerState := s.owners[owner]; ownerState != nil {
+					task := ownerState.task
+					if task != nil && task.tab == e.TabID && s.leases[ownerState.profile] == task && task.ctx.Err() == nil {
+						if task.downloads == nil {
+							task.downloads = map[string]bool{}
+						}
+						task.downloads[d.ID] = true
+					}
+				}
+			}
+			s.downloads[d.ID] = d
 		}
 		s.mu.Unlock()
 		s.notify(owner)
@@ -438,6 +469,9 @@ func (s *browserService) onEvent(e browserhost.Event) {
 	}
 	if e.Kind == "user-input" || e.Kind == "interaction" || e.Kind == "manual" || e.Kind == "error" || e.Kind == "blocked" || e.Kind == "popup" {
 		if o := s.owners[owner]; o != nil && o.task != nil && s.leases[o.profile] == o.task {
+			if t.Error != "" {
+				o.task.failure = errors.New(t.Error)
+			}
 			if e.Kind == "user-input" || e.Kind == "manual" || e.Kind == "interaction" {
 				o.task.stopState = "taken_over"
 			}
@@ -488,6 +522,7 @@ func (s *browserService) navigationAllowed(id, raw string) bool {
 	// Native callbacks must return immediately. An unapproved redirect is not
 	// replayed after consent; the controller stops and reports the exact origin.
 	o.err = "Blocked navigation to " + origin + "; explicit origin and model-exposure consent is required"
+	t.failure = errors.New(o.err)
 	t.budget.stopped = true
 	t.cancel()
 	return false
@@ -522,8 +557,11 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		s.mu.Unlock()
 		return s.fail(owner, errBrowserOwner)
 	}
-	downloadOp := strings.HasPrefix(cmd.Op, "download-") || strings.HasPrefix(cmd.Op, "upload-")
-	if s.leases[o.profile] != nil && !downloadOp {
+	// Download approvals never change the document. A tab-state refresh here
+	// would race a fresh observation and discard an already dispatched click.
+	downloadOp := strings.HasPrefix(cmd.Op, "download-")
+	transferOp := downloadOp || strings.HasPrefix(cmd.Op, "upload-")
+	if s.leases[o.profile] != nil && !transferOp && cmd.Op != "select" {
 		s.mu.Unlock()
 		return s.fail(owner, errBrowserBusy)
 	}
@@ -553,14 +591,14 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		currentURL = tab.URL
 	}
 	o.err = ""
-	if tab != nil {
+	if tab != nil && cmd.Op != "select" && !downloadOp && cmd.Op != "upload-list" {
 		tab.epoch++
 	}
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return s.fail(owner, err)
 	}
-	if tab != nil && !tab.created && cmd.Op != "close" && cmd.Op != "clear" && !downloadOp {
+	if tab != nil && !tab.created && cmd.Op != "close" && cmd.Op != "clear" && !transferOp {
 		if err := s.host.Create(ctx, filepath.Join(s.root, profile), id, currentURL); err != nil {
 			return s.fail(owner, err)
 		}
@@ -676,7 +714,7 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 			}
 		}
 	}
-	if cmd.Op != "close" {
+	if cmd.Op != "close" && !transferOp {
 		s.refreshTab(ctx, id)
 	}
 	return s.state(owner)

@@ -19,6 +19,10 @@ type browserUsageProvider struct {
 	pricing                 *provider.Pricing
 }
 
+func (p *browserUsageProvider) RequiresBrowserToolChoice() bool {
+	return requiresBrowserToolChoice(p.Provider)
+}
+
 func (p *browserUsageProvider) BeginTask(ctx context.Context, conversationID, parentTaskID string) (context.Context, func(), error) {
 	if p.parent != "" && p.parent != parentTaskID {
 		return nil, nil, errors.New("browser usage parent identity does not match task scope")

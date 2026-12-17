@@ -194,8 +194,10 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, provName, keyEn
 		if err != nil {
 			return nil, fmt.Errorf("%s: build request: %w", provName, err)
 		}
+		applyHTTPReceiptHeaders(req)
 		observed := monitor.ObserveHTTP(ctx, req)
 		resp, err := httpClient.Do(req)
+		observeHTTPReceipt(ctx, resp, err)
 		status := 0
 		if resp != nil {
 			status = resp.StatusCode

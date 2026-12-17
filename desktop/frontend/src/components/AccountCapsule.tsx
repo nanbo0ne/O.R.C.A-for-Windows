@@ -167,6 +167,7 @@ export function AccountCapsule() {
         type="button"
         className={`account-capsule${status.signedIn ? " is-signed-in" : ""}${phase.kind === "waiting" ? " is-waiting" : ""}`}
         onClick={() => (status.signedIn ? setOpen((v) => !v) : void startSignIn())}
+        aria-label={label}
         title={status.signedIn ? `${t("account.signedIn")}：${status.email || status.name || ""}` : t("account.signInHint")}
         aria-haspopup="dialog"
         aria-expanded={open}

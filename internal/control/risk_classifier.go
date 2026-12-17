@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"io"
 	"strings"
 	"time"
@@ -70,6 +71,18 @@ func (c *ProviderRiskClassifier) AssessWithParentTurn(ctx context.Context, input
 	if err != nil {
 		return permission.RiskAssessment{}, fmt.Errorf("encode risk input: %w", err)
 	}
+	var usage *provider.Usage
+	sink := c.usageSink
+	if bound, ok := sink.(interface {
+		BindUsage(context.Context) event.Sink
+	}); ok {
+		sink = bound.BindUsage(ctx)
+	}
+	defer func() {
+		if sink != nil {
+			sink.Emit(event.Event{Kind: event.Usage, ParentTurnID: strings.TrimSpace(parentTurnID), RequestID: requestID, ProviderEndpoint: c.providerEndpoint, Usage: usage, Pricing: requestPricing})
+		}
+	}()
 	ch, err := c.prov.Stream(ctx, provider.Request{
 		ParentTaskID: strings.TrimSpace(parentTurnID),
 		RequestID:    requestID,
@@ -88,7 +101,6 @@ func (c *ProviderRiskClassifier) AssessWithParentTurn(ctx context.Context, input
 
 	var text strings.Builder
 	completed := false
-	var usage *provider.Usage
 read:
 	for {
 		var chunk provider.Chunk
@@ -108,7 +120,7 @@ read:
 			}
 			text.WriteString(chunk.Text)
 		case provider.ChunkUsage:
-			usage = chunk.Usage
+			usage = agent.MergeUsage(usage, chunk.Usage)
 		case provider.ChunkError:
 			if chunk.Err == nil {
 				return permission.RiskAssessment{}, fmt.Errorf("risk classifier stream failed")
@@ -118,9 +130,6 @@ read:
 			completed = true
 			break read
 		}
-	}
-	if usage != nil && c.usageSink != nil {
-		c.usageSink.Emit(event.Event{Kind: event.Usage, ParentTurnID: strings.TrimSpace(parentTurnID), RequestID: requestID, ProviderEndpoint: c.providerEndpoint, Usage: usage, Pricing: requestPricing})
 	}
 	if !completed {
 		return permission.RiskAssessment{}, fmt.Errorf("decode risk classifier response: incomplete stream")

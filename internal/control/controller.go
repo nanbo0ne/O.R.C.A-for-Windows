@@ -450,8 +450,12 @@ func New(opts Options) *Controller {
 		automationAccessNoticeTurn: -1,
 	}
 	// Checkpoints: bind a store to the session and route writer pre-edits into it.
+	c.bindSessionUsage()
 	c.rebindCheckpoints(opts.SessionPath)
 	if c.executor != nil {
+		if c.modelRef != "" {
+			c.executor.SetUsageIdentity(c.providerKind + "|" + c.modelRef)
+		}
 		c.executor.SetPauseWait(c.waitIfPaused)
 		c.executor.SetPreEditHook(func(ch diff.Change) {
 			if c.cp != nil {
@@ -1823,6 +1827,12 @@ func (c *Controller) NewSession() error {
 	if c.executor == nil {
 		return nil
 	}
+	c.mu.Lock()
+	running := c.running
+	c.mu.Unlock()
+	if running {
+		return fmt.Errorf("cannot start a new session while a turn is running")
+	}
 	if err := c.Snapshot(); err != nil {
 		return err
 	}
@@ -2447,11 +2457,69 @@ func (c *Controller) ContextSnapshot() (int, int) {
 		return 0, 0
 	}
 	window := c.executor.ContextWindow()
+	if used, _, _ := c.executor.ContextOccupancy(); used > 0 {
+		return used, window
+	}
+	if c.executor.Session().UsageStats().RequestCount > 0 {
+		return 0, window
+	}
 	u := c.executor.LastUsage()
 	if u == nil {
 		return 0, window
 	}
 	return u.PromptTokens, window
+}
+
+func (c *Controller) ContextOccupancy() (int, bool, string) {
+	if c == nil || c.executor == nil {
+		return 0, false, "missing"
+	}
+	return c.executor.ContextOccupancy()
+}
+
+// SessionStats is durable request accounting, independent of controller lifetime.
+func (c *Controller) SessionStats() agent.SessionStats {
+	if c == nil || c.executor == nil {
+		return agent.SessionStats{Missing: []string{"usage", "averageTTFTMs", "outputTPS", "modelDurationMs"}}
+	}
+	return c.executor.Session().UsageStats()
+}
+
+func (c *Controller) SessionIdentity() string {
+	if c == nil || c.executor == nil {
+		return ""
+	}
+	return c.executor.Session().ConversationID()
+}
+
+func (c *Controller) SessionStatsWithReceipts(receipts []agent.RequestReceipt) agent.SessionStats {
+	if c == nil || c.executor == nil {
+		return agent.NewSession("").UsageStatsWithReceipts(receipts)
+	}
+	return c.executor.Session().UsageStatsWithReceipts(receipts)
+}
+
+// RecordUsageEvent admits auxiliary receipts into the same deduplicated ledger.
+func (c *Controller) RecordUsageEvent(e event.Event) {
+	c.RecordUsageEventForSession("", e)
+}
+
+func (c *Controller) RecordUsageEventForSession(identity string, e event.Event) bool {
+	if c == nil {
+		return false
+	}
+	if c.executor == nil {
+		return true
+	}
+	s := c.executor.Session()
+	if identity != "" && identity != s.ConversationID() {
+		return false
+	}
+	if agent.IsRequestLifecycle(e) && strings.HasPrefix(e.ChildID, agent.RequestLifecyclePrefix) && strings.TrimPrefix(e.ChildID, agent.RequestLifecyclePrefix) != s.ConversationID() {
+		return false
+	}
+	s.RecordUsageEvent(e)
+	return true
 }
 
 type ContextMetadata struct {
@@ -2465,7 +2533,12 @@ func (c *Controller) ContextMetadata() ContextMetadata {
 	if c == nil {
 		return ContextMetadata{}
 	}
-	return ContextMetadata{ModelRef: c.modelRef, ProviderKind: c.providerKind, Confirmed: c.contextWindowConfirmed, Source: c.contextWindowSource}
+	metadata := ContextMetadata{ModelRef: c.modelRef, ProviderKind: c.providerKind, Confirmed: c.contextWindowConfirmed, Source: c.contextWindowSource}
+	if c.executor != nil && c.executor.RuntimeContextConfirmed() {
+		metadata.Confirmed = true
+		metadata.Source = "runtime_catalog"
+	}
+	return metadata
 }
 
 func (c *Controller) PricingInfo() (bool, string) {

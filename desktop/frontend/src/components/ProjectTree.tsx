@@ -92,6 +92,18 @@ function topicActivityLabel(ms: number, t: Translator): string {
   return new Date(ms).toLocaleDateString();
 }
 
+function compactActivity(ms: number, t: Translator): string {
+  if (!ms) return "";
+  const elapsed = Date.now() - ms;
+  if (elapsed < 60000) return t("projectTree.justNow");
+  const zh = getLocale() === "zh";
+  if (elapsed < 3600000) return Math.floor(elapsed / 60000) + (zh ? "分" : "m");
+  if (elapsed < 86400000) return Math.floor(elapsed / 3600000) + (zh ? "小时" : "h");
+  if (elapsed < 7 * 86400000) return Math.floor(elapsed / 86400000) + (zh ? "天" : "d");
+  const date = new Date(ms);
+  return `${date.getMonth()+1}/${date.getDate()}`;
+}
+
 type ProjectDropPosition = "before" | "after";
 
 type CollapseSnapshot = {
@@ -608,6 +620,7 @@ export function ProjectTree({
       const loading = loadingTopicId === node.topicId;
       const label = node.kind === "orca_topic" ? t("newSession.automation") : (node.label || node.topicId || "Untitled").replace(/^●\s*/, "");
       const meta = topicMetaLine(node, t);
+      const activity = compactActivity(node.lastActivityAt || node.createdAt || 0, t);
       const status = topicStatus(node);
       const statusLabel = topicStatusLabel(node, t);
       const title = [label, statusLabel, meta].filter(Boolean).join(" · ");
@@ -691,6 +704,7 @@ export function ProjectTree({
           <button
             type="button"
             className="project-tree__topic-main"
+            aria-label={title}
             title={title}
             style={{ paddingLeft: 14 + depth * 16 }}
             onClick={() => onOpenTopic(scope, node.root ?? "", topicId)}
@@ -709,6 +723,7 @@ export function ProjectTree({
               {meta && (
                 <span className="project-tree__topic-meta">
                   <span className="project-tree__topic-meta-text">{meta}</span>
+                  {!statusLabel && activity && <span className="project-tree__activity" aria-hidden="true">{activity}</span>}
                 </span>
               )}
             </span>

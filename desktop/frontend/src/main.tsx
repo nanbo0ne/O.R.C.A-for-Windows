@@ -12,6 +12,7 @@ import { initTheme } from "./lib/theme";
 import { initUIScale } from "./lib/uiScale";
 import { initUIStyle } from "./lib/uiStyle";
 import "./styles.css";
+import "./workspace.css";
 
 // Install first so startup/runtime failures paint a useful error instead of a
 // featureless webview background.

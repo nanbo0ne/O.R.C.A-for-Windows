@@ -63,6 +63,14 @@ func (e *ProviderEntry) FetchModelMetadataAnonymous(ctx context.Context) ([]open
 	for _, u := range candidates {
 		models, err := openai.FetchModelMetadataURL(ctx, u, key)
 		if err == nil {
+			// Device login commits the relay catalog under its own revision lock.
+			if e.Kind == "openai" && e.APIKeyEnv != "WHALESTACK_API_KEY" {
+				reasoning := make(map[string]openai.CatalogReasoning, len(models))
+				for _, model := range models {
+					reasoning[model.ID] = model.Reasoning
+				}
+				openai.PublishReasoning(e.Name, e.BaseURL, key, reasoning)
+			}
 			return models, nil
 		}
 		lastErr = err

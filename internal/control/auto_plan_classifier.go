@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"strings"
 	"time"
 
@@ -64,7 +65,18 @@ func (c *ProviderAutoPlanClassifier) NeedsPlanWithParentTurn(ctx context.Context
 	}
 	defer release()
 	requestPricing := c.pricing.SnapshotAt(time.Now())
+	sink := c.usageSink
+	if bound, ok := sink.(interface {
+		BindUsage(context.Context) event.Sink
+	}); ok {
+		sink = bound.BindUsage(ctx)
+	}
 	var usage *provider.Usage
+	defer func() {
+		if sink != nil {
+			sink.Emit(event.Event{Kind: event.Usage, ParentTurnID: strings.TrimSpace(parentTurnID), RequestID: requestID, ProviderEndpoint: c.providerEndpoint, Usage: usage, Pricing: requestPricing})
+		}
+	}()
 	ch, err := c.prov.Stream(ctx, provider.Request{
 		ParentTaskID: strings.TrimSpace(parentTurnID),
 		RequestID:    requestID,
@@ -80,11 +92,6 @@ func (c *ProviderAutoPlanClassifier) NeedsPlanWithParentTurn(ctx context.Context
 	if err != nil {
 		return false, "", err
 	}
-	defer func() {
-		if usage != nil && c.usageSink != nil {
-			c.usageSink.Emit(event.Event{Kind: event.Usage, ParentTurnID: strings.TrimSpace(parentTurnID), RequestID: requestID, ProviderEndpoint: c.providerEndpoint, Usage: usage, Pricing: requestPricing})
-		}
-	}()
 
 	var text strings.Builder
 	completed := false
@@ -107,7 +114,7 @@ read:
 			}
 			text.WriteString(chunk.Text)
 		case provider.ChunkUsage:
-			usage = chunk.Usage
+			usage = agent.MergeUsage(usage, chunk.Usage)
 		case provider.ChunkError:
 			if chunk.Err == nil {
 				return false, "", fmt.Errorf("classifier stream failed")

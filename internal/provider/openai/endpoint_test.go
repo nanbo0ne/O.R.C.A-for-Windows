@@ -155,7 +155,7 @@ func TestEndpointNormalizationStream(t *testing.T) {
 						t.Fatal(chunk.Err)
 					}
 				}
-				if requests.Load() != 1 || wire.Model != "deepseek-v4-flash-vision-exp" || wire.MaxTokens != 91234 || wire.Temperature != 0.7 || !wire.Stream {
+				if requests.Load() != 1 || wire.Model != "deepseek-v4-flash-vision-exp" || wire.MaxTokens != 91234 || wire.Temperature == nil || *wire.Temperature != 0.7 || !wire.Stream {
 					t.Fatalf("requests=%d wire=%+v", requests.Load(), wire)
 				}
 				if wire.StreamOptions == nil || !wire.StreamOptions.IncludeUsage || len(wire.Tools) != 1 || len(wire.Messages) != 2 {

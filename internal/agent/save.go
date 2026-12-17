@@ -22,6 +22,7 @@ import (
 type savedMessage struct {
 	provider.Message
 	Display *displayState `json:"_orca_display,omitempty"`
+	Usage   *sessionUsage `json:"_orca_usage,omitempty"`
 }
 
 // Save atomically persists model context and visible conversation together.
@@ -51,11 +52,13 @@ func (s *Session) Save(path string) error {
 	display := *s.display
 	display.Entries = append([]DisplayEntry(nil), s.display.Entries...)
 	display.ContextIDs = append([]string(nil), s.display.ContextIDs...)
+	usage := s.cloneUsageLocked()
 	s.mu.Unlock()
 	for i, m := range msgs {
 		record := savedMessage{Message: m}
 		if i == 0 {
 			record.Display = &display
+			record.Usage = &usage
 		}
 		if err := enc.Encode(record); err != nil {
 			tmp.Close()
@@ -106,6 +109,9 @@ func LoadSession(path string) (*Session, error) {
 				break
 			}
 			return nil, fmt.Errorf("decode %s: %w", path, err)
+		}
+		if len(s.Messages) == 0 && m.Usage != nil {
+			s.usage = *m.Usage
 		}
 		if len(s.Messages) == 0 && m.Display != nil {
 			if m.Display.Version != 1 {

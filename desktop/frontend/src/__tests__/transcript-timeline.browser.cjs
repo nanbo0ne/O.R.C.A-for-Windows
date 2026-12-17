@@ -145,6 +145,11 @@ const toolLabel = (n) => `\u8fd0\u884c\u4e86 ${n} \u4e2a\u5de5\u5177`;
     assert.deepEqual(await labels(), [toolLabel(4), toolLabel(1), toolLabel(1)], 'cancellation keeps chronological groups');
     assert.equal(await head.getAttribute('aria-expanded'), 'false', 'cancellation preserves expand state');
     assert.equal(await page.locator('.timeline-entry--completed').count(), 0);
+    const groups = page.locator('.timeline-process-group__head');
+    for (const index of [1, 2]) {
+      assert.equal(await groups.nth(index).getAttribute('aria-expanded'), 'false', 'compact mode folds a settled tool group');
+      await groups.nth(index).click();
+    }
     assert.equal(await page.locator('.tool--stopped').count(), 2, 'cancelled tools in open groups retain their stopped status');
     console.log('PASS pre-commit text mount, context-only streaming, visible reply boundaries, cancellation');
 
@@ -153,6 +158,8 @@ const toolLabel = (n) => `\u8fd0\u884c\u4e86 ${n} \u4e2a\u5de5\u5177`;
         tool('stopped', 'read', 'stopped'), { kind: 'turn_stats', id: 'stats', turnId: 'fixture-turn', success: false, outcome }];
       await page.evaluate(items => window.timeline.reset(items, false), items);
       assert.deepEqual(await labels(), [toolLabel(2)], `${outcome} retains one grouped diagnostic timeline`);
+      assert.equal(await head.getAttribute('aria-expanded'), 'false', 'settled diagnostics start folded');
+      await head.click();
       assert.equal(await page.locator('.tool--error').count(), 1);
       assert.equal(await page.locator('.tool--stopped').count(), 1);
       assert.equal(await page.locator('.timeline-entry--completed').count(), 0);
