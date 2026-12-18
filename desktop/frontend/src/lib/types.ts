@@ -213,6 +213,18 @@ export interface ToolLibrarySettings {
 }
 
 export interface SessionStats {
+  latestTurn?: {
+    turnId: string;
+    ttftMs: number | null;
+    outputTPS: number | null;
+    decodeMs: number;
+    completionTokens: number;
+    reasoningTokens: number | null;
+    reasoningMs: number | null;
+    reasoningPartial: boolean;
+    samples: number;
+    requests: number;
+  };
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;

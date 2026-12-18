@@ -3158,6 +3158,7 @@ export default function App() {
               usage={state.usage}
               balance={state.balance}
               jobs={state.jobs}
+              currentTurnId={state.currentTurnId}
               running={state.running}
               collaborationMode={collaborationMode}
               askWorkflowEnabled={askWorkflowEnabled}

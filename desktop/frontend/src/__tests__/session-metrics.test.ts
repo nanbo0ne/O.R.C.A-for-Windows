@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { sessionMetrics, occupancy, receiptCoverage, formatCny } from "../lib/sessionMetrics";
+import { sessionMetrics, occupancy, receiptCoverage, formatCny, combinedCny } from "../lib/sessionMetrics";
 import type { ContextInfo, ContextPanelInfo, SessionStats } from "../lib/types";
 
 const stats: SessionStats = {
@@ -83,4 +83,12 @@ assert.equal(formatCny("2.675000"), "¥2.68");
 assert.equal(formatCny("2.674999"), "¥2.67");
 assert.equal(formatCny("-12.345000"), "-¥12.35");
 assert.equal(formatCny("1e8"), "-");
+assert.equal(combinedCny("0.000000", "0.451190"), "¥0.45");
+assert.equal(combinedCny("0.112422", "0.338768", 6), "¥0.451190");
+assert.equal(combinedCny("0.005001", "0.005001"), "¥0.01");
+assert.equal(combinedCny("0.000000", "0.000001"), "<¥0.01");
+assert.equal(combinedCny("-1.000000", "0.999999"), ">-¥0.01");
+assert.equal(combinedCny("9007199254740.999999", "0.000002", 6), "¥9007199254741.000001");
+assert.equal(combinedCny("1.000000", undefined), "-");
+assert.equal(combinedCny("invalid", "1.000000"), "-");
 console.log("session metrics passed");

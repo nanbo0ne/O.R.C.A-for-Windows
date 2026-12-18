@@ -79,7 +79,6 @@
 .session-rail__pill--wallet svg { color: var(--ok); }
 .session-rail__pill > span { white-space: nowrap; }
 .session-rail__pill--wallet { gap: 8px; background: transparent; }
-.session-rail__partial { display: none; }
 .session-rail__pill--wallet > span + span {
   border-inline-start: 1px solid var(--border);
   padding-inline-start: 9px;
@@ -146,8 +145,28 @@
   margin: 0;
 }
 .session-rail__popover dt { color: var(--fg-dim); overflow-wrap: anywhere; }
+.session-rail__popover .session-rail__turn-title {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--border-soft);
+  padding-top: 10px;
+  color: var(--fg);
+  font-weight: 600;
+}
 .session-rail__popover small { display: block; color: var(--desk-quiet); font-size: 11px; }
 .session-rail__popover dd { margin: 0; max-width: 158px; overflow-wrap: anywhere; text-align: end; }
+.session-rail__popover:has(.session-rail__funds) { width: min(400px, calc(100vw - 24px)); }
+.session-rail__funds { padding: 8px 0 11px; border-bottom: 1px solid var(--border-soft); }
+.session-rail__funds table { width: 100%; border-collapse: collapse; }
+.session-rail__funds :is(th, td) {
+  padding: 5px 0 5px 8px;
+  text-align: end;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.session-rail__funds th { color: var(--fg-dim); }
+.session-rail__funds th:first-child { padding-inline-start: 0; text-align: start; }
+.session-rail__funds td:last-child { font-weight: 600; }
+.session-rail__funds small { margin-top: 4px; }
 .session-rail__refresh { grid-column: 1 / -1; border-top: 1px solid var(--border-soft); padding-top: 8px; }
 .session-rail__refresh button { font-size: 12px; margin-inline-start: -6px; }
 @container session-rail (max-width: 680px) {
@@ -164,7 +183,6 @@
 .session-rail:is([data-fit="compact"], [data-fit="essential"]) .session-rail__extra,
 .session-rail[data-fit="essential"] :is(.session-rail__steps, .session-rail__caption),
 .session-rail[data-fit="icons"] .session-rail__pill > span { display: none; }
-.session-rail[data-fit="essential"] .session-rail__partial { display: inline; }
 .session-rail[data-fit="icons"] .session-rail__pill { min-width: 26px; padding-inline: 5px; }
 
 .anchored-popover.effortsw__menu { box-shadow: var(--desk-lift); border-radius: 8px; padding: 6px; }
@@ -498,12 +516,35 @@
 }
 .workbench-dock .context-panel__preview-head { min-height: 22px; flex-wrap: wrap; gap: 4px 8px; }
 .workbench-dock .context-panel__preview + .context-panel__preview { margin-top: 0; }
-.session-distribution { display: flex; width: 100%; height: 7px; overflow: hidden; border-radius: 5px; }
-.session-distribution span { min-width: 2px; flex-basis: 0; }
-.session-distribution [data-segment="prompt"], .workbench-dock .context-panel__legend-dot--prompt { background: #139993; }
-.session-distribution [data-segment="completion"], .workbench-dock .context-panel__legend-dot--completion { background: #3771dc; }
-.session-distribution [data-segment="reasoning"], .workbench-dock .context-panel__legend-dot--reasoning { background: #ed862d; }
-.session-distribution [data-segment="other"], .workbench-dock .context-panel__legend-dot--other { background: var(--fg-faint); }
+.workbench-dock .context-panel__legend-dot--prompt { background: #139993; }
+.workbench-dock .context-panel__legend-dot--completion { background: #3771dc; }
+.workbench-dock .context-panel__legend-dot--reasoning { background: #ed862d; }
+.workbench-dock .context-panel__legend-dot--other { background: var(--fg-faint); }
+
+.process-activity-mark:has(.process-thinking-preview) .process-activity-label {
+  max-width: 48%;
+  flex: 0 0 auto;
+}
+.process-activity-mark:has(.process-thinking-preview) .process-activity-dots::after {
+  content: " \00b7";
+  animation: none;
+}
+.process-thinking-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  color: color-mix(in srgb, var(--fg-dim) 76%, transparent);
+  font-size: 13px;
+  line-height: 20px;
+  mask-image: linear-gradient(to right, transparent, black 12px);
+}
+.process-thinking-preview > span {
+  display: block;
+  width: max-content;
+  padding-inline: 12px 2px;
+}
 
 /* Modern workspace surfaces */
 :root[data-ui-style="modern"] .app :is(.chat-pane, .workbench-dock, .sidebar) * {

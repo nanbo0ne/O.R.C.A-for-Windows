@@ -87,11 +87,13 @@ func (s *sessionUsageSink) RecordRiskReviewAudit(a event.RiskReviewAudit) {
 }
 
 type requestMeasurement struct {
-	request   RequestReceipt
-	started   time.Time
-	first     time.Time
-	ended     time.Time
-	completed bool
+	request       RequestReceipt
+	started       time.Time
+	first         time.Time
+	ended         time.Time
+	completed     bool
+	thinkingSince time.Time
+	thinking      time.Duration
 }
 
 func newRequestMeasurement(id string, context bool) *requestMeasurement {
@@ -99,14 +101,25 @@ func newRequestMeasurement(id string, context bool) *requestMeasurement {
 }
 
 func (m *requestMeasurement) observe(c provider.Chunk) {
+	m.observeAt(c, time.Now())
+}
+
+func (m *requestMeasurement) observeAt(c provider.Chunk, now time.Time) {
+	reasoning := c.Type == provider.ChunkReasoning && c.Text != ""
+	output := c.Type == provider.ChunkText && c.Text != "" || c.Type == provider.ChunkToolCallStart || c.Type == provider.ChunkToolCall
+	if m.first.IsZero() && (reasoning || output) {
+		m.first = now
+	}
+	if reasoning && m.thinkingSince.IsZero() {
+		m.thinkingSince = now
+	} else if output {
+		m.endThinking(now)
+	}
 	if c.Type == provider.ChunkDone || c.Type == provider.ChunkError {
-		m.finish()
+		m.finishAt(now)
 	}
 	if c.Type == provider.ChunkDone {
 		m.completed = true
-	}
-	if m.first.IsZero() && ((c.Type == provider.ChunkText || c.Type == provider.ChunkReasoning) && c.Text != "" || c.Type == provider.ChunkToolCallStart || c.Type == provider.ChunkToolCall) {
-		m.first = time.Now()
 	}
 	if c.Type == provider.ChunkUsage {
 		m.request.Usage = MergeUsage(m.request.Usage, c.Usage)
@@ -114,8 +127,20 @@ func (m *requestMeasurement) observe(c provider.Chunk) {
 }
 
 func (m *requestMeasurement) finish() {
+	m.finishAt(time.Now())
+}
+
+func (m *requestMeasurement) endThinking(now time.Time) {
+	if !m.thinkingSince.IsZero() {
+		m.thinking += now.Sub(m.thinkingSince)
+		m.thinkingSince = time.Time{}
+	}
+}
+
+func (m *requestMeasurement) finishAt(now time.Time) {
 	if m.ended.IsZero() {
-		m.ended = time.Now()
+		m.endThinking(now)
+		m.ended = now
 	}
 }
 
@@ -124,10 +149,15 @@ func (m *requestMeasurement) receipt() RequestReceipt {
 	m.finish()
 	elapsed := float64(m.ended.Sub(m.started)) / float64(time.Millisecond)
 	r.DurationMs = &elapsed
+	if m.thinking > 0 {
+		ms := float64(m.thinking) / float64(time.Millisecond)
+		r.ReasoningMs = &ms
+	}
 	if !m.first.IsZero() {
 		ttft := float64(m.first.Sub(m.started)) / float64(time.Millisecond)
 		r.TTFTMs = &ttft
-		decode := elapsed - ttft
+		// Subtract before rounding, including when the whole reply was reasoning.
+		decode := float64(m.ended.Sub(m.first)) / float64(time.Millisecond)
 		if m.completed && decode > 0 {
 			r.DecodeMs = &decode
 		}
@@ -139,10 +169,12 @@ func (m *requestMeasurement) receipt() RequestReceipt {
 // distinguish missing telemetry from an observed zero.
 type RequestReceipt struct {
 	ID              string          `json:"id"`
+	MainTurnID      string          `json:"mainTurnId,omitempty"`
 	Usage           *provider.Usage `json:"usage,omitempty"`
 	DurationMs      *float64        `json:"durationMs,omitempty"`
 	TTFTMs          *float64        `json:"ttftMs,omitempty"`
 	DecodeMs        *float64        `json:"decodeMs,omitempty"`
+	ReasoningMs     *float64        `json:"reasoningMs,omitempty"`
 	Context         bool            `json:"context,omitempty"`
 	HistoryBoundary *int            `json:"historyBoundary,omitempty"`
 	Runtime         RuntimeContext  `json:"runtime,omitempty"`
@@ -167,30 +199,31 @@ type sessionUsage struct {
 }
 
 type SessionStats struct {
-	PromptTokensComplete     bool     `json:"promptTokensComplete"`
-	CompletionTokensComplete bool     `json:"completionTokensComplete"`
-	TotalTokensComplete      bool     `json:"totalTokensComplete"`
-	CacheHitTokensComplete   bool     `json:"cacheHitTokensComplete"`
-	PromptTokens             int      `json:"promptTokens"`
-	CompletionTokens         int      `json:"completionTokens"`
-	TotalTokens              int      `json:"totalTokens"`
-	ReasoningTokens          int      `json:"reasoningTokens"`
-	ReasoningTokensAvailable bool     `json:"reasoningTokensAvailable"`
-	ReasoningTokensPartial   bool     `json:"reasoningTokensPartial"`
-	CacheHitTokens           int      `json:"cacheHitTokens"`
-	CacheMissTokens          int      `json:"cacheMissTokens"`
-	RequestCount             int      `json:"requestCount"`
-	UsageRequestCount        int      `json:"usageRequestCount"`
-	TurnCount                int      `json:"turnCount"`
-	ToolCount                int      `json:"toolCount"`
-	ToolDurationMs           int64    `json:"toolDurationMs"`
-	ModelDurationMs          float64  `json:"modelDurationMs"`
-	AverageTTFTMs            *float64 `json:"averageTTFTMs"`
-	OutputTPS                *float64 `json:"outputTPS"`
-	TTFTSampleCount          int      `json:"ttftSampleCount"`
-	OutputTPSSampleCount     int      `json:"outputTPSSampleCount"`
-	ModelDurationSampleCount int      `json:"modelDurationSampleCount"`
-	Missing                  []string `json:"missing"`
+	LatestTurn               *TurnPerformance `json:"latestTurn,omitempty"`
+	PromptTokensComplete     bool             `json:"promptTokensComplete"`
+	CompletionTokensComplete bool             `json:"completionTokensComplete"`
+	TotalTokensComplete      bool             `json:"totalTokensComplete"`
+	CacheHitTokensComplete   bool             `json:"cacheHitTokensComplete"`
+	PromptTokens             int              `json:"promptTokens"`
+	CompletionTokens         int              `json:"completionTokens"`
+	TotalTokens              int              `json:"totalTokens"`
+	ReasoningTokens          int              `json:"reasoningTokens"`
+	ReasoningTokensAvailable bool             `json:"reasoningTokensAvailable"`
+	ReasoningTokensPartial   bool             `json:"reasoningTokensPartial"`
+	CacheHitTokens           int              `json:"cacheHitTokens"`
+	CacheMissTokens          int              `json:"cacheMissTokens"`
+	RequestCount             int              `json:"requestCount"`
+	UsageRequestCount        int              `json:"usageRequestCount"`
+	TurnCount                int              `json:"turnCount"`
+	ToolCount                int              `json:"toolCount"`
+	ToolDurationMs           int64            `json:"toolDurationMs"`
+	ModelDurationMs          float64          `json:"modelDurationMs"`
+	AverageTTFTMs            *float64         `json:"averageTTFTMs"`
+	OutputTPS                *float64         `json:"outputTPS"`
+	TTFTSampleCount          int              `json:"ttftSampleCount"`
+	OutputTPSSampleCount     int              `json:"outputTPSSampleCount"`
+	ModelDurationSampleCount int              `json:"modelDurationSampleCount"`
+	Missing                  []string         `json:"missing"`
 }
 
 func copyUsage(u *provider.Usage) *provider.Usage {
@@ -243,6 +276,9 @@ func (s *Session) RecordRequest(r RequestReceipt) {
 		s.usage.Requests = map[string]RequestReceipt{}
 	}
 	old, exists := s.usage.Requests[r.ID]
+	if old.MainTurnID != "" {
+		r.MainTurnID = old.MainTurnID
+	}
 	if exists && !updatesContext {
 		r.Runtime = old.Runtime
 		r.PromptChars = old.PromptChars
@@ -269,10 +305,14 @@ func (s *Session) RecordRequest(r RequestReceipt) {
 	if r.DecodeMs == nil {
 		r.DecodeMs = old.DecodeMs
 	}
+	if r.ReasoningMs == nil {
+		r.ReasoningMs = old.ReasoningMs
+	}
 	r.Context = r.Context || old.Context
 	r.DurationMs = copyMeasurement(r.DurationMs)
 	r.TTFTMs = copyMeasurement(r.TTFTMs)
 	r.DecodeMs = copyMeasurement(r.DecodeMs)
+	r.ReasoningMs = copyMeasurement(r.ReasoningMs)
 	if r.HistoryBoundary != nil {
 		n := *r.HistoryBoundary
 		r.HistoryBoundary = &n
@@ -385,6 +425,7 @@ func (s *Session) UsageStats() SessionStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v := SessionStats{RequestCount: len(s.usage.Requests), TurnCount: len(s.usage.Turns), ToolCount: len(s.usage.Tools), Missing: []string{}}
+	v.LatestTurn = s.usage.latestPerformance()
 	var ttft, decode float64
 	var output, reasoningKnown, promptKnown, completionKnown, cacheKnown, totalKnown int
 	for _, r := range s.usage.Requests {
@@ -492,6 +533,7 @@ func (s *Session) cloneUsageLocked() sessionUsage {
 		v.DurationMs = copyMeasurement(v.DurationMs)
 		v.TTFTMs = copyMeasurement(v.TTFTMs)
 		v.DecodeMs = copyMeasurement(v.DecodeMs)
+		v.ReasoningMs = copyMeasurement(v.ReasoningMs)
 		if v.HistoryBoundary != nil {
 			n := *v.HistoryBoundary
 			v.HistoryBoundary = &n

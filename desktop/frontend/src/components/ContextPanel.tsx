@@ -151,12 +151,6 @@ export function ContextPanel({
   const fullTotal = metrics.stats ? total : total || (context?.sessionTokens ?? sessionTokens ?? info?.totalTokens ?? 0);
   const unavailable = t("stats.unavailable");
   const outputLabel = !hasReasoning ? "context.outputIncludesReasoning" : partialReasoning ? "stats.outputPartial" : "context.output";
-  const segments = [
-    { name: "prompt", tokens: prompt },
-    { name: "completion", tokens: output },
-    { name: "reasoning", tokens: reasoning },
-    { name: "other", tokens: residual },
-  ];
   const readRows = readFiles.map((f, i) => ({
     key: `${f.path}-${i}`,
     path: f.path,
@@ -196,11 +190,7 @@ export function ContextPanel({
               </div>
             </div>
           </section>
-          <section className="context-panel__section">
-            <SectionHeading title={t("context.cumulativeUsage")} meta={metrics.partial ? t("stats.partial") : undefined} />
-            {metrics.split && <div className="session-distribution" aria-hidden="true">
-              {segments.filter((s) => s.tokens > 0).map((s) => <span key={s.name} data-segment={s.name} style={{ flexGrow: s.tokens }} />)}
-            </div>}
+          <section className="context-panel__section" aria-label={t("context.cumulativeUsage")}>
             <div className="context-panel__breakdown">
               <TokenLegend label={t("stats.input")} value={metrics.promptKnown ? prompt : unavailable} color="prompt" />
               <TokenLegend label={t(outputLabel)} value={metrics.completionKnown ? output : unavailable} color="completion" />

@@ -1019,6 +1019,7 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 	measurement.request.ContextEpoch = a.session.ContextEpoch()
 	measurement.request.ModelIdentity = a.UsageIdentity()
 	turnID, _ := ParentTurn(ctx)
+	measurement.request.MainTurnID = turnID
 	a.sink.Emit(event.Event{Kind: event.ChildStarted, RequestID: requestID, ParentTurnID: turnID, ChildID: RequestLifecyclePrefix + a.session.ConversationID()})
 	defer func() {
 		a.session.RecordRequest(measurement.receipt())
@@ -1101,7 +1102,13 @@ streamLoop:
 		if ctx.Err() != nil {
 			return cancelled()
 		}
+		waitingForFirst := measurement.first.IsZero()
 		measurement.observe(chunk)
+		if waitingForFirst && !measurement.first.IsZero() {
+			// Publish the first token without advancing window occupancy mid-stream.
+			ms := float64(measurement.first.Sub(measurement.started)) / float64(time.Millisecond)
+			a.session.RecordRequest(RequestReceipt{ID: requestID, MainTurnID: turnID, TTFTMs: &ms})
+		}
 		switch chunk.Type {
 		case provider.ChunkDone:
 			break streamLoop

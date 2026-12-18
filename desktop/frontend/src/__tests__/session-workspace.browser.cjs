@@ -36,6 +36,8 @@ async function sessionFixture(mock) {
       reasoningTokensAvailable: true, reasoningTokensPartial: false, cacheHitTokens: 152000, cacheMissTokens: 28000,
       requestCount: 14, usageRequestCount: 14, turnCount: 3, toolCount: 11, toolDurationMs: 6400,
       modelDurationMs: 29600, averageTTFTMs: 600, outputTPS: 235, ttftSampleCount: 14,
+      latestTurn: {turnId:'previous', ttftMs:370, outputTPS:84, samples:2, requests:2,
+        completionTokens:420, decodeMs:5000, reasoningTokens:168, reasoningMs:2050, reasoningPartial:false},
       outputTPSSampleCount: 14, modelDurationSampleCount: 14, missing: [],
     },
   });
@@ -54,7 +56,7 @@ async function sessionFixture(mock) {
       settled: f.receipts ? '0.018239' : '0.000000', cashSettled: '0.012300', giftSettled: '0.005939',
       wallet: { supported: true, currency: 'CNY', billingExempt: false, giftScopeKnown: true,
         cashBalance: '18.659900', cashAvailable: '17.659900', cashHeld: '1.000000', giftBalance: '8.000000',
-        giftAvailable: '7.000000', giftHeld: '1.000000', applicableGift: '2.000000', keyGroupId: 3 },
+        giftAvailable: '7.000000', giftHeld: '1.000000', applicableGift: '2.000000', keyGroupId: 3, ...f.wallet },
     };
   };
   mock.EffortForTab = async () => ({
@@ -124,6 +126,7 @@ async function liveActivity(page, report, capture, language) {
   const message = zh ? '读取这份报告，再检查一下数据。' : 'Read the report and check the data.';
   await send(message);
   await summary(zh ? '正在思考' : 'Thinking');
+  qa.check(report, !(await page.locator('.session-rail__pill--speed').innerText()).includes('tok/s'), language+' new turn does not borrow previous speed');
   await emit({kind:'turn_started'}, dispatch('read','read_file'));
   await summary(zh ? '正在读取文件' : 'Reading a file');
   await emit(finish('read'), dispatch('shell','bash'));
@@ -144,10 +147,40 @@ async function liveActivity(page, report, capture, language) {
   await summary('1/3');
   await emit(dispatch('web','browser_task'));
   await summary(zh ? '正在浏览网页' : 'Browsing the web');
-  await emit(finish('web'), {kind:'reasoning', reasoning:'private-reasoning'});
+  await emit(finish('web'));
   await summary(zh ? '已收到浏览器结果，正在思考下一步' : 'Browser returned · Considering the next step');
+  const preview = page.locator('.process-thinking-preview');
+  qa.check(report, await preview.count() === 0, language+' no invented reasoning before a model delta');
+  const line = zh ? '先对照每一笔交付记录，再检查截止日期和实际签收时间。' : 'Compare the promised date with the actual delivery date. ';
+  await emit({kind:'reasoning',reasoning:line});
+  await preview.filter({hasText:line.trim()}).waitFor();
+  await qa.settle(page);
+  const top = (await preview.boundingBox()).y;
+  await emit({kind:'reasoning',text:('\n'+line).repeat(35)+'\n<em>fixture</em>'});
+  await qa.settle(page);
+  const scrolling = () => preview.evaluate(node => ({
+    tail: node.scrollWidth-node.scrollLeft-node.clientWidth,
+    left: node.scrollLeft, height: node.getBoundingClientRect().height,
+    top:node.getBoundingClientRect().y,
+    line: getComputedStyle(node).whiteSpace,
+    escaped: !node.querySelector('em'),
+    live: node.closest('[role=status]') !== null,
+  }));
+  const observed = await scrolling();
+  qa.check(report, observed.escaped && !observed.live && observed.line==='nowrap' && observed.height<=21 &&
+    Math.abs(observed.top-top)<1 && observed.left>0 && Math.abs(observed.tail)<2, language+' single-line plain text follows new reasoning without moving chat',observed);
+  await emit({kind:'reasoning',text:zh
+    ? ' 先核实两笔延迟订单的签收时间，排除重复记录，再按地区汇总。最后核对汇总数是否与原始清单一致。'
+    : ' Check the two late deliveries and remove duplicate records. Group the results by region and compare the totals with the original list.'});
+  await page.locator('.process-activity-mark').evaluate(el => el.style.maxWidth = '360px');
+  await qa.settle(page);
+  qa.check(report, Math.abs((await scrolling()).tail)<2,language+' follow on resize');
+  await page.locator('.process-activity-mark').evaluate(el => el.style.removeProperty('max-width'));
+  await qa.settle(page);
+  await capture('thinking');
   await emit({kind:'text',text:zh?'已检查报告。':'Report checked.'});
   await summary(zh ? '正在整理回答' : 'Preparing the answer');
+  qa.check(report, await preview.count() === 0,language+' answer removes preview');
   await emit({kind:'message',messageId:'final-qa',text:zh?'已检查报告。':'Report checked.'},
     {kind:'turn_done',outcome:'success',finalMessageId:'final-qa'});
   await label.waitFor({state:'detached'});
@@ -181,7 +214,7 @@ async function scenario(browser, url, report, output, style, language, width) {
   const wallet = page.locator('.session-rail__pill--wallet');
   const globe = page.locator('[data-browser-state]');
   try {
-    await wallet.filter({hasText: '17.66'}).waitFor();
+    await wallet.filter({hasText: '26.66'}).waitFor();
     if (await page.locator('.workbench-dock').isVisible()) await closePanel();
     await qa.settle(page);
     await fits(report, name + ' footer', page.locator('.session-rail'));
@@ -191,13 +224,14 @@ async function scenario(browser, url, report, output, style, language, width) {
         await page.locator('.session-rail').evaluate((el, w) => el.style.setProperty('max-width', w + 'px', 'important'), w);
         await qa.settle(page);
         const row = await checkRail(page, report, name + ' constrained ' + w);
-        if (w >= 410) qa.check(report, row.text.includes('17.66') && row.text.includes('0.02'), name + ' compact amounts ' + w, row);
+        if (w >= 410) qa.check(report, row.text.includes('26.66') && !row.text.includes('0.02'), name + ' compact amount ' + w, row);
       }
       await page.locator('.session-rail').evaluate(el => el.style.removeProperty('max-width'));
       await qa.settle(page);
     }
     await fits(report, name + ' composer selector', trigger);
-    qa.check(report, (await wallet.innerText()).includes('0.02'), name + ' two decimal spend');
+    const collapsed = await wallet.innerText();
+    qa.check(report, collapsed.includes('26.66') && collapsed.split('¥').length===2, name + ' only ledger sum when closed',{collapsed});
     await trigger.click();
     const list = page.locator('.effortsw__menu');
     await list.getByRole('option').last().waitFor();
@@ -211,7 +245,7 @@ async function scenario(browser, url, report, output, style, language, width) {
     if (zh) await capture('effort');
     await list.locator('[data-level=xhigh]').click();
     await trigger.filter({hasText:'xhigh'}).waitFor();
-    for (const [kind, evidence] of [['speed', ['235','11','TTFT']], ['tokens', ['152,000','28,000','84%']], ['wallet', ['17.659900','7.000000','2.000000','0.018239']]]) {
+    for (const [kind, evidence] of [['speed', ['84 tok/s','0.37 s','11','TTFT','420 tok','168 tok','2.05 s']], ['tokens', ['152,000','28,000','84%']], ['wallet', ['26.659900','24.659900','18.659900','17.659900','8.000000','7.000000','2.000000','0.018239','0.012300','0.005939']]]) {
       await page.locator('.session-rail__pill--' + kind).click();
       const popup = page.locator('.session-rail__popover');
       await popup.waitFor();
@@ -219,6 +253,16 @@ async function scenario(browser, url, report, output, style, language, width) {
       await fits(report, name + ' ' + kind, popup);
       const body = await popup.innerText();
       qa.check(report, evidence.every(x => body.includes(x)), name + ' ' + kind + ' details', {body});
+      if (kind === 'wallet') {
+        const grid = await popup.getByRole('table').evaluate(table =>
+          [...table.tBodies[0].rows].map(row => [...row.cells].slice(1).map(cell => cell.innerText)));
+        qa.check(report, JSON.stringify(grid) === JSON.stringify([
+          ['¥18.659900','¥8.000000','¥26.659900'],
+          ['¥1.000000','¥1.000000','¥2.000000'],
+          ['¥17.659900','¥7.000000','¥24.659900'],
+        ]), name + ' cash, credits and totals by balance category', {grid});
+      }
+      if (kind === 'speed') qa.check(report, !body.includes('235 tok/s') && !body.includes('0.6 s'),name+' no lifetime TTFT/TPS');
       if (zh && (width === 1366 || width === 760)) await capture(kind);
       await page.keyboard.press('Escape');
       await popup.waitFor({state:'hidden'});
@@ -245,7 +289,8 @@ async function scenario(browser, url, report, output, style, language, width) {
     const used = await occupancy.innerText();
     qa.check(report, used.includes('15,474') && used.includes('1,048,576'), name + ' current occupancy and live limit', {used});
     qa.check(report, ['180,000','5,880','3,120','189,000'].every(s=>totals.includes(s)), name + ' lifetime totals', {totals});
-    const colors = await panel.locator('.session-distribution span').evaluateAll(els => els.map(s=>getComputedStyle(s).backgroundColor));
+    qa.check(report, !await panel.locator('.session-distribution').count() && !await panel.getByText(zh?'累计用量':'Cumulative session usage',{exact:true}).count(),name+' no duplicate heading or distribution');
+    const colors = await panel.locator('.context-panel__legend-dot').evaluateAll(els => els.map(s=>getComputedStyle(s).backgroundColor));
     qa.check(report, new Set(colors).size === 3 && !colors.includes('rgba(0, 0, 0, 0)'), name + ' accounting colors', {colors});
     qa.check(report, !await panel.getByRole('tab').count(), name + ' standalone overview');
     if (zh || width === 1024) await capture('overview');
@@ -306,26 +351,36 @@ async function scenario(browser, url, report, output, style, language, width) {
     await page.keyboard.press('Escape');
     await list.waitFor({state:'hidden'});
     if (width === 1366 && zh) {
-      await page.evaluate(()=>{window.__sessionFixture.conflict=true;});
+      await page.evaluate(()=>{Object.assign(window.__sessionFixture, {conflict:true, wallet:{
+        billingExempt:true,cashBalance:'0.000000',cashAvailable:'0.000000',cashHeld:'0.000000',
+        giftBalance:'0.451190',giftHeld:'0.338768',giftAvailable:'0.112422',applicableGift:'0.112422',
+      }});});
       await wallet.click();
-      await wallet.filter({hasText: '本对话已结算'}).waitFor();
+      await page.locator('.session-rail__popover').filter({hasText:'本对话已结算'}).waitFor();
+      await wallet.filter({hasText:'0.45'}).waitFor();
+      const exempt = await page.locator('.session-rail__popover').innerText();
+      qa.check(report, ['免计费','0.451190','0.338768','0.112422'].every(x=>exempt.includes(x)),name+' held credit does not vanish or become spend');
+      const held = await page.getByRole('row', {name:/^冻结/}).getByRole('cell').allInnerTexts();
+      qa.check(report, held.join(',')==='¥0.000000,¥0.338768,¥0.338768',name+' hold is exclusively credit', {held});
+      await qa.settle(page);
+      await capture('holds');
       await checkRail(page, report, name+' partial receipt');
       await page.keyboard.press('Escape');
       await page.locator('.session-rail__popover').waitFor({state:'hidden'});
       await page.evaluate(()=>{Object.assign(window.__sessionFixture,{receipts:0,conflict:false,untracked:true});});
       await wallet.click();
-      await wallet.filter({hasText:'暂无回执'}).waitFor();
-      qa.check(report, !(await wallet.innerText()).includes('¥0.00'), name+' missing history not recorded as free');
+      const popup = page.locator('.session-rail__popover');
+      await popup.filter({hasText:'暂无回执'}).waitFor();
+      qa.check(report, !await popup.getByText('赠金支出').count(), name+' missing history not recorded as free');
       await page.keyboard.press('Escape');
       await page.locator('.session-rail__popover').waitFor({state:'hidden'});
       await page.evaluate(()=>{window.__sessionFixture.untracked=false;});
       await wallet.click();
-      const popup = page.locator('.session-rail__popover');
       await popup.waitFor();
-      await wallet.filter({hasText:'结算中'}).waitFor();
+      await popup.filter({hasText:'结算中'}).waitFor();
       await qa.settle(page);
       await checkRail(page, report, name+' pending');
-      qa.check(report, !(await wallet.innerText()).includes('¥0.00'), name + ' unsettled charge is not zero');
+      qa.check(report, !await popup.getByText('现金支出').count(), name + ' unsettled charge is not zero');
       await page.keyboard.press('Escape');
       await page.reload();
       await wallet.waitFor();

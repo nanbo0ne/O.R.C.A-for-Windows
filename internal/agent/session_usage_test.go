@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent/testutil"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
@@ -242,6 +243,90 @@ func TestSessionUsageMultiRoundTools(t *testing.T) {
 	}
 	if u := a.LastUsage(); u.PromptTokens != 300 {
 		t.Fatalf("last receipt: %+v", u)
+	}
+	if p := v.LatestTurn; p == nil || p.Requests != 3 || p.CompletionTokens != 60 || p.TTFTMs == nil || (p.Samples > 0) != (p.OutputTPS != nil) {
+		t.Fatalf("latest host turn must include the three main calls: %+v", p)
+	}
+}
+
+func TestTurnPerformanceFirstThoughtAndToolBoundary(t *testing.T) {
+	m := newRequestMeasurement("stream", true)
+	at := func(ms int, kind provider.ChunkType, text string) {
+		m.observeAt(provider.Chunk{Type: kind, Text: text}, m.started.Add(time.Duration(ms)*time.Millisecond))
+	}
+	at(30, provider.ChunkReasoning, "")
+	at(100, provider.ChunkReasoning, "one")
+	at(250, provider.ChunkUsage, "")
+	at(400, provider.ChunkReasoning, "two")
+	at(600, provider.ChunkText, "answer")
+	at(650, provider.ChunkReasoning, "three")
+	at(750, provider.ChunkToolCallStart, "")
+	at(1100, provider.ChunkDone, "")
+	r := m.receipt()
+	if *r.TTFTMs != 100 || *r.ReasoningMs != 600 || *r.DecodeMs != 1000 {
+		t.Fatalf("first=%v thinking=%v decode=%v", *r.TTFTMs, *r.ReasoningMs, *r.DecodeMs)
+	}
+	m = newRequestMeasurement("thought-only", true)
+	at(50, provider.ChunkReasoning, "one")
+	at(450, provider.ChunkDone, "")
+	if r := m.receipt(); *r.ReasoningMs != 400 || *r.DecodeMs != 400 {
+		t.Fatalf("thought-only response: %+v", r)
+	}
+	m = newRequestMeasurement("one-buffer", true)
+	at(120, provider.ChunkReasoning, "one")
+	at(120, provider.ChunkText, "text")
+	at(120, provider.ChunkDone, "")
+	if r := m.receipt(); *r.TTFTMs != 120 || r.DecodeMs != nil || r.ReasoningMs != nil {
+		t.Fatalf("a single batch provides TTFT but no measurable interval: %+v", r)
+	}
+	m = newRequestMeasurement("fractional", true)
+	start := m.started.Add(574386600 * time.Nanosecond)
+	m.observeAt(provider.Chunk{Type: provider.ChunkReasoning, Text: "one"}, start)
+	m.observeAt(provider.Chunk{Type: provider.ChunkDone}, start.Add(49830700*time.Nanosecond))
+	if r := m.receipt(); *r.DecodeMs != *r.ReasoningMs {
+		t.Fatalf("inconsistent rounding for the same interval: %+v", r)
+	}
+}
+
+func TestLatestTurnIgnoresHistoryAndAuxiliaryWork(t *testing.T) {
+	s := NewSession("fixture")
+	begin := func(id string) {
+		s.RecordUsageEvent(event.Event{Kind: event.TurnStarted, TurnID: id})
+		s.Add(provider.Message{Role: provider.RoleUser, Content: id})
+	}
+	begin("old")
+	s.RecordRequest(RequestReceipt{ID: "old", Context: true, TTFTMs: measured(8100), DecodeMs: measured(5000), Usage: &provider.Usage{CompletionTokens: 10000}})
+	begin("current")
+	if p := s.UsageStats().LatestTurn; p == nil || p.TTFTMs != nil || p.OutputTPS != nil {
+		t.Fatalf("waiting turn inherited old values: %+v", p)
+	}
+	s.RecordRequest(RequestReceipt{ID: "a", MainTurnID: "current", TTFTMs: measured(125)})
+	if p := s.UsageStats().LatestTurn; *p.TTFTMs != 125 || p.OutputTPS != nil {
+		t.Fatalf("first event: %+v", p)
+	}
+	s.RecordRequest(RequestReceipt{ID: "a", Context: true, DecodeMs: measured(500), ReasoningMs: measured(350), Usage: &provider.Usage{CompletionTokens: 80, ReasoningTokens: 50}})
+	s.RecordUsageEvent(event.Event{Kind: event.ToolResult, Tool: event.Tool{ID: "delay", DurationMs: 60000}})
+	s.RecordRequest(RequestReceipt{ID: "aux", DecodeMs: measured(5000), Usage: &provider.Usage{CompletionTokens: 5000}})
+	s.RecordRequest(RequestReceipt{ID: "late", Context: true, MainTurnID: "old", DecodeMs: measured(9000), Usage: &provider.Usage{CompletionTokens: 9000}})
+	s.RecordRequest(RequestReceipt{ID: "b", Context: true, MainTurnID: "current", TTFTMs: measured(3200), DecodeMs: measured(1500), ReasoningMs: measured(900), Usage: &provider.Usage{CompletionTokens: 120, ReasoningTokens: 70}})
+	s.RecordRequest(RequestReceipt{ID: "b", Usage: &provider.Usage{CompletionTokens: 120}})
+	p := s.UsageStatsWithReceipts([]RequestReceipt{{ID: "a", Usage: &provider.Usage{CompletionTokens: 80}}}).LatestTurn
+	if p == nil || p.Requests != 2 || p.Samples != 2 || *p.TTFTMs != 125 || *p.OutputTPS != 100 || p.DecodeMs != 2000 || p.CompletionTokens != 200 || *p.ReasoningTokens != 120 || *p.ReasoningMs != 1250 || p.ReasoningPartial {
+		t.Fatalf("unexpected turn performance: %+v", p)
+	}
+	*p.ReasoningMs = 0
+	*p.TTFTMs = 1
+	if again := s.UsageStats().LatestTurn; *again.TTFTMs != 125 || *again.ReasoningMs != 1250 {
+		t.Fatal("mutable measurement escaped")
+	}
+	begin("legacy")
+	s.RecordRequest(RequestReceipt{ID: "legacy", Context: true, TTFTMs: measured(400), DecodeMs: measured(800), Usage: &provider.Usage{CompletionTokens: 40, ReasoningTokens: 10}})
+	if p := s.UsageStats().LatestTurn; *p.TTFTMs != 400 || *p.OutputTPS != 50 || p.ReasoningMs != nil || !p.ReasoningPartial {
+		t.Fatalf("legacy boundary or missing reasoning time: %+v", p)
+	}
+	s.RecordRequest(RequestReceipt{ID: "untimed", Context: true, Usage: &provider.Usage{CompletionTokens: 200, ReasoningTokens: 20}})
+	if p := s.UsageStats().LatestTurn; p.Samples != 1 || p.Requests != 2 || *p.OutputTPS != 50 || *p.ReasoningTokens != 30 || p.CompletionTokens != 240 {
+		t.Fatalf("unpaired tokens skewed speed: %+v", p)
 	}
 }
 

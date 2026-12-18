@@ -203,7 +203,7 @@ function TimelineProcessGroup({
 }
 
 type ProcessActivityStage = "entering" | "steady" | "exiting" | "idle";
-type ProcessActivityVisual = { phase?: ActivityIndicatorPhase; stage: ProcessActivityStage; label?: string };
+type ProcessActivityVisual = { phase?: ActivityIndicatorPhase; stage: ProcessActivityStage; label?: string; previewId?: string };
 
 function useActivityPhaseTransition(targetPhase?: ActivityIndicatorPhase): ProcessActivityVisual {
   const reducedMotion = useRef(typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches).current;
@@ -269,6 +269,32 @@ function useActivityPhaseTransition(targetPhase?: ActivityIndicatorPhase): Proce
   return visual;
 }
 
+// Follow only the live, displayable stream. Never replay a previous tool step
+// or use the stored transcript as a substitute for a missing delta.
+function ThinkingPreview({ id }: { id: string }) {
+  const live = useContext(LiveStreamContext);
+  const ref = useRef<HTMLSpanElement>(null);
+  const text = live?.id === id && !live.text
+    ? live.reasoning.slice(-1024).replace(/\s+/g, " ").trim()
+    : "";
+  const visible = Boolean(text);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const follow = () => { node.scrollLeft = node.scrollWidth; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(node);
+    observer.observe(node.firstElementChild!);
+    return () => observer.disconnect();
+  }, [visible]);
+  return visible ? (
+    <span className="process-thinking-preview" ref={ref} aria-hidden="true">
+      <span dir="auto">{text}</span>
+    </span>
+  ) : null;
+}
+
 function ProcessActivityMark({ visual }: { visual: ProcessActivityVisual }) {
   if (!visual.phase) return null;
   return (
@@ -280,6 +306,7 @@ function ProcessActivityMark({ visual }: { visual: ProcessActivityVisual }) {
           {visual.label && !/[.\u2026]$/.test(visual.label) && <span className="process-activity-dots" aria-hidden="true" />}
         </span>
       </span>
+      {visual.previewId && visual.phase === "model" && <ThinkingPreview id={visual.previewId} />}
     </div>
   );
 }
@@ -511,6 +538,7 @@ function TimelineItems({
   activityIndicatorEnabled = true,
   paused = false,
   activityLabel,
+  previewId,
 }: {
   items: readonly Item[];
   running: boolean;
@@ -528,13 +556,15 @@ function TimelineItems({
   activityIndicatorEnabled?: boolean;
   paused?: boolean;
   activityLabel?: string;
+  previewId?: string;
 }) {
   const segments = useMemo(() => buildTimelineSegments(items, running).filter((segment) =>
     processDisplayMode === "detailed" || segment.kind !== "process" || segment.items.some((item) => item.kind !== "assistant" || item.text.trim()),
   ), [items, running, processDisplayMode]);
   const [processOpenOverrides, setProcessOpenOverrides] = useState<Map<string, boolean>>(() => new Map());
   const activityPhase = activityIndicatorPhase(items, activityIndicatorEnabled, running, paused);
-  const activity = { ...useActivityPhaseTransition(activityPhase), label: activityPhase ? activityLabel : undefined };
+  const activity = { ...useActivityPhaseTransition(activityPhase), label: activityPhase ? activityLabel : undefined,
+    previewId: activityPhase === "model" ? previewId : undefined };
   const currentTurnStart = segments.reduce((last, segment, index) => segment.kind === "user" ? index : last, -1);
   const activeProcessSegment = activity.phase
     ? [...segments.slice(currentTurnStart + 1)].reverse().find((segment) => segment.kind === "process")
@@ -749,6 +779,9 @@ export function Transcript({
   const [activeJumpTurn, setActiveJumpTurn] = useState<number | null>(null);
   const t = useT();
   const answering = Boolean(live?.text);
+  const tail = items[items.length - 1];
+  const previewId = !activityNotice && !answering && processDisplayMode === "compact" &&
+    tail?.kind === "assistant" && tail.streaming && tail.id === live?.id ? tail.id : undefined;
   const activityLabel = useMemo(() => running && !paused && activityIndicatorEnabled
     ? activityNotice || activitySummary(t, items, answering)
     : undefined, [running, paused, activityIndicatorEnabled, activityNotice, t, items, answering]);
@@ -1080,6 +1113,7 @@ export function Transcript({
               activityIndicatorEnabled={activityIndicatorEnabled}
               paused={paused}
               activityLabel={activityLabel}
+              previewId={previewId}
             />
             {backgroundJobs.length > 0 && <BackgroundJobsCard jobs={backgroundJobs} />}
           </LiveStreamContext.Provider>

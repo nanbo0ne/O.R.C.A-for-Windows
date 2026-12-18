@@ -70,13 +70,27 @@ export function receiptCoverage(
   return { settled, historic, complete, disputed };
 }
 
-// Wails transports CNY as a fixed six-decimal string. Never round via binary floats.
-export function formatCny(value?: string, digits: 2 | 6 = 2) {
+// Wails transports CNY as a fixed six-decimal string. Sum before rounding.
+function cnyMicros(value?: string) {
   const match = /^(-?)(\d{1,13})\.(\d{6})$/.exec(value ?? "");
-  if (!match) return "-";
-  const micros = BigInt(match[2] + match[3]);
+  return match ? BigInt(match[1] + match[2] + match[3]) : undefined;
+}
+
+function displayMicros(amount: bigint, digits: 2 | 6) {
+  const micros = amount < 0n ? -amount : amount;
   const units = digits === 2 ? (micros + 5000n) / 10000n : micros;
-  if (micros > 0n && units === 0n) return match[1] ? ">-¥0.01" : "<¥0.01";
+  if (micros > 0n && units === 0n) return amount < 0n ? ">-¥0.01" : "<¥0.01";
   const str = units.toString().padStart(digits + 1, "0");
-  return (match[1] && units ? "-" : "") + "¥" + str.slice(0, -digits) + "." + str.slice(-digits);
+  return (amount < 0n ? "-" : "") + "¥" + str.slice(0, -digits) + "." + str.slice(-digits);
+}
+
+export function formatCny(value?: string, digits: 2 | 6 = 2) {
+  const amount = cnyMicros(value);
+  return amount == null ? "-" : displayMicros(amount, digits);
+}
+
+export function combinedCny(cash?: string, gift?: string, digits: 2 | 6 = 2) {
+  const a = cnyMicros(cash);
+  const b = cnyMicros(gift);
+  return a == null || b == null ? "-" : displayMicros(a + b, digits);
 }

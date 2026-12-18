@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { Activity, Brain, ClipboardList, Database, Download, Gauge, MessageCircleQuestion, RefreshCw, ShieldAlert, Target, Wallet } from "lucide-react";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { useI18n } from "../lib/i18n";
-import { formatCny, sessionMetrics, occupancy, receiptCoverage } from "../lib/sessionMetrics";
+import { combinedCny, formatCny, sessionMetrics, occupancy, receiptCoverage } from "../lib/sessionMetrics";
 import { app, type WhaleStackSessionCostView } from "../lib/bridge";
 import type { BalanceInfo, CollaborationMode, ContextInfo, JobView, ToolApprovalMode, UpdateInfo, WireUsage } from "../lib/types";
 
@@ -16,13 +16,14 @@ function compact(n: number) {
   return n >= 1000000 ? +(n / 1000000).toFixed(2) + "M" : +(n / 1000).toFixed(1) + "K";
 }
 
-export function StatPopover({ name, icon, summary, title, value, description, children, onOpen, tone = "" }: {
+export function StatPopover({ name, icon, summary, title, value, description, overview, children, onOpen, tone = "" }: {
   name: string;
   icon: ReactNode;
   summary: ReactNode;
   title: string;
   value?: string;
   description?: string;
+  overview?: ReactNode;
   children: ReactNode;
   onOpen?: () => void;
   tone?: string;
@@ -38,6 +39,7 @@ export function StatPopover({ name, icon, summary, title, value, description, ch
     <AnchoredPopover anchorRef={ref} open={open} onClose={() => setOpen(false)} align="center" className="session-rail__popover">
       <section role="dialog" aria-label={title}>
         <header>{icon}<strong>{title}</strong><span>{value}</span></header>
+        {overview}
         <dl>{children}</dl>
       </section>
     </AnchoredPopover>
@@ -91,7 +93,7 @@ function RelayWallet({ tabId, requests, historyGap, running }: { tabId: string; 
           return;
         }
         setBill(result);
-        setFailed(!result.wallet?.supported);
+        setFailed(!result.wallet?.supported || result.wallet.currency !== "CNY");
         if (result.pendingRequests || result.reconcileRequests) interval = 5_000;
       } catch {
         if (alive && start === revision) { setBill(undefined); setFailed(true); }
@@ -140,25 +142,38 @@ function RelayWallet({ tabId, requests, historyGap, running }: { tabId: string; 
     : pending || running ? t("stats.settling")
     : !bill ? "..." : t("stats.noReceipt");
   const details = (value?: string) => formatCny(value, 6);
-  const available = wallet ? formatCny(wallet.cashAvailable) : failed ? "-" : "...";
+  const total = wallet ? combinedCny(wallet.cashBalance, wallet.giftBalance) : failed ? "-" : "...";
+  const available = wallet ? combinedCny(wallet.cashAvailable, wallet.giftAvailable, 6) : undefined;
   const pendingLabel = settled && pending > 0 ? t("stats.pending") : "";
+  const funds = wallet && <div className="session-rail__funds">
+    <table aria-label={t("stats.balanceTotal")}>
+      <thead><tr>
+        <th scope="col">{t("stats.wallet")}</th><th scope="col">{t("stats.cash")}</th>
+        <th scope="col">{t("stats.gifts")}</th><th scope="col">{t("stats.fundsTotal")}</th>
+      </tr></thead>
+      <tbody>
+        <tr><th scope="row">{t("stats.ledger")}</th>
+          <td>{details(wallet.cashBalance)}</td><td>{details(wallet.giftBalance)}</td>
+          <td>{combinedCny(wallet.cashBalance, wallet.giftBalance, 6)}</td></tr>
+        <tr><th scope="row">{t("stats.held")}</th>
+          <td>{details(wallet.cashHeld)}</td><td>{details(wallet.giftHeld)}</td>
+          <td>{combinedCny(wallet.cashHeld, wallet.giftHeld, 6)}</td></tr>
+        <tr><th scope="row">{t("stats.available")}</th>
+          <td>{details(wallet.cashAvailable)}</td><td>{details(wallet.giftAvailable)}</td>
+          <td>{available}</td></tr>
+      </tbody>
+    </table>
+    <small>{t("stats.heldNote")}</small>
+  </div>;
   return <StatPopover name="wallet" icon={<Wallet size={14}/>} title={t("stats.walletTitle")}
-    description={[`${t("stats.wallet")} ${available}`, `${chargeLabel} ${charge}`, pendingLabel].filter(Boolean).join(" · ")}
+    description={[`${t("stats.balanceTotal")} ${total}`, available && `${t("stats.fundsAvailable")} ${available}`, `${chargeLabel} ${charge}`, pendingLabel].filter(Boolean).join(" · ")}
     onOpen={() => fetchRef.current()}
     value={wallet?.billingExempt ? t("stats.exempt") : undefined}
-    summary={<>
-      <span><span className="session-rail__caption">{t("stats.wallet")} </span>{available}</span>
-      <span><span className="session-rail__caption">{chargeLabel} </span>{charge}{settled && incomplete && <span className="session-rail__partial">*</span>}</span>
-      {pendingLabel && <span className="session-rail__extra">{pendingLabel}</span>}
-    </>}>
-    {wallet ? <>
-      <StatLine title={t("stats.available")} value={details(wallet.cashAvailable)}/>
-      <StatLine title={t("stats.ledger")} value={details(wallet.cashBalance)}/>
-      <StatLine title={t("stats.held")} value={details(wallet.cashHeld)}/>
-      <StatLine title={t("stats.gifts")} value={details(wallet.giftAvailable)}/>
-      <StatLine title={t("stats.giftHeld")} value={details(wallet.giftHeld)}/>
-      <StatLine title={t("stats.giftsScoped")} value={wallet.giftScopeKnown ? details(wallet.applicableGift) : t("stats.eligibleUnknown")}/>
-    </> : <StatLine title={t("stats.wallet")} value={failed ? t("stats.walletUnavailable") : "..."}/>}
+    overview={funds}
+    summary={<span><span className="session-rail__caption">{t("stats.balanceTotal")} </span>{total}</span>}>
+    {wallet
+      ? <StatLine title={t("stats.giftsScoped")} value={wallet.giftScopeKnown ? details(wallet.applicableGift) : t("stats.eligibleUnknown")}/>
+      : <StatLine title={t("stats.wallet")} value={failed ? t("stats.walletUnavailable") : "..."}/>}
     <StatLine title={chargeLabel} note={bill?.requests ? t("stats.recorded", {done: bill.settledRequests, all: bill.requests}) : undefined}
       value={settled ? details(bill?.settled) : charge}/>
     {settled && bill && <>
@@ -211,6 +226,7 @@ export function StatusBar({
   tabId,
   balance,
   jobs,
+  currentTurnId,
   running,
   collaborationMode,
   askWorkflowEnabled,
@@ -229,6 +245,7 @@ export function StatusBar({
   tabId?: string;
   balance?: BalanceInfo;
   jobs?: JobView[];
+  currentTurnId?: string;
   running: boolean;
   collaborationMode: CollaborationMode;
   askWorkflowEnabled?: boolean;
@@ -250,7 +267,10 @@ export function StatusBar({
   const steps = m.requests > 0 ? t("stats.steps", {n: m.requests}) + (m.historyGap ? "+" : "") : "";
   const durationSampleCount = stats?.modelDurationSampleCount || 0;
   const sample = (n?: number) => n && n < m.requests ? t("stats.samples", { count: n }) : undefined;
-  const tps = stats?.outputTPS != null ? Math.round(stats.outputTPS).toLocaleString() + " tok/s" : "";
+  const turn = !running || stats?.latestTurn?.turnId === currentTurnId ? stats?.latestTurn : undefined;
+  const tps = turn?.outputTPS != null ? turn.outputTPS.toLocaleString(undefined, { maximumFractionDigits: turn.outputTPS < 10 ? 1 : 0 }) + " tok/s" : "";
+  const timingNote = turn && turn.samples && turn.samples < turn.requests ? t("stats.samples", { count: turn.samples }) : undefined;
+  const reasoningNote = turn?.reasoningPartial && (turn.reasoningTokens != null || turn.reasoningMs != null) ? t("stats.measured") : undefined;
   const total = stats ? m.total : m.total || sessionTokens || 0;
   const tokens = total > 0 ? compact(total) + " tok" : t("stats.usage");
   const percent = m.cachePercent == null ? "" : m.cachePercent + "%";
@@ -276,8 +296,14 @@ export function StatusBar({
         <StatLine title={t("stats.model")} value={durationSampleCount ? seconds(stats?.modelDurationMs) : "-"} note={sample(durationSampleCount)}/>
         <StatLine title={t("stats.calls")} value={stats && !missing.includes("toolCount") ? stats.toolCount : "-"}/>
         <StatLine title={t("stats.tool")} value={stats && !missing.includes("toolDurationMs") ? seconds(stats.toolDurationMs) : "-"}/>
-        <StatLine title={t("stats.ttft")} value={seconds(stats?.averageTTFTMs)} note={sample(stats?.ttftSampleCount)}/>
-        <StatLine title={t("stats.tps")} value={tps || "-"} note={sample(stats?.outputTPSSampleCount)}/>
+        <dt className="session-rail__turn-title">{t("stats.latestTurn")}</dt>
+        <StatLine title={t("stats.ttft")} value={seconds(turn?.ttftMs)}/>
+        <StatLine title={t("stats.tps")} value={tps || "-"} note={timingNote}/>
+        <StatLine title={t("stats.generated")} value={turn?.completionTokens ? turn.completionTokens.toLocaleString() + " tok" : "-"}/>
+        <StatLine title={t("stats.generationTime")} value={turn?.samples ? seconds(turn.decodeMs) : "-"} note={timingNote}/>
+        <StatLine title={t("stats.thinking")} note={reasoningNote}
+          value={turn?.reasoningTokens != null ? turn.reasoningTokens.toLocaleString() + " tok" : "-"}/>
+        <StatLine title={t("stats.thinkingTime")} value={seconds(turn?.reasoningMs)}/>
       </StatPopover>
       <StatPopover name="tokens" title={t("stats.usage")} icon={<Database size={14}/>} value={total ? total.toLocaleString() + " tok" : "-"}
         description={[tokens, percent && t("context.cacheHit") + " " + percent, m.partial && t("stats.partial")].filter(Boolean).join(" · ")}
