@@ -318,7 +318,12 @@ func TestBrowserDownloadApprovalDoesNotInvalidateDocument(t *testing.T) {
 				}
 				return "", nil
 			}
-			arg, _ := json.Marshal(map[string]string{"id": d.ID, "path": filepath.Join(t.TempDir(), "result.txt")})
+			// macOS may place TMPDIR under /var, a symlink to /private/var.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			arg, _ := json.Marshal(map[string]string{"id": d.ID, "path": filepath.Join(dir, "result.txt")})
 			state := s.command(task.ctx, "owner", BrowserCommand{Op: "download-approve", TabID: id, Value: string(arg)})
 			if state.Error != "" {
 				t.Fatal(state.Error)
