@@ -20,14 +20,14 @@ type comCallback struct {
 	vtbl *[4]uintptr
 	refs atomic.Int32
 	mu   sync.Mutex
-	fn   func(uintptr, uintptr) uintptr
+	fn   func(uintptr, unsafe.Pointer) uintptr
 	once bool
 }
 
 // Release the creator's reference after registration/dispatch returns. COM must
 // AddRef any handler it retains; shared handlers may keep their creator reference
 // until their final registration is removed. Cancellation is not a Release.
-func newCOMCallback(once bool, fn func(uintptr, uintptr) uintptr) *comCallback {
+func newCOMCallback(once bool, fn func(uintptr, unsafe.Pointer) uintptr) *comCallback {
 	c := &comCallback{vtbl: &callbackVtbl, fn: fn, once: once}
 	c.refs.Store(1)
 	callbackRoots.Store(c.pointer(), c)
@@ -47,7 +47,7 @@ func (c *comCallback) release() uint32 {
 	return uint32(n)
 }
 
-func (c *comCallback) invoke(a, b uintptr) uintptr {
+func (c *comCallback) invoke(a uintptr, b unsafe.Pointer) uintptr {
 	c.mu.Lock()
 	fn := c.fn
 	if c.once {
@@ -78,5 +78,17 @@ var callbackVtbl = [4]uintptr{
 	}),
 	syscall.NewCallback(func(self *comCallback) uintptr { return uintptr(self.refs.Add(1)) }),
 	syscall.NewCallback(func(self *comCallback) uintptr { return uintptr(self.release()) }),
-	syscall.NewCallback(func(self *comCallback, a, b uintptr) uintptr { return self.invoke(a, b) }),
+	syscall.NewCallback(func(self *comCallback, a uintptr, b unsafe.Pointer) uintptr { return self.invoke(a, b) }),
+}
+
+// ClearBrowsingDataCompleted supplies an HRESULT only, not an event pointer.
+var completionVtbl = [4]uintptr{
+	callbackVtbl[0], callbackVtbl[1], callbackVtbl[2],
+	syscall.NewCallback(func(self *comCallback, hr uintptr) uintptr { return self.invoke(hr, nil) }),
+}
+
+func newCOMCompletion(fn func(uintptr) uintptr) *comCallback {
+	c := newCOMCallback(true, func(hr uintptr, _ unsafe.Pointer) uintptr { return fn(hr) })
+	c.vtbl = &completionVtbl
+	return c
 }

@@ -181,6 +181,33 @@ func TestBrowserMetadataRestoreIsLazyAndScoped(t *testing.T) {
 		t.Fatal("selection did not lazily create restored tab")
 	}
 }
+func TestBrowserClearPromptBoundToActivePage(t *testing.T) {
+	s, _, id := browserFixture(t)
+	ask := func() string {
+		st := s.command(t.Context(), "owner", BrowserCommand{Op: "clear", TabID: id})
+		if st.Approval == nil || st.Approval.Kind != "clear" {
+			t.Fatal("no scoped confirmation")
+		}
+		return st.Approval.ID
+	}
+	first := ask()
+	next := s.command(t.Context(), "owner", BrowserCommand{Op: "new"})
+	if next.Error != "" || next.Approval != nil || len(next.Tabs) != 2 {
+		t.Fatal("old prompt survived tab switch")
+	}
+	if st := s.approve("owner", BrowserCommand{ApprovalID: first, Allow: true}); st.Error == "" || len(st.Tabs) != 2 {
+		t.Fatal("late approval affected a different tab")
+	}
+	if st := s.command(t.Context(), "owner", BrowserCommand{Op: "clear", TabID: next.ActiveTabID, ApprovalID: first, Allow: true}); st.Approval != nil || st.Error == "" || len(st.Tabs) != 2 {
+		t.Fatal("replayed clear request accepted")
+	}
+	s.command(t.Context(), "owner", BrowserCommand{Op: "select", TabID: id})
+	second := ask()
+	if st := s.approve("owner", BrowserCommand{ApprovalID: second}); st.Approval != nil || len(st.Tabs) != 2 || second == first {
+		t.Fatal("dismissal did not consume the prompt")
+	}
+}
+
 func TestBrowserClearRequiresApprovalAndRealBackendSuccess(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{true: "backend_failure", false: "cleared"}[fail], func(t *testing.T) {
@@ -264,7 +291,7 @@ func TestBrowserDownloadApprovalDoesNotInvalidateDocument(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			s, b, id := browserFixture(t)
 			d := browserhost.Download{ID: "old", TabID: id, Status: "pending", RequiresApproval: true}
-			notify := func() { s.onEvent(browserhost.Event{TabID: id, Kind: "download", Download: &d}) }
+			notify := func() { s.onEvent(browserhost.Event{TabID: id, TaskID: d.TaskID, Kind: "download", Download: &d}) }
 			notify()
 			task, end, err := s.beginTask(computerParentTestContext(t), "owner", "outer", id, "fake/model")
 			if err != nil {
@@ -274,7 +301,7 @@ func TestBrowserDownloadApprovalDoesNotInvalidateDocument(t *testing.T) {
 			if n, err := s.awaitTaskDownloads(task); n != 0 || err != nil {
 				t.Fatalf("unrelated transfer affected task: %d %v", n, err)
 			}
-			d.ID = "new"
+			d.ID, d.TaskID = "new", task.id
 			notify()
 			o, err := s.observeFresh(task)
 			if err != nil {

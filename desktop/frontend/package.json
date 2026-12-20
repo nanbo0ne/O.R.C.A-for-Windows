@@ -21,7 +21,7 @@
     "test:streaming": "tsx src/__tests__/streaming-display.test.ts",
     "test:turn-controls": "tsx src/__tests__/cancel-turn.test.ts && tsx src/__tests__/effort-switcher.test.ts",
     "test:conversation-ui": "tsx src/__tests__/transcript-guidance.test.ts && tsx src/__tests__/work-monitor.test.ts && tsx src/__tests__/phase-drum.test.ts && tsx --test src/__tests__/composer-clipboard.test.ts",
-    "posttest:all": "tsx src/__tests__/session-metrics.test.ts && npm run test:streaming && npm run test:turn-controls && npm run test:conversation-ui"
+    "posttest:all": "tsx src/__tests__/agent-tools.test.ts && tsx src/__tests__/tool-library-settings.test.ts && tsx src/__tests__/session-metrics.test.ts && npm run test:streaming && npm run test:turn-controls && npm run test:conversation-ui"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.2",

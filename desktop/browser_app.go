@@ -26,21 +26,32 @@ import (
 var (
 	errBrowserOwner   = errors.New("browser tab belongs to another conversation or no longer exists")
 	errBrowserBusy    = errors.New("browser profile is controlled by an active task; take over first")
-	errBrowserStopped = errors.New("browser parent turn stopped; request user guidance before a new turn")
+	errBrowserStopped = errors.New("browser actions closed for this turn; do not retry in the same turn")
 )
 
 type BrowserViewport = browserhost.Viewport
 type BrowserCommand struct {
-	Op         string `json:"op"`
-	TabID      string `json:"tabId"`
-	Value      string `json:"value"`
-	ApprovalID string `json:"approvalId"`
-	Allow      bool   `json:"allow"`
+	Op          string       `json:"op"`
+	TabID       string       `json:"tabId"`
+	TaskID      string       `json:"taskId,omitempty"`
+	Value       string       `json:"value"`
+	ApprovalID  string       `json:"approvalId"`
+	Allow       bool         `json:"allow"`
+	popupSource *popupSource // Only populated from a native user gesture.
 }
 type BrowserApproval struct {
-	ID     string `json:"id"`
-	Origin string `json:"origin"`
-	Reason string `json:"reason"`
+	ID        string              `json:"id"`
+	Kind      string              `json:"kind,omitempty"`
+	Origin    string              `json:"origin"`
+	Reason    string              `json:"reason"`
+	URL       string              `json:"url,omitempty"`
+	Recipient string              `json:"recipient,omitempty"`
+	Action    *browserhost.Action `json:"action,omitempty"`
+	Target    string              `json:"target,omitempty"`
+	ToTarget  string              `json:"toTarget,omitempty"`
+	FileName  string              `json:"fileName,omitempty"`
+	FileBytes int64               `json:"fileBytes,omitempty"`
+	SHA256    string              `json:"sha256,omitempty"`
 }
 type BrowserConsent struct {
 	Origin string `json:"origin"`
@@ -53,7 +64,10 @@ type BrowserState struct {
 	Tabs            []browserhost.Tab              `json:"tabs"`
 	ActiveTabID     string                         `json:"activeTabId"`
 	Busy            bool                           `json:"busy"`
+	PageReady       bool                           `json:"pageReady"`
+	ManualOpen      bool                           `json:"manualOpen,omitempty"`
 	Error           string                         `json:"error"`
+	StaleTabID      string                         `json:"staleTabId,omitempty"`
 	Approval        *BrowserApproval               `json:"approval"`
 	TaskState       string                         `json:"taskState"`
 	TaskID          string                         `json:"taskId,omitempty"`
@@ -83,9 +97,11 @@ type browserOwner struct {
 	tabs           []string
 	active         string
 	err            string
+	staleTabID     string
 	taskState      string
 	task           *browserTask
 	viewport       BrowserViewport
+	background     bool
 	lastVisibleTab string
 	clearApproval  *BrowserApproval
 	uploadApproval *browserUploadConsent
@@ -94,9 +110,24 @@ type browserTab struct {
 	browserhost.Tab
 	owner        string
 	epoch        uint64
+	document     string
+	generation   uint64
 	created      bool
+	manualOpen   bool // an unvisited saved address must wait for an explicit navigation
 	pageViewport BrowserPageViewport
+	restoring    *browserhost.Tab
+	failedCreate string
 }
+
+// Native events can arrive before Create returns. Keep the saved page visible
+// and durable until the controller actually belongs to a live task.
+func (t *browserTab) committedPage() browserhost.Tab {
+	if t.restoring != nil {
+		return *t.restoring
+	}
+	return t.Tab
+}
+
 type browserPending struct {
 	BrowserApproval
 	task   *browserTask
@@ -126,6 +157,7 @@ type browserTask struct {
 	stopState                                     string
 	popup                                         *browserPopup
 	lastConsent                                   time.Time
+	restored                                      chan struct{}
 	resized                                       map[string]bool
 	failure                                       error
 	visited                                       map[string]bool
@@ -133,10 +165,12 @@ type browserTask struct {
 }
 
 // ioMu serializes native operations, never policy callbacks or cancellation.
+// presentMu keeps surface changes ordered without waiting for navigation or a model action.
 // mu protects bookkeeping only and is never held while calling the native host.
 type browserService struct {
 	mu         sync.Mutex
 	ioMu       sync.Mutex
+	presentMu  sync.Mutex
 	persistMu  sync.Mutex
 	pauseMu    sync.Mutex
 	host       browserhost.Backend
@@ -165,7 +199,11 @@ func newBrowserService(host browserhost.Backend, root string, emit func(string, 
 	s.uploads = map[string]browserhost.Upload{}
 	s.paused = map[string]bool{}
 	s.snapshots = map[string][]*browserUploadSnapshot{}
-	host.SetNavigationGuard(s.navigationAllowed)
+	if guard, ok := host.(browserhost.NavigationEventGuard); ok {
+		guard.SetNavigationEventGuard(s.allowNavigationEvent)
+	} else {
+		host.SetNavigationGuard(s.navigationAllowed)
+	}
 	return s
 }
 
@@ -330,10 +368,15 @@ func (s *browserService) stateLocked(owner string) BrowserState {
 		return v
 	}
 	v.ActiveTabID, v.Error, v.TaskState = o.active, o.err, o.taskState
+	v.StaleTabID = o.staleTabID
 	v.Busy = s.leases[o.profile] != nil
 	for _, id := range o.tabs {
 		if t := s.tabs[id]; t != nil {
-			v.Tabs = append(v.Tabs, t.Tab)
+			if id == o.active {
+				v.PageReady = t.created && t.Error == ""
+				v.ManualOpen = !t.created && t.manualOpen
+			}
+			v.Tabs = append(v.Tabs, t.committedPage())
 			if t.pageViewport.Width > 0 {
 				v.PageViewports[id] = t.pageViewport
 			}
@@ -359,15 +402,16 @@ func (s *browserService) stateLocked(owner string) BrowserState {
 	}
 	if t := o.task; t != nil {
 		v.TaskID = t.id
-		if s.leases[o.profile] == t {
+		live := s.leases[o.profile] == t && t.ctx.Err() == nil
+		if live {
 			v.ControlledTabID = t.tab
 		}
 		v.Consents = append(v.Consents, t.consents...)
-		if t.pending != nil {
+		if live && t.pending != nil {
 			p := t.pending.BrowserApproval
 			v.Approval = &p
 		}
-		if t.popup != nil && !t.popup.resolved {
+		if live && t.popup != nil && !t.popup.resolved {
 			p := t.popup.approval
 			v.Approval = &p
 		}
@@ -390,24 +434,58 @@ func (s *browserService) fail(owner string, err error) BrowserState {
 func (s *browserService) onEvent(e browserhost.Event) {
 	s.mu.Lock()
 	t := s.tabs[e.TabID]
-	if t == nil || s.closed {
+	if t == nil || s.closed || (e.TaskID != "" && e.TaskID == t.failedCreate) {
 		s.mu.Unlock()
 		return
 	}
 	owner := t.owner
-	if e.Kind == "popup" {
-		address, origin, err := browserURL(e.URL)
-		if err != nil {
-			t.Error = err.Error()
+	o := s.owners[owner]
+	if o == nil || e.Kind == "dialog" {
+		s.mu.Unlock()
+		return
+	}
+	task := s.leases[o.profile]
+	// A transfer can finish after its source page navigates. Reconcile by ID
+	// without replacing the current document or advancing its generation.
+	if e.Kind == "upload" || e.Kind == "download" {
+		s.transferEventLocked(t, task, e)
+		s.mu.Unlock()
+		s.notify(owner)
+		return
+	}
+	// A task ID always outranks WebView2's "user initiated" bit: that bit can
+	// also be true for input synthesized by a previous task.
+	switch e.Kind {
+	case "popup", "blocked", "error", "user-input", "interaction", "manual":
+		if e.TaskID != "" && (task == nil || task.id != e.TaskID || task.tab != e.TabID || task.ctx.Err() != nil) {
 			s.mu.Unlock()
-			s.notify(owner)
 			return
 		}
-		o := s.owners[owner]
-		task := s.leases[o.profile]
+	}
+	if e.Generation != 0 {
+		if e.Generation < t.generation {
+			s.mu.Unlock()
+			return
+		}
+		if e.Kind == "popup" && t.document != "" && e.DocumentID != t.document {
+			s.mu.Unlock()
+			return
+		}
+		t.generation = e.Generation
+		if e.DocumentID != "" {
+			t.document = e.DocumentID
+		}
+	}
+	if e.Kind == "popup" {
+		address, origin, err := browserURL(e.URL)
+		if err != nil || s.clearing[o.profile] {
+			s.mu.Unlock()
+			return
+		}
+		source := popupSource{tab: e.TabID, document: t.document, generation: t.generation}
 		if task != nil {
-			if task.owner == owner && task.tab == e.TabID && task.ctx.Err() == nil && task.popup == nil {
-				task.popup = &browserPopup{approval: BrowserApproval{ID: browserID(), Origin: origin, Reason: "Open this blocked popup in a new owned browser tab and allow its page data to be sent to " + task.model + ": " + address + "?"}, url: address, answer: make(chan bool, 1)}
+			if task.id == e.TaskID && task.owner == owner && task.tab == e.TabID && task.ctx.Err() == nil && task.popup == nil {
+				task.popup = &browserPopup{source: source, approval: BrowserApproval{ID: browserID(), Kind: "popup", URL: address, Recipient: task.model, Origin: origin, Reason: "Open this blocked popup in a new owned browser tab and allow its page data to be sent to " + task.model + ": " + address + "?"}, url: address, answer: make(chan bool, 1)}
 				t.epoch++
 				o.taskState = "awaiting_approval"
 			}
@@ -415,39 +493,14 @@ func (s *browserService) onEvent(e browserhost.Event) {
 			s.notify(owner)
 			return
 		}
+		manual := e.UserInitiated && e.TaskID == "" && o.active == e.TabID
 		s.mu.Unlock()
-		go func() {
-			s.command(context.Background(), owner, BrowserCommand{Op: "new", Value: address})
-			s.notify(owner)
-		}()
-		return
-	}
-	if e.Kind == "upload" && e.Upload != nil {
-		if e.Upload.TabID == e.TabID {
-			s.uploads[e.Upload.ID] = *e.Upload
+		if manual {
+			go func() {
+				s.command(context.Background(), owner, BrowserCommand{Op: "new", Value: address, popupSource: &source})
+				s.notify(owner)
+			}()
 		}
-		s.mu.Unlock()
-		s.notify(owner)
-		return
-	}
-	if e.Kind == "download" && e.Download != nil {
-		if e.Download.TabID == e.TabID {
-			d := *e.Download
-			if _, known := s.downloads[d.ID]; !known && d.Status == "pending" && d.RequiresApproval {
-				if ownerState := s.owners[owner]; ownerState != nil {
-					task := ownerState.task
-					if task != nil && task.tab == e.TabID && s.leases[ownerState.profile] == task && task.ctx.Err() == nil {
-						if task.downloads == nil {
-							task.downloads = map[string]bool{}
-						}
-						task.downloads[d.ID] = true
-					}
-				}
-			}
-			s.downloads[d.ID] = d
-		}
-		s.mu.Unlock()
-		s.notify(owner)
 		return
 	}
 	t.epoch++
@@ -464,13 +517,20 @@ func (s *browserService) onEvent(e browserhost.Event) {
 	if fullState {
 		t.CanGoBack, t.CanGoForward = e.CanGoBack, e.CanGoForward
 	}
-	if e.Kind == "blocked" || e.Kind == "popup" {
-		t.Error = "Blocked browser request: " + boundedComputerText(e.URL, 1024)
+	failure := t.Error
+	if e.Kind == "blocked" {
+		// Policy rejected the new request; the last committed page is still usable.
+		failure = "Blocked browser request: " + boundedComputerText(e.URL, 1024)
+		t.Error = ""
+		t.Loading = false
+		if o.active == e.TabID {
+			o.err = failure
+		}
 	}
-	if e.Kind == "user-input" || e.Kind == "interaction" || e.Kind == "manual" || e.Kind == "error" || e.Kind == "blocked" || e.Kind == "popup" {
-		if o := s.owners[owner]; o != nil && o.task != nil && s.leases[o.profile] == o.task {
-			if t.Error != "" {
-				o.task.failure = errors.New(t.Error)
+	if e.Kind == "user-input" || e.Kind == "interaction" || e.Kind == "manual" || e.Kind == "error" || e.Kind == "blocked" {
+		if o := s.owners[owner]; o != nil && o.task != nil && s.leases[o.profile] == o.task && o.task.tab == e.TabID && o.task.ctx.Err() == nil {
+			if failure != "" {
+				o.task.failure = errors.New(failure)
 			}
 			if e.Kind == "user-input" || e.Kind == "manual" || e.Kind == "interaction" {
 				o.task.stopState = "taken_over"
@@ -489,7 +549,66 @@ func (s *browserService) onEvent(e browserhost.Event) {
 	s.saveMetadata(owner)
 	s.notify(owner)
 }
+func (s *browserService) transferEventLocked(tab *browserTab, task *browserTask, e browserhost.Event) {
+	// A lease alone does not make a manual transfer part of the task.
+	owned := e.TaskID != "" && task != nil && task.id == e.TaskID && task.owner == tab.owner &&
+		(task.tab == e.TabID || task.visited[e.TabID]) && task.ctx.Err() == nil
+	stale := e.Generation != 0 && e.Generation < tab.generation || e.TaskID != "" && !owned
+	// Native list snapshots can overtake queued events. Never reopen a
+	// terminal request or restore an approval that was already consumed.
+	canAdvance := func(from, to string) bool {
+		switch from {
+		case "preparing":
+			return true
+		case "pending":
+			return to != "preparing"
+		case "validating", "inProgress":
+			return to != "preparing" && to != "pending"
+		default:
+			return false
+		}
+	}
+	if u := e.Upload; e.Kind == "upload" && u != nil && u.ID != "" && u.TabID == e.TabID {
+		old, known := s.uploads[u.ID]
+		if u.TaskID != "" && u.TaskID != e.TaskID || known && (old.TabID != e.TabID || old.TaskID != e.TaskID) {
+			return
+		}
+		if stale && (!known || u.Status == "pending" || u.Status == "preparing") || known && !canAdvance(old.Status, u.Status) {
+			return
+		}
+		next := *u
+		next.TaskID = e.TaskID
+		s.uploads[u.ID] = next
+	}
+	if d := e.Download; e.Kind == "download" && d != nil && d.ID != "" && d.TabID == e.TabID {
+		old, known := s.downloads[d.ID]
+		if d.TaskID != "" && d.TaskID != e.TaskID || known && (old.TabID != e.TabID || old.TaskID != e.TaskID) {
+			return
+		}
+		if stale && (!known || d.Status == "pending") {
+			return
+		}
+		// A list refresh can beat the first event. Membership is idempotent.
+		if owned && d.Status == "pending" && d.RequiresApproval {
+			if task.downloads == nil {
+				task.downloads = map[string]bool{}
+			}
+			task.downloads[d.ID] = true
+		}
+		if known && !canAdvance(old.Status, d.Status) {
+			return
+		}
+		next := *d
+		next.TaskID = e.TaskID
+		s.downloads[d.ID] = next
+	}
+}
+
 func (s *browserService) navigationAllowed(id, raw string) bool {
+	return s.allowNavigationEvent(browserhost.Event{TabID: id, URL: raw})
+}
+func (s *browserService) allowNavigationEvent(e browserhost.Event) bool {
+	id, raw := e.TabID, e.URL
 	_, origin, err := browserURL(raw)
 	if err != nil {
 		return false
@@ -508,6 +627,9 @@ func (s *browserService) navigationAllowed(id, raw string) bool {
 		return raw == "about:blank"
 	}
 	t := s.leases[o.profile]
+	if e.TaskID != "" && (t == nil || t.id != e.TaskID) {
+		return false
+	}
 	if t == nil {
 		tab.epoch++
 		return true
@@ -537,7 +659,7 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 	if cmd.Op == "takeover" || cmd.Op == "cancelTask" {
 		s.mu.Lock()
 		o := s.owners[owner]
-		if o != nil && o.task != nil && s.leases[o.profile] == o.task {
+		if o != nil && o.task != nil && s.leases[o.profile] == o.task && o.task.id == cmd.TaskID {
 			o.task.stopState = "cancelled"
 			if cmd.Op == "takeover" {
 				o.task.stopState = "taken_over"
@@ -557,6 +679,10 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		s.mu.Unlock()
 		return s.fail(owner, errBrowserOwner)
 	}
+	if src := cmd.popupSource; src != nil && (s.leases[o.profile] != nil || s.clearing[o.profile] || o.active != src.tab || !src.current(s.tabs[src.tab], owner)) {
+		s.mu.Unlock()
+		return s.state(owner)
+	}
 	// Download approvals never change the document. A tab-state refresh here
 	// would race a fresh observation and discard an already dispatched click.
 	downloadOp := strings.HasPrefix(cmd.Op, "download-")
@@ -570,10 +696,46 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		return s.fail(owner, browserhost.ErrUnsupported)
 	}
 	id := cmd.TabID
-	if id == "" {
+	if id != "" && (s.tabs[id] == nil || s.tabs[id].owner != owner) {
+		s.mu.Unlock()
+		return s.fail(owner, errBrowserOwner)
+	}
+	if cmd.Op == "manualCopy" {
+		// Never reload the automated document: it may have been a POST. Only
+		// open the URL confirmed by the user, as a fresh tab with no task.
+		source := s.tabs[id]
+		if cmd.TabID == "" || id != o.active || o.background || source == nil || !source.created || source.Loading || cmd.Value != source.URL || cmd.Value == "about:blank" || o.clearApproval != nil || o.uploadApproval != nil {
+			s.mu.Unlock()
+			return s.fail(owner, errors.New("browser page changed; confirm the current address again"))
+		}
+		cmd.Op = "new"
+	}
+	if cmd.Op == "new" {
+		// Opening a new tab must not wake a restored page or invalidate its observation.
+		id = ""
+	} else if id == "" {
 		id = o.active
 	}
 	tab := s.tabs[id]
+	// Requesting confirmation must not create a tab or invalidate the page.
+	if cmd.Op == "clear" {
+		if id != o.active || o.background {
+			s.mu.Unlock()
+			return s.fail(owner, errBrowserOwner)
+		}
+		if !cmd.Allow {
+			o.clearApproval = &BrowserApproval{ID: browserID(), Kind: "clear", Origin: "shared profile", Reason: "Clear cookies, cache and site storage for all conversations sharing this browser profile? All their tabs will close. This cannot be undone."}
+			s.mu.Unlock()
+			return s.state(owner)
+		}
+		if o.clearApproval == nil || o.clearApproval.ID != cmd.ApprovalID {
+			s.mu.Unlock()
+			return s.fail(owner, errors.New("browser data confirmation expired"))
+		}
+		o.clearApproval = nil
+	} else if !transferOp && (cmd.Op != "select" || o.active != id) {
+		o.clearApproval = nil
+	}
 	if cmd.Op == "clear" && tab == nil {
 		id = browserID()
 		tab = &browserTab{Tab: browserhost.Tab{ID: id, URL: "about:blank", Zoom: 1}, owner: owner}
@@ -586,25 +748,21 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		return s.fail(owner, errBrowserOwner)
 	}
 	profile := o.profile
-	currentURL := ""
-	if tab != nil {
-		currentURL = tab.URL
-	}
 	o.err = ""
+	o.staleTabID = ""
 	if tab != nil && cmd.Op != "select" && !downloadOp && cmd.Op != "upload-list" {
 		tab.epoch++
 	}
+	lazyNavigate := cmd.Op == "navigate" && !tab.created
+	passive := cmd.Op == "select" && !tab.created && tab.manualOpen
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return s.fail(owner, err)
 	}
-	if tab != nil && !tab.created && cmd.Op != "close" && cmd.Op != "clear" && !transferOp {
-		if err := s.host.Create(ctx, filepath.Join(s.root, profile), id, currentURL); err != nil {
+	if tab != nil && !lazyNavigate && !passive && cmd.Op != "close" && cmd.Op != "clear" && !transferOp {
+		if err := s.preparePage(ctx, owner, id, ""); err != nil {
 			return s.fail(owner, err)
 		}
-		s.mu.Lock()
-		tab.created = true
-		s.mu.Unlock()
 	}
 	var err error
 	switch cmd.Op {
@@ -657,7 +815,11 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 	case "navigate":
 		var u string
 		u, _, err = browserURL(cmd.Value)
-		if err == nil {
+		if err == nil && lazyNavigate {
+			// Creating a saved tab at its previous address first would visit
+			// a URL the user did not choose, and issue a second navigation.
+			err = s.preparePage(ctx, owner, id, u)
+		} else if err == nil {
 			err = s.host.Navigate(ctx, id, u)
 		}
 	case "back", "forward", "reload", "stop", "find", "zoom":
@@ -681,14 +843,6 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 			s.mu.Unlock()
 		}
 	case "clear":
-		s.mu.Lock()
-		if !cmd.Allow || o.clearApproval == nil || cmd.ApprovalID != o.clearApproval.ID {
-			o.clearApproval = &BrowserApproval{ID: browserID(), Origin: "shared profile", Reason: "Permanently clear cookies, cache and site storage for this project browser profile, shared by its conversations? All tabs using this profile will close. This cannot be undone."}
-			s.mu.Unlock()
-			break
-		}
-		o.clearApproval = nil
-		s.mu.Unlock()
 		err = s.clearProfile(ctx, id, profile)
 	case "download-list", "download-approve", "download-deny", "download-cancel":
 		err = s.downloadCommand(ctx, owner, id, cmd)
@@ -704,21 +858,73 @@ func (s *browserService) command(ctx context.Context, owner string, cmd BrowserC
 		s.mu.Lock()
 		v := o.viewport
 		v.TabID = o.active
+		selected := s.tabs[v.TabID]
+		waitForUser := selected != nil && !selected.created && selected.manualOpen
 		if s.shownOwner != owner {
 			v.Visible = false
 		}
 		s.mu.Unlock()
 		if v.Visible && v.TabID != "" {
-			if err := s.host.Present(ctx, v); err != nil {
+			if waitForUser {
+				v.Visible = false
+				if err := s.present(ctx, owner, v); err != nil {
+					return s.fail(owner, err)
+				}
+				return s.state(owner)
+			}
+			if err := s.preparePage(ctx, owner, v.TabID, ""); err != nil {
+				return s.fail(owner, err)
+			}
+			if err := s.representSelected(ctx, owner, v.TabID); err != nil {
 				return s.fail(owner, err)
 			}
 		}
 	}
-	if cmd.Op != "close" && !transferOp {
+	if cmd.Op != "close" && !transferOp && !passive {
 		s.refreshTab(ctx, id)
 	}
 	return s.state(owner)
 }
+
+// preparePage runs under ioMu. Only explicit navigation supplies an address.
+// Selection (including closing a neighbour) must not replay declined requests.
+func (s *browserService) preparePage(ctx context.Context, owner, id, address string) error {
+	s.mu.Lock()
+	tab, o := s.tabs[id], s.owners[owner]
+	if tab == nil || o == nil || tab.owner != owner || s.closed {
+		s.mu.Unlock()
+		return errBrowserOwner
+	}
+	if tab.created {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.leases[o.profile] != nil {
+		s.mu.Unlock()
+		return errBrowserBusy
+	}
+	if address == "" {
+		if tab.manualOpen {
+			s.mu.Unlock()
+			return errors.New("open this page explicitly before using page controls")
+		}
+		address = tab.URL
+	}
+	profile := o.profile
+	s.mu.Unlock()
+	if err := s.host.Create(ctx, filepath.Join(s.root, profile), id, address); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tabs[id] != tab {
+		return errBrowserOwner
+	}
+	tab.created = true
+	tab.manualOpen = false
+	return nil
+}
+
 func (s *browserService) refreshTab(ctx context.Context, id string) {
 	raw, err := s.host.Command(ctx, id, "state", "")
 	if err != nil {
@@ -739,6 +945,11 @@ func (s *browserService) refreshTab(ctx context.Context, id string) {
 // page or persist the transient about:blank URL over the recovery metadata.
 func (s *browserService) clearProfile(ctx context.Context, id, profile string) (retErr error) {
 	s.mu.Lock()
+	target := s.tabs[id]
+	if target == nil || s.owners[target.owner] == nil || s.owners[target.owner].profile != profile || s.closed {
+		s.mu.Unlock()
+		return errBrowserOwner
+	}
 	before := map[string]browserTab{}
 	owners := map[string]bool{}
 	for key, tab := range s.tabs {
@@ -776,6 +987,7 @@ func (s *browserService) clearProfile(ctx context.Context, id, profile string) (
 		s.mu.Lock()
 		if live := s.tabs[key]; live != nil {
 			live.created = false
+			live.document, live.generation = "", 0
 		}
 		s.mu.Unlock()
 	}
@@ -784,7 +996,12 @@ func (s *browserService) clearProfile(ctx context.Context, id, profile string) (
 			return err
 		}
 		s.mu.Lock()
-		s.tabs[id].created = true
+		// closeOwner revokes the tab before waiting for ioMu to close its host.
+		if s.tabs[id] != target || s.closed {
+			s.mu.Unlock()
+			return errBrowserOwner
+		}
+		target.created = true
 		s.mu.Unlock()
 	} else if err := s.host.Navigate(ctx, id, "about:blank"); err != nil {
 		return err
@@ -808,6 +1025,12 @@ func (s *browserService) clearProfile(ctx context.Context, id, profile string) (
 			return ctx.Err()
 		case <-tick.C:
 		}
+	}
+	s.mu.Lock()
+	current := s.tabs[id] == target && !s.closed
+	s.mu.Unlock()
+	if !current {
+		return errBrowserOwner
 	}
 	if _, err := s.host.Command(ctx, id, "clear", ""); err != nil {
 		return err
@@ -921,19 +1144,75 @@ func (s *browserService) removeTab(id string) {
 		return
 	}
 	for i, v := range o.tabs {
-		if v == id {
-			o.tabs = append(o.tabs[:i], o.tabs[i+1:]...)
-			break
+		if v != id {
+			continue
 		}
-	}
-	if o.active == id {
-		o.active = ""
-		if len(o.tabs) > 0 {
-			o.active = o.tabs[len(o.tabs)-1]
+		o.tabs = append(o.tabs[:i], o.tabs[i+1:]...)
+		if o.active == id {
+			o.active = ""
+			if len(o.tabs) > 0 {
+				o.active = o.tabs[min(i, len(o.tabs)-1)]
+			} else if s.shownOwner == t.owner {
+				s.shownOwner = ""
+				o.viewport = BrowserViewport{}
+			}
 		}
+		break
 	}
 }
+
+// The page could have been folded or moved while preparePage was loading.
+func (s *browserService) representSelected(ctx context.Context, owner, id string) error {
+	s.presentMu.Lock()
+	defer s.presentMu.Unlock()
+	s.mu.Lock()
+	o := s.owners[owner]
+	if s.shownOwner != owner || o == nil || o.active != id || !o.viewport.Visible {
+		s.mu.Unlock()
+		return nil
+	}
+	v := o.viewport
+	v.TabID = id
+	s.mu.Unlock()
+	return s.presentLocked(ctx, owner, v)
+}
+
+func (s *browserService) switchOwner(previous, next string) (hide bool) {
+	s.mu.Lock()
+	if o := s.owners[next]; o != nil {
+		o.background = false
+	}
+	if o := s.owners[previous]; o != nil {
+		o.background = true
+		o.clearApproval = nil
+		o.viewport.Visible = false
+	}
+	hide = previous != "" && s.shownOwner == previous
+	s.mu.Unlock()
+	return hide
+}
+
+func (s *browserService) hideBackground(owner string) {
+	s.presentMu.Lock()
+	defer s.presentMu.Unlock()
+	s.mu.Lock()
+	o := s.owners[owner]
+	hide := o != nil && o.background && s.shownOwner == owner
+	s.mu.Unlock()
+	if hide {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.presentLocked(ctx, owner, BrowserViewport{})
+	}
+}
+
 func (s *browserService) present(ctx context.Context, owner string, v BrowserViewport) error {
+	s.presentMu.Lock()
+	defer s.presentMu.Unlock()
+	return s.presentLocked(ctx, owner, v)
+}
+
+func (s *browserService) presentLocked(ctx context.Context, owner string, v BrowserViewport) error {
 	for _, n := range []float64{v.X, v.Y, v.Width, v.Height, v.Scale} {
 		if math.IsNaN(n) || math.IsInf(n, 0) {
 			return errors.New("invalid viewport")
@@ -942,10 +1221,12 @@ func (s *browserService) present(ctx context.Context, owner string, v BrowserVie
 	if v.Visible && (v.X < 0 || v.Y < 0 || v.Width <= 0 || v.Height <= 0 || v.Width > 16384 || v.Height > 16384 || v.Scale < 0.25 || v.Scale > 8) {
 		return errors.New("invalid viewport bounds")
 	}
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
 	s.mu.Lock()
 	o := s.owners[owner]
+	if !v.Visible && v.TabID == "" && (o == nil || o.active == "" || s.shownOwner != owner) {
+		s.mu.Unlock()
+		return nil
+	}
 	if v.TabID == "" && o != nil {
 		v.TabID = o.active
 	}
@@ -958,22 +1239,48 @@ func (s *browserService) present(ctx context.Context, owner string, v BrowserVie
 		s.mu.Unlock()
 		return nil
 	}
-	valid := !s.closed && t != nil && t.owner == owner && o != nil && o.active == v.TabID
-	if valid {
-		o.viewport = v
+	// Recheck after the native call: a conversation can change while the
+	// window thread is busy. Do not signal task restoration speculatively.
+	eligible := func() bool {
+		return !s.closed && s.owners[owner] == o && s.tabs[v.TabID] == t && o.active == v.TabID &&
+			(!v.Visible || (!o.background && t.created))
 	}
-	s.mu.Unlock()
-	if !valid {
+	if !eligible() {
+		s.mu.Unlock()
 		return errBrowserOwner
 	}
-	if err := s.host.Present(ctx, v); err != nil {
-		return err
-	}
+	s.mu.Unlock()
+	err := s.host.Present(ctx, v)
 	s.mu.Lock()
+	if err == nil && v.Visible && !eligible() {
+		err = errBrowserOwner
+	}
+	if err != nil {
+		if previous := s.owners[s.shownOwner]; previous != nil {
+			previous.viewport.Visible = false
+		}
+		o.viewport.Visible = false
+		s.shownOwner = ""
+		s.mu.Unlock()
+		// The native call may have partly succeeded, even on cancellation.
+		// presentMu prevents this cleanup from hiding a newer presentation.
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return errors.Join(err, s.host.Present(cleanup, BrowserViewport{}))
+	}
+	o.viewport = v
 	if v.Visible {
+		for key, other := range s.owners {
+			if key != owner {
+				other.clearApproval = nil
+				other.viewport.Visible = false
+			}
+		}
 		s.shownOwner = owner
-		if current := s.owners[owner]; current != nil {
-			current.lastVisibleTab = v.TabID
+		o.lastVisibleTab = v.TabID
+		if task := o.task; task != nil && task.tab == v.TabID && task.restored != nil {
+			close(task.restored)
+			task.restored = nil
 		}
 	} else if s.shownOwner == owner {
 		s.shownOwner = ""
@@ -984,7 +1291,7 @@ func (s *browserService) present(ctx context.Context, owner string, v BrowserVie
 func (s *browserService) approve(owner string, cmd BrowserCommand) BrowserState {
 	s.mu.Lock()
 	o := s.owners[owner]
-	if o != nil && o.task != nil && o.task.popup != nil && o.task.popup.approval.ID == cmd.ApprovalID && !o.task.popup.resolved && o.task.ctx.Err() == nil {
+	if o != nil && o.task != nil && s.leases[o.profile] == o.task && o.task.popup != nil && o.task.popup.approval.ID == cmd.ApprovalID && !o.task.popup.resolved && o.task.ctx.Err() == nil {
 		o.task.popup.resolved = true
 		o.task.popup.answer <- cmd.Allow
 		s.mu.Unlock()
@@ -1005,7 +1312,7 @@ func (s *browserService) approve(owner string, cmd BrowserCommand) BrowserState 
 		s.mu.Unlock()
 		return s.command(context.Background(), owner, BrowserCommand{Op: "clear", ApprovalID: cmd.ApprovalID, Allow: true})
 	}
-	if o == nil || o.task == nil || o.task.pending == nil || o.task.pending.ID != cmd.ApprovalID || o.task.ctx.Err() != nil {
+	if o == nil || o.task == nil || s.leases[o.profile] != o.task || o.task.pending == nil || o.task.pending.ID != cmd.ApprovalID || o.task.ctx.Err() != nil {
 		s.mu.Unlock()
 		return s.fail(owner, errors.New("approval expired or belongs to another conversation"))
 	}
@@ -1015,7 +1322,8 @@ func (s *browserService) approve(owner string, cmd BrowserCommand) BrowserState 
 	s.mu.Unlock()
 	return s.state(owner)
 }
-func (s *browserService) consent(t *browserTask, origin, reason string) error {
+func (s *browserService) consent(t *browserTask, info BrowserApproval) error {
+	origin, reason := info.Origin, info.Reason
 	// 完全访问 covers the browser too: the account already accepted every tool
 	// approval for this conversation, so a page load is not a second decision.
 	if s.fullAccess != nil && s.fullAccess(t.owner) {
@@ -1043,7 +1351,8 @@ func (s *browserService) consent(t *browserTask, origin, reason string) error {
 		s.mu.Unlock()
 		return context.DeadlineExceeded
 	}
-	p := &browserPending{BrowserApproval: BrowserApproval{ID: browserID(), Origin: origin, Reason: reason}, task: t, answer: make(chan bool, 1)}
+	info.ID = browserID()
+	p := &browserPending{BrowserApproval: info, task: t, answer: make(chan bool, 1)}
 	t.pending = p
 	t.waitAt = time.Now()
 	t.timer.Stop()
@@ -1083,17 +1392,27 @@ func (s *browserService) consent(t *browserTask, origin, reason string) error {
 		}
 		t.consents = append(t.consents, BrowserConsent{Origin: origin, Model: t.model, Reason: reason})
 		t.lastConsent = time.Now()
-		s.owners[t.owner].taskState = "running"
+		owner := s.owners[t.owner]
+		owner.taskState = "running"
+		if s.shownOwner == "" && owner.active == t.tab && owner.lastVisibleTab == t.tab {
+			t.restored = make(chan struct{})
+		}
 		s.mu.Unlock()
 		return nil
 	}
 }
 func (s *browserService) closeOwner(owner string) {
+	// Hide before revoking the owner, even if a native operation is draining.
+	s.presentMu.Lock()
+	ctxHide, cancelHide := context.WithTimeout(context.Background(), time.Second)
+	_ = s.presentLocked(ctxHide, owner, BrowserViewport{})
+	cancelHide()
 	s.mu.Lock()
 	s.revoked[owner] = true
 	o := s.owners[owner]
 	if o == nil {
 		s.mu.Unlock()
+		s.presentMu.Unlock()
 		return
 	}
 	if o.task != nil {
@@ -1106,6 +1425,7 @@ func (s *browserService) closeOwner(owner string) {
 		delete(s.tabs, id)
 	}
 	s.mu.Unlock()
+	s.presentMu.Unlock()
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1171,8 +1491,13 @@ func (a *App) initBrowser() {
 	s.fullAccess = func(owner string) bool {
 		a.mu.RLock()
 		t := a.tabs[owner]
+		if t == nil {
+			a.mu.RUnlock()
+			return false
+		}
+		ctrl := t.Ctrl
 		a.mu.RUnlock()
-		return t != nil && t.Ctrl != nil && t.Ctrl.AutoApproveTools()
+		return ctrl != nil && ctrl.AutoApproveTools()
 	}
 	a.browser = s
 }
@@ -1213,6 +1538,15 @@ func (a *App) BrowserCommand(ownerTabID string, cmd BrowserCommand) BrowserState
 		return emptyBrowserState(err)
 	}
 	defer done()
+	// Commands from a retired toolbar (including late clear approvals)
+	// must not mutate a background conversation. Automation uses the service
+	// directly and keeps running independently of foreground presentation.
+	a.mu.RLock()
+	active := a.activeTabID == ownerTabID
+	a.mu.RUnlock()
+	if !active {
+		return emptyBrowserState(errBrowserOwner)
+	}
 	s, err := a.browserOwner(ownerTabID)
 	if err != nil {
 		return emptyBrowserState(err)

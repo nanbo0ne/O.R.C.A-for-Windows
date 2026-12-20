@@ -209,7 +209,7 @@ func TestNativeDownloadTransfers(t *testing.T) {
 		_ = h.call(cleanupCtx, func() error { win.DestroyWindow(win.HWND(h.parent)); return nil })
 		h.Shutdown()
 	}()
-	if err := h.Create(ctx, t.TempDir(), "download-test", "about:blank"); err != nil {
+	if err := h.Create(ctx, nativeTestProfile(t), "download-test", "about:blank"); err != nil {
 		t.Fatal(err)
 	}
 	fallbackDir := t.TempDir()
@@ -220,8 +220,8 @@ func TestNativeDownloadTransfers(t *testing.T) {
 			return errors.New("configureTransfers integration missing")
 		}
 		var token int64
-		handler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
-			a := (*wv.ICoreWebView2DownloadStartingEventArgs)(unsafe.Pointer(arg))
+		handler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
+			a := (*wv.ICoreWebView2DownloadStartingEventArgs)(arg)
 			_ = raw(unsafe.Pointer(a), a.Vtbl.PutResultFilePath, uintptr(unsafe.Pointer(ptr(fallbackPath))))
 			return 0
 		})

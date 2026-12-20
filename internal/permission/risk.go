@@ -25,6 +25,9 @@ type RiskInput struct {
 	Arguments       json.RawMessage `json:"arguments,omitempty"`
 	ReadOnly        bool            `json:"read_only"`
 	SecurityContext string          `json:"security_context"`
+
+	// A host-only decision: do not send an ambiguous operation to the model.
+	ManualReview bool `json:"-"`
 }
 
 type RiskAssessment struct {
@@ -49,8 +52,8 @@ const (
 )
 
 var (
-	riskSecretAssignment = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth(?:orization)?|bearer|password|passwd|secret|credential|cookie)\s*[:=]\s*([^\s,;]+)`)
-	riskBearerToken      = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]{8,}`)
+	riskSecretAssignment = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth(?:orization)?|bearer|password|passwd|secret|credential|cookie)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)`)
+	riskBearerToken      = regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/=-]{8,}`)
 	riskAPIKeyToken      = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]{8,}`)
 )
 
@@ -60,16 +63,44 @@ var (
 func RedactedRiskInput(toolName, subject string, args json.RawMessage, readOnly bool) RiskInput {
 	out := RiskInput{
 		Tool:            truncateRiskString(strings.TrimSpace(toolName)),
-		Operation:       redactRiskString(subject),
 		ReadOnly:        readOnly,
 		SecurityContext: "Host deny and explicit ask rules were evaluated before this automatic review.",
 	}
+	if delegationTool(toolName) {
+		// Never send prompts, step arguments, inline records or identifiers
+		// to the review model, including on malformed older calls.
+		scope := summarizeDelegation(toolName, args)
+		scope.Label = ""
+		out.Operation = scopeJSON(scope)
+		return out
+	}
+	if toolName == "image_send" {
+		// The verified model and optional display fingerprint are enough.
+		// Do not forward the endpoint, image manifest or attachment bytes.
+		safe, err := imageSendSubject(args)
+		if err == nil {
+			out.Operation = redactRiskString(safe)
+		}
+		return out
+	}
+	if IsFileMutationTool(toolName) {
+		return mutationRiskInput(out, subject, args)
+	}
+	out.Operation = riskOperation(toolName, subject)
 	if len(args) == 0 {
 		return out
 	}
 	var raw any
 	if err := json.Unmarshal(args, &raw); err != nil {
 		raw = map[string]any{"raw": redactRiskString(string(args))}
+	}
+	if fields, ok := raw.(map[string]any); ok {
+		for key := range fields {
+			if (toolName == "write_stdin" && strings.EqualFold(key, "chars")) ||
+				((toolName == "node_repl_exec" || toolName == "python_repl_exec") && strings.EqualFold(key, "vars")) {
+				fields[key] = "[REDACTED]"
+			}
+		}
 	}
 	redacted := redactRiskValue(raw, "")
 	b, err := json.Marshal(redacted)
@@ -84,6 +115,20 @@ func RedactedRiskInput(toolName, subject string, args json.RawMessage, readOnly 
 	}
 	out.Arguments = b
 	return out
+}
+
+// Approval scopes carry JSON-escaped source text. Decode before redaction:
+// otherwise a quoted credential may survive in Operation even when the
+// matching field in Arguments has been fully redacted.
+func riskOperation(toolName, subject string) string {
+	switch toolName {
+	case "exec_command", "node_repl_exec", "python_repl_exec", "write_stdin", "job_kill":
+		var fields map[string]any
+		if json.Unmarshal([]byte(subject), &fields) == nil && fields != nil {
+			return truncateRiskString(scopeJSON(redactRiskValue(fields, "")))
+		}
+	}
+	return redactRiskString(subject)
 }
 
 func redactRiskValue(value any, key string) any {
@@ -150,8 +195,10 @@ func normalizeRiskKey(key string) string {
 
 func redactRiskString(value string) string {
 	value = strings.TrimSpace(value)
-	value = riskSecretAssignment.ReplaceAllString(value, "$1=[REDACTED]")
+	// Match the complete token before an Authorization assignment can
+	// consume just the word Bearer and leave the credential behind.
 	value = riskBearerToken.ReplaceAllString(value, "Bearer [REDACTED]")
+	value = riskSecretAssignment.ReplaceAllString(value, "$1=[REDACTED]")
 	value = riskAPIKeyToken.ReplaceAllString(value, "[REDACTED_KEY]")
 	if strings.Contains(strings.ToLower(value), "data:image/") {
 		return "[OMITTED_IMAGE]"

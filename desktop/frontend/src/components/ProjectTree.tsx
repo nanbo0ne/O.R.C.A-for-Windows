@@ -225,6 +225,7 @@ export function ProjectTree({
 }: ProjectTreeProps) {
   const t = useT();
   const [tree, setTree] = useState<ProjectNode[]>([]);
+  const [activeRow, setActiveRow] = useState<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [manuallyCollapsed, setManuallyCollapsed] = useState<Set<string>>(new Set());
   const [creatingProject, setCreatingProject] = useState<string | null>(null);
@@ -590,6 +591,28 @@ export function ProjectTree({
     };
     return walk(tree, []) ?? [];
   }, [activeScope, activeTopicId, activeWorkspaceRoot, tree]);
+  useEffect(() => {
+    const list = activeRow?.closest<HTMLElement>(".project-tree__list");
+    if (!list || !activeRow || typeof ResizeObserver === "undefined") return;
+    let previousHeight = 0;
+    const observer = new ResizeObserver(() => {
+      const height = list.clientHeight;
+      if (!height || activeRow.closest(".project-tree__children:not(.project-tree__children--expanded)")) return;
+      const row = activeRow.getBoundingClientRect();
+      const top = row.top - list.getBoundingClientRect().top;
+      const bottom = top + row.height;
+      // Only follow a new selection or a row visible before a resize, never a manual scroll away.
+      if (!previousHeight || (top >= -1 && bottom <= previousHeight + 1)) {
+        if (bottom > height) list.scrollTop += Math.ceil(bottom - height);
+        else if (top < 0) list.scrollTop += Math.floor(top);
+      }
+      previousHeight = height;
+    });
+    observer.observe(list);
+    const group = activeRow.closest(".project-tree__children");
+    if (group) observer.observe(group);
+    return () => observer.disconnect();
+  }, [activeRow]);
 
   useEffect(() => {
     if (activeAncestorKeys.length === 0) return;
@@ -697,6 +720,7 @@ export function ProjectTree({
       return (
         <div
           key={key}
+          ref={active ? setActiveRow : undefined}
           className={`project-tree__topic${scopeClass}${active ? " project-tree__topic--active" : ""}${node.readOnly ? " project-tree__topic--readonly" : ""}${node.primary ? " project-tree__topic--primary" : ""}${node.running || loading ? " project-tree__topic--running" : ""}${status ? ` project-tree__topic--status-${status}` : ""}${topicMenuOpen ? " project-tree__topic--menu-open" : ""}${meta ? " project-tree__topic--has-meta" : ""}`}
           style={accentStyle}
           onContextMenu={node.readOnly || node.primary ? undefined : openTopicMenu}

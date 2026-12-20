@@ -31,13 +31,13 @@ export function AskCard({
   const hasMultipleQuestions = questions.length > 1;
 
   useEffect(() => {
-    shelfRef.current?.focus();
+    if (!ask.async) shelfRef.current?.focus();
     setSel({});
     setCustom({});
     setActive(0);
     setDetailsOpen(false);
     if (advanceTimer.current != null) window.clearTimeout(advanceTimer.current);
-  }, [ask.id]);
+  }, [ask.id, ask.async]);
 
   useEffect(() => {
     return () => {
@@ -111,6 +111,7 @@ export function AskCard({
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
+      if (ask.async && !shelfRef.current?.contains(target)) return;
       const tag = target?.tagName.toLowerCase();
       if (tag === "input" || tag === "textarea" || target?.isContentEditable) return;
 
@@ -132,7 +133,7 @@ export function AskCard({
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [active, custom, onDismiss, q, sel]);
+  }, [active, ask.async, custom, onDismiss, q, sel]);
 
   const answeredSummary = useMemo(
     () =>
@@ -149,7 +150,7 @@ export function AskCard({
     <PromptShelf
       barRef={shelfRef}
       titleId="ask-shelf-title"
-      title={t("ask.title")}
+      title={t(ask.async ? "ask.optionalTitle" : "ask.title")}
       actionsWrap
       badges={
         <>
@@ -189,7 +190,7 @@ export function AskCard({
             onClick={() => setDetailsOpen((open) => !open)}
           />
           <button className="prompt-action prompt-action--quiet" onClick={onDismiss}>
-            <span className="prompt-action__label">{t("ask.justChat")}</span>
+            <span className="prompt-action__label">{t(ask.async ? "ask.skip" : "ask.justChat")}</span>
           </button>
         </>
       }

@@ -38,21 +38,31 @@ func (s *nativeEventSafety) enqueue(events chan<- Event, tab *nativeTab, event E
 	if s.host != nil || s.faults[event.TabID] != nil {
 		return false
 	}
+	// Script dialogs have already been answered. Never let a stream of
+	// optional notices exhaust the queue reserved for critical events.
+	if event.Kind == "dialog" && len(events) >= cap(events)/2 {
+		return false
+	}
 	select {
 	case events <- event:
 		return true
 	default:
 	}
 	if tab == nil || tab.id != event.TabID || len(s.faults) >= maxNativeEventFaults {
-		s.host = &nativeEventFault{event: Event{TabID: event.TabID, Kind: "error", Error: errNativeHostEventOverflow.Error()}, pending: true}
+		s.host = &nativeEventFault{event: overflowEvent(event, errNativeHostEventOverflow), pending: true}
 		return false
 	}
 	if s.faults == nil {
 		s.faults = make(map[string]*nativeEventFault)
 	}
 	tab.generation++
-	s.faults[tab.id] = &nativeEventFault{tab: tab, event: Event{TabID: tab.id, Kind: "error", Error: errNativeEventOverflow.Error()}, pending: true}
+	s.faults[tab.id] = &nativeEventFault{tab: tab, event: overflowEvent(event, errNativeEventOverflow), pending: true}
 	return false
+}
+
+func overflowEvent(e Event, err error) Event {
+	return Event{TabID: e.TabID, TaskID: e.TaskID, DocumentID: e.DocumentID,
+		Generation: e.Generation, Kind: "error", Error: err.Error()}
 }
 
 // check is required at the native tab/action boundary and before allowing a

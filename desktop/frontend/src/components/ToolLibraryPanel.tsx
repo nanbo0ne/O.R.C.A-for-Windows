@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { app } from "../lib/bridge";
 import { useT } from "../lib/i18n";
@@ -6,17 +6,26 @@ import type { ToolLibrarySettings } from "../lib/types";
 import type { DictKey } from "../locales/en";
 import { ModalCloseButton } from "./ModalCloseButton";
 
-const defaultSettings: ToolLibrarySettings = {
-  threadManagementEnabled: true,
-  webSearchEnabled: true,
-  replRuntimeEnabled: true,
-  documentToolsEnabled: true,
-  hostSystemToolsEnabled: true,
-  conversationSearchEnabled: true,
-  proactiveToolUseEnabled: true,
+type ToolLibraryKey = keyof ToolLibrarySettings;
+
+// Optional only for the standalone development mock and older Wails hosts.
+declare module "../lib/bridge" {
+  interface AppBindings {
+    PatchToolLibrarySettings?(changes: Partial<ToolLibrarySettings>): Promise<void>;
+  }
+}
+
+const legacyKeys: Record<ToolLibraryKey, string> = {
+  threadManagementEnabled: "ThreadManagementEnabled",
+  webSearchEnabled: "WebSearchEnabled",
+  replRuntimeEnabled: "REPLRuntimeEnabled",
+  documentToolsEnabled: "DocumentToolsEnabled",
+  hostSystemToolsEnabled: "HostSystemToolsEnabled",
+  conversationSearchEnabled: "ConversationSearchEnabled",
+  proactiveToolUseEnabled: "ProactiveToolUseEnabled",
 };
 
-type ToolLibraryKey = keyof ToolLibrarySettings;
+const keys = Object.keys(legacyKeys) as ToolLibraryKey[];
 
 const rows: Array<{ key: ToolLibraryKey; title: DictKey; desc: DictKey }> = [
   { key: "threadManagementEnabled", title: "toolLibrary.threadManagement", desc: "toolLibrary.threadManagementDesc" },
@@ -28,52 +37,99 @@ const rows: Array<{ key: ToolLibraryKey; title: DictKey; desc: DictKey }> = [
   { key: "proactiveToolUseEnabled", title: "toolLibrary.proactiveToolUse", desc: "toolLibrary.proactiveToolUseDesc" },
 ];
 
+// Old Wails builds returned Go field names. Project onto the seven wire
+// keys in both directions: never send a second, stale spelling of a flag.
+function normalizeSettings(value: unknown): ToolLibrarySettings | null {
+  if (value === null || typeof value !== "object") return null;
+  const source = value as Record<string, unknown>;
+  const settings = {} as ToolLibrarySettings;
+  for (const key of keys) {
+    const name = Object.prototype.hasOwnProperty.call(source, key) ? key : legacyKeys[key];
+    if (!Object.prototype.hasOwnProperty.call(source, name) || typeof source[name] !== "boolean") return null;
+    settings[key] = source[name];
+  }
+  return settings;
+}
+
+function sameSettings(a: ToolLibrarySettings, b: ToolLibrarySettings) {
+  return keys.every((key) => a[key] === b[key]);
+}
+
+export async function syncToolLibrarySettings(draft?: ToolLibrarySettings, baseline?: ToolLibrarySettings) {
+  const submitted = draft === undefined ? undefined : normalizeSettings(draft);
+  if (submitted === null) return { settings: null, matches: false, error: "" };
+  const changes: Partial<ToolLibrarySettings> = {};
+  if (submitted) {
+    const original = normalizeSettings(baseline);
+    if (!original) return { settings: null, matches: false, error: "" };
+    for (const key of keys) {
+      if (original[key] !== submitted[key]) changes[key] = submitted[key];
+    }
+    if (Object.keys(changes).length) {
+      if (app.PatchToolLibrarySettings) {
+        await app.PatchToolLibrarySettings(changes);
+      } else if (typeof window === "undefined" || !window.go?.main?.App) {
+        // The standalone mock has no user/project layers. Real hosts must
+        // never fall back to writing an entire workspace snapshot.
+        await app.SetToolLibrarySettings(submitted);
+      } else {
+        return { settings: null, matches: false, error: "" };
+      }
+    }
+  }
+  // Only compare edited keys; another tab may have changed other preferences.
+  try {
+    const settings = normalizeSettings(await app.GetToolLibrarySettings());
+    const matches = !!settings && keys.every((key) => changes[key] === undefined || changes[key] === settings[key]);
+    return { settings, matches, error: "" };
+  } catch (e) {
+    return { settings: null, matches: false, error: String((e as Error)?.message ?? e) };
+  }
+}
+
 export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
   const t = useT();
-  const [settings, setSettings] = useState<ToolLibrarySettings>(defaultSettings);
-  const [saved, setSaved] = useState<ToolLibrarySettings>(defaultSettings);
-  const [busy, setBusy] = useState(false);
+  const [settings, setSettings] = useState<ToolLibrarySettings | null>(null);
+  const [saved, setSaved] = useState<ToolLibrarySettings | null>(null);
+  const [busy, setBusy] = useState(true);
   const [err, setErr] = useState("");
   const [savedHint, setSavedHint] = useState("");
+  const revision = useRef(0);
 
-  const load = useCallback(async () => {
+  const sync = useCallback(async (draft?: ToolLibrarySettings, baseline?: ToolLibrarySettings) => {
+    const request = ++revision.current;
     setBusy(true);
     setErr("");
     setSavedHint("");
     try {
-      const next = normalizeSettings(await app.GetToolLibrarySettings());
-      setSettings(next);
-      setSaved(next);
+      const result = await syncToolLibrarySettings(draft, baseline);
+      if (request !== revision.current) return;
+      setSettings(result.settings);
+      setSaved(result.settings);
+      if (!result.settings) {
+        setErr([t("toolLibrary.readFailed"), result.error].filter(Boolean).join(" "));
+      } else if (draft) {
+        if (result.matches) setSavedHint(t("toolLibrary.saved"));
+        else setErr(t("toolLibrary.overridden"));
+      }
     } catch (e) {
-      setErr(String((e as Error)?.message ?? e));
+      if (request === revision.current) setErr(String((e as Error)?.message ?? e));
     } finally {
-      setBusy(false);
+      if (request === revision.current) setBusy(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void sync();
+    return () => { revision.current++; };
+  }, [sync]);
 
-  const dirty = useMemo(() => JSON.stringify(settings) !== JSON.stringify(saved), [settings, saved]);
-
-  const save = async () => {
-    setBusy(true);
-    setErr("");
-    setSavedHint("");
-    try {
-      await app.SetToolLibrarySettings(settings);
-      setSaved(settings);
-      setSavedHint(t("toolLibrary.saved"));
-    } catch (e) {
-      setErr(String((e as Error)?.message ?? e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const dirty = settings !== null && saved !== null && !sameSettings(settings, saved);
 
   const toggle = (key: ToolLibraryKey) => {
-    setSettings((prev) => ({ ...prev, [key]: !prev[key] }));
+    setSavedHint("");
+    setErr("");
+    setSettings((prev) => prev && { ...prev, [key]: !prev[key] });
   };
 
   return (
@@ -85,7 +141,7 @@ export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
             <div className="management-modal__summary">{t("toolLibrary.summary")}</div>
           </div>
           <div className="management-modal__actions">
-            <button type="button" className="automation-panel__icon" disabled={busy} onClick={() => void load()} aria-label={t("toolLibrary.refresh")}>
+            <button type="button" className="automation-panel__icon" disabled={busy} onClick={() => void sync()} aria-label={t("toolLibrary.refresh")}>
               <RefreshCw size={14} />
             </button>
             <ModalCloseButton label={t("common.close")} onClick={onClose} />
@@ -93,11 +149,13 @@ export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
         </header>
         {err && <div className="banner banner--error">{err}</div>}
         {savedHint && <div className="banner banner--success">{savedHint}</div>}
-        <div className="tool-library-panel">
-          {rows.map((row) => (
+        <div className="tool-library-panel" aria-busy={busy}>
+          {!settings && busy && <span>{t("common.loading")}</span>}
+          {settings && rows.map((row) => (
             <button
               type="button"
               key={row.key}
+              disabled={busy}
               className={`tool-library-panel__row${settings[row.key] ? " tool-library-panel__row--on" : ""}`}
               onClick={() => toggle(row.key)}
               aria-pressed={settings[row.key]}
@@ -118,7 +176,7 @@ export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
             <button type="button" className="btn btn--secondary btn--small" disabled={busy || !dirty} onClick={() => { setSettings(saved); setSavedHint(""); }}>
               {t("common.cancel")}
             </button>
-            <button type="button" className="btn btn--primary btn--small" disabled={busy || !dirty} onClick={() => void save()}>
+            <button type="button" className="btn btn--primary btn--small" disabled={busy || !dirty} onClick={() => { if (settings && saved) void sync(settings, saved); }}>
               {t("common.save")}
             </button>
           </div>
@@ -126,8 +184,4 @@ export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
       </div>
     </div>
   );
-}
-
-function normalizeSettings(value: ToolLibrarySettings | null | undefined): ToolLibrarySettings {
-  return { ...defaultSettings, ...(value ?? {}) };
 }

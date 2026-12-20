@@ -43,12 +43,17 @@ type Receipt struct {
 	Read     bool            `json:"read,omitempty"`
 	Write    bool            `json:"write,omitempty"`
 	Todos    []TodoItem      `json:"todos,omitempty"`
+
+	// Only RecordToolResult can attest a completed command session. Neither
+	// arguments nor a serialized receipt can manufacture this provenance.
+	session *commandLaunch
 }
 
 // Ledger stores the receipts available to complete_step for the current turn.
 type Ledger struct {
 	mu       sync.Mutex
 	receipts []Receipt
+	pending  map[string]commandLaunch
 }
 
 func NewLedger() *Ledger { return &Ledger{} }
@@ -61,6 +66,7 @@ func (l *Ledger) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.receipts = nil
+	l.pending = nil
 }
 
 // Record appends a receipt. Failed receipts are retained for auditability but
@@ -90,18 +96,11 @@ func (l *Ledger) Record(r Receipt) {
 }
 
 func (l *Ledger) HasSuccessfulCommand(command string) bool {
-	command = strings.TrimSpace(command)
-	if l == nil || command == "" {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, r := range l.receipts {
-		if r.Success && r.ToolName == "bash" && r.Command == command {
-			return true
-		}
-	}
-	return false
+	return l.HasSuccessfulCommandAfter(command, -1)
+}
+
+func (r Receipt) verifiedCommandAfter(after int) bool {
+	return r.Success && (r.ToolName == "bash" || (r.session != nil && r.session.start > after))
 }
 
 func (l *Ledger) HasSuccessfulCommandAfter(command string, after int) bool {
@@ -118,7 +117,7 @@ func (l *Ledger) HasSuccessfulCommandAfter(command string, after int) bool {
 	defer l.mu.Unlock()
 	for i := start; i < len(l.receipts); i++ {
 		r := l.receipts[i]
-		if r.Success && r.ToolName == "bash" && r.Command == command {
+		if r.verifiedCommandAfter(after) && r.Command == command {
 			return true
 		}
 	}
@@ -143,7 +142,7 @@ func (l *Ledger) HasSuccessfulVerificationAfter(after int) bool {
 		if r.Success && r.Read {
 			return true
 		}
-		if r.Success && (r.ToolName == "bash" || r.ToolName == "host_command") && isVerificationCommand(r.Command) {
+		if (r.verifiedCommandAfter(after) || (r.Success && r.ToolName == "host_command")) && isVerificationCommand(r.Command) {
 			return true
 		}
 	}
@@ -295,6 +294,11 @@ func (l *Ledger) LatestSuccessfulWriteIndex(paths []string) (int, bool) {
 		if !r.Success || !r.Write {
 			continue
 		}
+		// Opaque code may have changed a path already backed by a real
+		// write. Invalidate its old checks, but never invent a path match.
+		if latest >= 0 && len(r.Paths) == 0 {
+			latest = i
+		}
 		for _, p := range r.Paths {
 			if wanted[p] {
 				latest = i
@@ -426,9 +430,8 @@ func FromContext(ctx context.Context) (*Ledger, bool) {
 	return ledger, ok && ledger != nil
 }
 
-// WithSessionMessages attaches the full conversation history so verifyStepEvidence
-// can fall back to scanning the transcript when the per-turn ledger misses a
-// command (cross-turn references, non-bash tool calls, truncated command strings).
+// WithSessionMessages attaches conversation history for callers that need it.
+// Transcript text does not carry an authenticated tool exit status.
 func WithSessionMessages(ctx context.Context, msgs []provider.Message) context.Context {
 	return context.WithValue(ctx, sessionMessagesKey{}, msgs)
 }
@@ -447,16 +450,42 @@ func ReceiptFromToolCall(toolName string, args json.RawMessage, success bool, re
 		Success:  success,
 	}
 
+	// These tools have no trustworthy path/command claims in ordinary
+	// argument fields. Keep untrusted code, stdin and patch bodies out too.
+	switch toolName {
+	case "exec_command", "write_stdin", "job_output", "job_kill", "job_list", "workflow":
+		r.Args = nil
+		return r
+	case "apply_patch":
+		r.Args, r.Write = nil, true
+		return r
+	case "node_repl_exec", "python_repl_exec", "task", "run_skill":
+		r.Args, r.Write = nil, potentialWriter(toolName, args)
+		return r
+	case "bash":
+		// Decode exactly as bash.Execute does, including equivalent key
+		// spellings. A background job ID is not a foreground exit.
+		var p struct {
+			Command    string `json:"command"`
+			Background bool   `json:"run_in_background"`
+		}
+		if json.Unmarshal(args, &p) == nil && !p.Background {
+			r.Command = strings.TrimSpace(p.Command)
+		}
+		return r
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(args, &fields); err == nil {
-		if toolName == "bash" || toolName == "host_command" {
+		if toolName == "host_command" {
 			r.Command = stringField(fields, "command")
 		}
 		if toolName == "complete_step" {
 			r.Step = stringField(fields, "step")
+			return r
 		}
 		if toolName == "todo_write" {
 			r.Todos = todoItemsField(fields, "todos")
+			return r
 		}
 		r.Paths = extractPaths(fields)
 	}

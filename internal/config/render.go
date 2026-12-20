@@ -322,7 +322,7 @@ func RenderTOMLForScope(c *Config, scope RenderScope) string {
 	fmt.Fprintf(&b, "repl_runtime_enabled = %v   # node_repl_exec and python_repl_exec\n", c.ToolLibrary.REPLRuntimeEnabled)
 	fmt.Fprintf(&b, "document_tools_enabled = %v   # document_inspect and document_extract for Word/PPT/Excel/PDF\n", c.ToolLibrary.DocumentToolsEnabled)
 	fmt.Fprintf(&b, "host_system_tools_enabled = %v   # host_command, process/app/clipboard/notify tools\n", c.ToolLibrary.HostSystemToolsEnabled)
-	fmt.Fprintf(&b, "conversation_search_enabled = %v   # conversation_search/conversation_read for old local transcripts\n", c.ToolLibrary.ConversationSearchEnabled)
+	fmt.Fprintf(&b, "conversation_search_enabled = %v   # conversation_search/conversation_history_read for old local transcripts\n", c.ToolLibrary.ConversationSearchEnabled)
 	fmt.Fprintf(&b, "proactive_tool_use_enabled = %v   # stronger evidence-first tool-use steering\n\n", c.ToolLibrary.ProactiveToolUseEnabled)
 
 	b.WriteString("[codegraph]\n")

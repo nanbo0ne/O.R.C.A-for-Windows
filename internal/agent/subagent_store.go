@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +69,10 @@ type SubagentRun struct {
 
 	store   *SubagentStore
 	release func()
+
+	// Only an in-place continuation has an existing successful checkpoint.
+	previous  *SubagentMeta
+	failedRef string
 }
 
 // SubagentArtifact is a persisted sub-agent transcript and metadata pair owned
@@ -101,15 +107,16 @@ func EphemeralSubagentRun(systemPrompt string) *SubagentRun {
 type SubagentStore struct {
 	dir string
 
-	mu     sync.Mutex
-	locked map[string]bool
+	mu      sync.Mutex
+	locked  map[string]bool
+	running map[string]SubagentMeta
 }
 
 func NewSubagentStore(dir string) *SubagentStore {
 	if strings.TrimSpace(dir) == "" {
 		return nil
 	}
-	return &SubagentStore{dir: dir, locked: map[string]bool{}}
+	return &SubagentStore{dir: dir, locked: map[string]bool{}, running: map[string]SubagentMeta{}}
 }
 
 // ListSubagentsByParent returns persisted sub-agent artifacts whose metadata
@@ -237,9 +244,10 @@ func (s *SubagentStore) PrepareContinue(ref string, spec SubagentSpec) (*Subagen
 		release()
 		return nil, fmt.Errorf("load subagent transcript %q: %w", ref, err)
 	}
+	previous := meta
 	meta.ParentSession = spec.ParentSession
 	meta.ParentToolCallID = spec.ParentToolCallID
-	return &SubagentRun{Ref: ref, Session: sess, Meta: meta, store: s, release: release}, nil
+	return &SubagentRun{Ref: ref, Session: sess, Meta: meta, previous: &previous, store: s, release: release}, nil
 }
 
 func (s *SubagentStore) PrepareFork(ref string, spec SubagentSpec) (*SubagentRun, error) {
@@ -296,6 +304,14 @@ func (s *SubagentStore) MarkRunning(run *SubagentRun) error {
 	meta := run.Meta
 	meta.Status = SubagentRunning
 	meta.UpdatedAt = time.Now().UTC()
+	if run.previous != nil {
+		// An interrupted process must leave a usable checkpoint on disk.
+		// Only the live owner needs the new call ID for list_agents.
+		s.mu.Lock()
+		s.running[run.Ref] = meta
+		s.mu.Unlock()
+		return nil
+	}
 	return s.saveMeta(meta)
 }
 
@@ -303,18 +319,82 @@ func (s *SubagentStore) SaveCompleted(run *SubagentRun) error {
 	if s == nil || run == nil || run.Ref == "" {
 		return nil
 	}
-	if err := run.Session.Save(s.sessionPath(run.Ref)); err != nil {
-		return err
-	}
 	meta := run.Meta
 	meta.Status = SubagentCompleted
 	meta.UpdatedAt = time.Now().UTC()
+	if run.previous != nil {
+		// Identity and completed status are unchanged. Publish the new call
+		// attribution first so the atomic transcript replacement is the last
+		// fallible step. Never replace the good transcript on a sidecar error.
+		if err := s.saveMeta(meta); err != nil {
+			return err
+		}
+		if err := run.Session.Save(s.sessionPath(run.Ref)); err != nil {
+			return errors.Join(err, s.saveMeta(*run.previous))
+		}
+	} else {
+		if err := run.Session.Save(s.sessionPath(run.Ref)); err != nil {
+			return err
+		}
+		if err := s.saveMeta(meta); err != nil {
+			return err
+		}
+	}
 	run.Meta = meta
-	return s.saveMeta(meta)
+	return nil
+}
+
+// Finish publishes only completed continuations under the original reference.
+// Skill, foreground and background invocations must agree on failure receipts.
+func (s *SubagentStore) Finish(runCtx context.Context, run *SubagentRun, answer string, err error, background bool) (string, error) {
+	if err == nil {
+		err = runCtx.Err()
+	}
+	if err == nil {
+		err = s.SaveCompleted(run)
+	}
+	if err == nil {
+		return FormatSubagentResult(answer, run.Ref, false), nil
+	}
+	saveErr := s.SaveFailed(run)
+	err = errors.Join(err, saveErr)
+	if run.previous != nil {
+		// wait returns the job output instead of the error when both exist.
+		detail := fmt.Sprintf("Continuation failed. %s still refers to the last successful checkpoint. Verify any side effects before retrying; do not replay actions automatically.", run.Ref)
+		if run.failedRef != "" {
+			detail += "\n" + FormatSubagentResult("", run.failedRef, true)
+		}
+		return detail, err
+	}
+	if background && saveErr == nil {
+		return FormatSubagentResult("", run.Ref, true), err
+	}
+	return "", err
 }
 
 func (s *SubagentStore) SaveFailed(run *SubagentRun) error {
 	if s == nil || run == nil || run.Ref == "" {
+		return nil
+	}
+	if run.previous != nil {
+		// Retain the attempted actions for the same parent's lifecycle, but
+		// never feed them back into a retry or invalidate the original ref.
+		ref, err := s.newRef()
+		if err != nil {
+			return err
+		}
+		meta := run.Meta
+		meta.Ref = ref
+		meta.Status = SubagentFailed
+		meta.UpdatedAt = time.Now().UTC()
+		meta.CreatedAt = meta.UpdatedAt
+		if err := s.saveMeta(meta); err != nil {
+			return err
+		}
+		if err := run.Session.Save(s.sessionPath(ref)); err != nil {
+			return err
+		}
+		run.failedRef = ref
 		return nil
 	}
 	var sessionErr error
@@ -342,6 +422,12 @@ func (s *SubagentStore) LoadMeta(ref string) (SubagentMeta, error) {
 	}
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return meta, fmt.Errorf("decode subagent metadata %q: %w", ref, err)
+	}
+	s.mu.Lock()
+	active, ok := s.running[ref]
+	s.mu.Unlock()
+	if ok && active.Ref == meta.Ref && active.ParentSession == meta.ParentSession && active.WorkspaceRoot == meta.WorkspaceRoot {
+		return active, nil
 	}
 	return meta, nil
 }
@@ -412,6 +498,10 @@ func validateContinueOwner(meta SubagentMeta, spec SubagentSpec) error {
 	return fmt.Errorf("subagent reference %q belongs to parent session %q, current parent session is %q; use fork_from to copy it into this session", meta.Ref, owner, current)
 }
 
+// Controllers can be rebuilt while a background run is unwinding. Keep a
+// process-wide claim on the same file, without sharing metadata across stores.
+var activeSubagentPaths sync.Map
+
 func (s *SubagentStore) lock(ref string) (func(), error) {
 	if err := config.ValidateProfileDataPath(s.dir); err != nil {
 		return nil, err
@@ -419,16 +509,25 @@ func (s *SubagentStore) lock(ref string) (func(), error) {
 	if !validSubagentRef(ref) {
 		return nil, fmt.Errorf("invalid subagent reference %q", ref)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.locked[ref] {
+	path, err := filepath.Abs(s.metaPath(ref))
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	if _, busy := activeSubagentPaths.LoadOrStore(path, struct{}{}); busy {
 		return nil, fmt.Errorf("subagent reference %q is already running; retry after it finishes", ref)
 	}
+	s.mu.Lock()
 	s.locked[ref] = true
+	s.mu.Unlock()
 	return func() {
 		s.mu.Lock()
+		delete(s.running, ref)
 		delete(s.locked, ref)
 		s.mu.Unlock()
+		activeSubagentPaths.Delete(path)
 	}, nil
 }
 
@@ -463,16 +562,20 @@ func (s *SubagentStore) saveMeta(meta SubagentMeta) error {
 		return err
 	}
 	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
 		return err
 	}
-	return fileutil.ReplaceFile(tmpPath, s.metaPath(meta.Ref))
+	// Copy-on-rename-failure could truncate the only completed sidecar.
+	return fileutil.RenameReplace(tmpPath, s.metaPath(meta.Ref))
 }
 
 func validSubagentRef(ref string) bool {

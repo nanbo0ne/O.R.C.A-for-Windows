@@ -5,11 +5,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { asArray } from "./array";
-import { app, onEvent, onReady, onRuntimeSwitchProgress } from "./bridge";
+import { activateDesktopTab, app, onEvent, onReady, onRuntimeSwitchProgress, replyToApproval } from "./bridge";
 import { createRafBatch } from "./rafBatch";
 import { cancelAndObserve, startTurnStatusPolling } from "./cancelTurn";
 import { t } from "./i18n";
-import { modeHasAutoApproveTools } from "./types";
 import type {
   BalanceInfo,
   CheckpointMeta,
@@ -142,6 +141,7 @@ interface State {
   committedFinalMessageId?: string;
   live?: LiveStream;
   pendingUser?: string;
+  newSessionPending?: boolean;
   pendingTerminals?: WireEvent[];
   discardTurn?: boolean;
   turnStartAt: number;
@@ -239,7 +239,7 @@ function sameMeta(a?: Meta, b?: Meta): boolean {
 
 type Action =
   | { type: "event"; e: WireEvent }
-  | { type: "user"; text: string; seq: number }
+  | { type: "user"; text: string; seq: number; newSession?: boolean }
   | { type: "unsend" }
   | { type: "cancel_requested" }
   | { type: "cancel_rejected" }
@@ -265,7 +265,6 @@ type Action =
   | { type: "runtime_switch"; progress: RuntimeSwitchProgress }
   | { type: "steer_sent"; text: string; id?: string; turnId?: string }
   | { type: "steer_failed"; id: string }
-  | { type: "clearApproval" }
   | { type: "clearAsk" }
   | { type: "reset" };
 
@@ -540,6 +539,9 @@ function refreshMatchingTurnStats(s: State, done: WireEvent): State | undefined 
 }
 
 function applyEvent(s: State, e: WireEvent): State {
+  if (e.kind === "approval_resolved") {
+    return e.approvalId && e.approvalId === s.approval?.id ? { ...s, approval: undefined } : s;
+  }
   if (s.discardTurn) {
     if (e.kind === "turn_done") return { ...s, discardTurn: false, running: false, cancelRequested: false, turnActive: false, currentAssistant: undefined, live: undefined };
     return s;
@@ -688,7 +690,8 @@ function applyEvent(s: State, e: WireEvent): State {
       return { ...s, usage: e.usage, context: { ...s.context, sessionTokens, costAvailable }, turnTokens, turnUsageTokens, sessionTokens, sessionCurrency, costAvailable };
     }
     case "notice":
-      return { ...s, running: s.turnActive ? s.running : false, turnProcessStartAt: s.turnProcessStartAt || Date.now(), seq: s.seq + 1, items: [...s.items, { kind: "notice", id: e.itemId || `n${s.seq}`, level: e.level ?? "info", text: e.text ?? "", turnId: e.turnId || s.currentTurnId, itemId: e.itemId, itemStatus: e.itemStatus }] };
+      // /new reports rejection as a tab-local notice without a turn ID.
+      return { ...s, newSessionPending: e.turnId ? s.newSessionPending : false, running: s.turnActive ? s.running : false, turnProcessStartAt: s.turnProcessStartAt || Date.now(), seq: s.seq + 1, items: [...s.items, { kind: "notice", id: e.itemId || `n${s.seq}`, level: e.level ?? "info", text: e.text ?? "", turnId: e.turnId || s.currentTurnId, itemId: e.itemId, itemStatus: e.itemStatus }] };
     case "phase":
       return { ...s, turnProcessStartAt: s.turnProcessStartAt || Date.now(), seq: s.seq + 1, items: [...s.items, { kind: "phase", id: e.itemId || `p${s.seq}`, text: e.text ?? "", turnId: e.turnId || s.currentTurnId, itemId: e.itemId, itemStatus: e.itemStatus }] };
     case "compaction_started":
@@ -724,7 +727,7 @@ function applyEvent(s: State, e: WireEvent): State {
       return { ...s, seq: s.seq + 1, items: [...s.items, { kind: "steer", id: stableID || `s${s.seq}`, text,
         messageId: e.messageId, itemId: e.itemId, turnId }] };
     }
-    case "approval_request": return { ...s, approval: e.approval };
+    case "approval_request": return e.approval?.id ? { ...s, approval: e.approval } : s;
     case "ask_request": return { ...s, ask: e.ask };
     case "turn_done": {
       if (s.pendingUser !== undefined && !s.currentTurnId) {
@@ -774,6 +777,7 @@ export function reducer(s: State, a: Action): State {
         turnTokens: 0,
         turnUsageTokens: 0,
         pendingUser: a.text,
+        newSessionPending: a.newSession,
         pendingTerminals: undefined,
         discardTurn: false,
         currentTurnId: undefined,
@@ -787,6 +791,9 @@ export function reducer(s: State, a: Action): State {
     case "cancel_rejected": return { ...s, cancelRequested: false, cancelSlow: false };
     case "cancel_slow": return { ...s, cancelSlow: true };
     case "turn_status": {
+      // /new runs outside the model turn. Old idle status cannot release the
+      // composer before session:rotated resets or replaces the originating tab.
+      if (s.newSessionPending) return s;
       if (a.turnEpoch !== undefined && a.turnEpoch !== s.turnEpoch) return s;
       if (a.status.turnId && s.currentTurnId && a.status.turnId !== s.currentTurnId && a.replacedTurnId !== s.currentTurnId) return s;
       if (s.pendingUser !== undefined && !s.currentTurnId && a.turnEpoch === undefined) return s;
@@ -798,7 +805,7 @@ export function reducer(s: State, a: Action): State {
       return reducer(s, { type: "event", e: { ...terminal, kind: "turn_done", turnId: a.status.turnId || s.currentTurnId, outcome: a.status.outcome || terminal?.outcome || (s.cancelRequested ? "cancelled" : "interrupted") } });
     }
     case "send_failed": {
-      if (s.pendingUser === undefined) return s;
+      if (s.pendingUser === undefined && !s.newSessionPending) return s;
       let idx = -1;
       for (let i = s.items.length - 1; i >= 0; i--) {
         const it = s.items[i];
@@ -806,9 +813,10 @@ export function reducer(s: State, a: Action): State {
       }
       const items = idx >= 0 ? s.items.map((it, i) => (i === idx ? { ...it, failed: true } : it)) : s.items;
       const notice: Item = { kind: "notice", id: `n${s.seq}`, level: "warn", text: a.error };
-      return { ...s, pendingUser: undefined, running: false, cancelRequested: false, cancelSlow: false, turnActive: false, live: undefined, seq: s.seq + 1, items: [...items, notice] };
+      return { ...s, pendingUser: undefined, newSessionPending: false, running: false, cancelRequested: false, cancelSlow: false, turnActive: false, live: undefined, seq: s.seq + 1, items: [...items, notice] };
     }
     case "backend_status": {
+      if (s.newSessionPending) return s;
       if (a.running === s.running) return a.running ? s : { ...s, cancelRequested: false, cancelSlow: false };
       if (a.running) return { ...s, running: true, turnActive: true, turnStartAt: s.turnStartAt || Date.now() };
       const finalized = s.items.map((it) => {
@@ -879,7 +887,6 @@ export function reducer(s: State, a: Action): State {
       return { ...s, seq: s.seq + 1, items: [...s.items, { kind: "steer", id: a.id || `s${s.seq}`, text, optimistic: true, turnId: a.turnId || s.currentTurnId }] };
     }
     case "steer_failed": return { ...s, items: s.items.filter(item => !(item.kind === "steer" && item.optimistic && item.id === a.id)) };
-    case "clearApproval": return { ...s, approval: undefined };
     case "clearAsk": return { ...s, ask: undefined };
     case "reset": return {
       ...initialState, turnEpoch: s.turnEpoch + 1, sessionEpoch: s.sessionEpoch + 1, effortPending: s.effortPending,
@@ -963,12 +970,21 @@ async function refreshMetaForTab(tabId: string, dispatchTo: (tabId: string, acti
 
 export function useController() {
   const statesRef = useRef<TabStates>(new Map());
+  const retired = useRef(new Set<string>());
   const pendingSends = useRef(new Map<string, Promise<void>>());
   const statusRequests = useRef(new Map<string, { epoch: number | undefined; promise: Promise<TurnStatus> }>());
   const cancelRequests = useRef(new Map<string, object>());
   useEffect(() => () => { cancelRequests.current.clear(); }, []);
-  const [activeTabId, setActiveTabId] = useState<string | undefined>();
-  const activeTabIdRef = useRef<string | undefined>(undefined);
+  // Identity matters: A -> B -> A must invalidate work started on the first A.
+  // Publish the change synchronously, before React renders the next composer.
+  const [active, setActive] = useState<{ id: string }>();
+  const activeRef = useRef<typeof active>(undefined);
+  const activeTabId = active?.id;
+  const setActiveTabId = useCallback((id: string) => {
+    if (activeRef.current?.id === id) return;
+    activeRef.current = { id };
+    setActive(activeRef.current);
+  }, []);
   // A render-triggering counter so that mutations to a non-active tab's state still
   // cause a re-render when that tab becomes active.
   const [, setVersion] = useState(0);
@@ -976,11 +992,14 @@ export function useController() {
 
   // The active tab's current state, with a stable identity for cancel().
   const activeState = activeTabId ? getOrCreateState(statesRef.current, activeTabId) : initialState;
-  activeTabIdRef.current = activeTabId;
+  const isCurrentTab = useCallback(() => Boolean(active && activeRef.current === active &&
+    !retired.current.has(active.id) && statesRef.current.get(active.id)?.sessionEpoch === activeState.sessionEpoch),
+  [active, activeState.sessionEpoch]);
 
   // Dispatch to a specific tab's state. If the tab doesn't have state yet, it's
   // created. Bumps the version so React re-renders when it becomes active.
   const dispatchTo = useCallback((tabId: string, action: Action) => {
+    if (retired.current.has(tabId)) return;
     const states = statesRef.current;
     const prev = getOrCreateState(states, tabId);
     const next = reducer(prev, action);
@@ -1090,8 +1109,10 @@ export function useController() {
     contextRefreshTimers.current.clear();
   }, []);
 
-  const loadSessionDataForTab = useCallback(async (tabId: string, reset = false) => {
-    const existing = sessionLoads.current.get(tabId);
+  const loadSessionDataForTab = useCallback(async (tabId: string, reset = false, becameReady = false) => {
+    // A request started before ready can still return an empty history and
+    // ready=false. Supersede its sequence without resetting this conversation.
+    const existing = becameReady ? undefined : sessionLoads.current.get(tabId);
     if (existing && !reset) {
       await existing;
       return;
@@ -1139,6 +1160,23 @@ export function useController() {
     }
   }, [bumpSessionLoadSeq, dispatchTo, refreshBalanceForTab, requestContextRefresh, sessionLoadCurrent]);
 
+  const rotateSession = useCallback((oldId: string, nextId: string, active: boolean) => {
+    if (retired.current.has(oldId) || retired.current.has(nextId)) return;
+    if (oldId !== nextId) {
+      // Ignore already queued wire events and late fetch completions for the
+      // retired owner, even when the rotation happened in a background tab.
+      retired.current.add(oldId);
+      if (retired.current.size > 256) retired.current.delete(retired.current.values().next().value!);
+      window.clearTimeout(contextRefreshTimers.current.get(oldId));
+      for (const map of [statesRef, pendingSends, statusRequests, cancelRequests, checkpointRefreshSeq,
+        sessionLoadSeq, sessionLoads, balanceRefreshSeq, contextRefreshSeq, contextRefreshTimers, lastContextRefreshAt]) {
+        map.current.delete(oldId);
+      }
+      if (active && activeRef.current?.id === oldId) setActiveTabId(nextId);
+    }
+    void loadSessionDataForTab(nextId, oldId === nextId || !statesRef.current.has(nextId));
+  }, [loadSessionDataForTab, setActiveTabId]);
+
   const activeTabFromBackend = useCallback(async (): Promise<TabMeta | undefined> => {
     const tabs = asArray(await app.ListTabs().catch(() => [] as TabMeta[]));
     return tabs.find((tab) => tab.active) ?? tabs[0];
@@ -1154,12 +1192,13 @@ export function useController() {
   }, []);
 
   const syncActiveTabFromBackend = useCallback(async (reset = false): Promise<string | undefined> => {
+    const previous = activeRef.current;
     const active = await activeTabFromBackend();
-    if (!active) return undefined;
+    if (!active || previous !== activeRef.current || retired.current.has(active.id)) return undefined;
     setActiveTabId(active.id);
     await loadSessionDataForTab(active.id, reset);
     return active.id;
-  }, [activeTabFromBackend, loadSessionDataForTab]);
+  }, [activeTabFromBackend, loadSessionDataForTab, setActiveTabId]);
 
   const reconcileTabRuntime = useCallback(async (tabId: string) => {
     const epoch = statesRef.current.get(tabId)?.turnEpoch;
@@ -1168,11 +1207,11 @@ export function useController() {
     if (!tab) return;
     const local = statesRef.current.get(tabId);
     if (local?.turnEpoch !== epoch || pendingSends.current.has(tabId)) return;
-    const needsInitialLoad = !local?.meta;
+    const needsInitialLoad = !local?.meta?.ready;
     const missedTurnDone = Boolean(local?.running && !tab.running);
     dispatchTo(tabId, { type: "backend_status", running: Boolean(tab.running) });
     if (needsInitialLoad || missedTurnDone) {
-      await loadSessionDataForTab(tabId, missedTurnDone);
+      await loadSessionDataForTab(tabId, missedTurnDone, needsInitialLoad && tab.ready);
       return;
     }
     const [jobs] = await Promise.all([
@@ -1189,8 +1228,8 @@ export function useController() {
       for (const { tabId, e } of batch) dispatchTo(tabId, { type: "event", e });
     });
     const off = onEvent((e) => {
-      const targetTabId = e.tabId || activeTabIdRef.current;
-      if (!targetTabId) return;
+      const targetTabId = e.tabId || activeRef.current?.id;
+      if (!targetTabId || retired.current.has(targetTabId)) return;
       if (e.kind === "session_updated") {
         textBatch.drain();
         void loadSessionDataForTab(targetTabId, true);
@@ -1229,12 +1268,15 @@ export function useController() {
     });
 
     const offReady = onReady(() => {
-      const readyTabId = activeTabIdRef.current;
-      if (readyTabId) {
-        void loadSessionDataForTab(readyTabId);
-        return;
+      // The native ready signal has no owner. Only refresh tabs still waiting
+      // for a controller, not the live transcript of an unrelated active tab.
+      for (const [tabId, local] of statesRef.current) {
+        if (!local.meta?.ready && !retired.current.has(tabId) &&
+            (local.meta || sessionLoads.current.has(tabId) || tabId === activeRef.current?.id)) {
+          void loadSessionDataForTab(tabId, false, true);
+        }
       }
-      void syncActiveTabFromBackend();
+      if (!activeRef.current) void syncActiveTabFromBackend();
     });
 
     void syncActiveTabFromBackend();
@@ -1279,9 +1321,9 @@ export function useController() {
   const send = useCallback(async (displayText: string, submitText = displayText): Promise<void> => {
     const submitForTab = async (tabId: string): Promise<void> => {
       const seq = getOrCreateState(statesRef.current, tabId).seq;
-      dispatchTo(tabId, { type: "user", text: displayText, seq });
       const display = displayText.trim();
       const submit = submitText.trim();
+      dispatchTo(tabId, { type: "user", text: displayText, seq, newSession: submit === "/new" });
       const epoch = statesRef.current.get(tabId)?.turnEpoch;
       let pending: Promise<void> | undefined;
       try {
@@ -1297,16 +1339,10 @@ export function useController() {
         if (pendingSends.current.get(tabId) === pending) pendingSends.current.delete(tabId);
       }
     };
-    const tabId = activeTabIdRef.current ?? activeTabId;
-    if (tabId) {
-      await submitForTab(tabId);
-      return;
-    }
-    const active = await activeTabFromBackend();
     if (!active?.id) throw new Error("Cannot send: no active tab is available.");
-    setActiveTabId(active.id);
+    if (!isCurrentTab()) throw new Error("Conversation changed before sending.");
     await submitForTab(active.id);
-  }, [activeTabFromBackend, activeTabId, dispatchTo]);
+  }, [active, dispatchTo, isCurrentTab]);
 
   const runShell = useCallback((command: string) => {
     if (!activeTabId) return;
@@ -1315,14 +1351,14 @@ export function useController() {
   }, [activeTabId, dispatchTo]);
 
   const steer = useCallback(async (display: string, input = display) => {
-    if (!activeTabId) throw new Error("Conversation is not ready");
+    if (!activeTabId || !isCurrentTab()) throw new Error("Conversation is not ready");
     if (!input.trim()) return;
     const turnId = getOrCreateState(statesRef.current, activeTabId).currentTurnId || "";
     const id = crypto.randomUUID();
     dispatchTo(activeTabId, { type: "steer_sent", text: display.trim(), id, turnId });
     try { await app.SteerDisplayForTab(activeTabId, display.trim(), input.trim(), turnId, id); }
     catch (error) { dispatchTo(activeTabId, { type: "steer_failed", id }); throw error; }
-  }, [activeTabId, dispatchTo]);
+  }, [activeTabId, dispatchTo, isCurrentTab]);
 
   const notice = useCallback((text: string, level: "info" | "warn" = "info") => {
     if (!activeTabId) return;
@@ -1330,7 +1366,7 @@ export function useController() {
   }, [activeTabId, dispatchTo]);
 
   const cancel = useCallback((): string | undefined => {
-    const tabId = activeTabIdRef.current;
+    const tabId = activeRef.current?.id;
     if (!tabId) return;
     const cur = statesRef.current.get(tabId);
     if (!cur?.running || (cur.cancelRequested && !cur.cancelSlow)) return;
@@ -1361,9 +1397,8 @@ export function useController() {
 
   const approve = useCallback((id: string, allow: boolean, session: boolean, persist: boolean) => {
     if (!activeTabId) return;
-    dispatchTo(activeTabId, { type: "clearApproval" });
-    app.ApproveTab(activeTabId, id, allow, session, persist).catch(() => {});
-  }, [activeTabId, dispatchTo]);
+    void replyToApproval(activeTabId, id, allow, session, persist).catch(() => {});
+  }, [activeTabId]);
 
   const answerQuestion = useCallback((id: string, answers: QuestionAnswer[]) => {
     if (!activeTabId) return;
@@ -1373,10 +1408,8 @@ export function useController() {
 
   const setControllerMode = useCallback((mode: Mode): Promise<void> => {
     if (!activeTabId) return Promise.resolve();
-    return app.SetModeForTab(activeTabId, mode).then(() => {
-      if (modeHasAutoApproveTools(mode) && activeTabId) dispatchTo(activeTabId, { type: "clearApproval" });
-    }).catch(() => {});
-  }, [activeTabId, dispatchTo]);
+    return app.SetModeForTab(activeTabId, mode).catch(() => {});
+  }, [activeTabId]);
 
   const setCollaborationMode = useCallback(async (mode: CollaborationMode): Promise<void> => {
     if (!activeTabId) return;
@@ -1384,10 +1417,16 @@ export function useController() {
     await refreshMetaForTab(activeTabId, dispatchTo);
   }, [activeTabId, dispatchTo]);
 
-  const setToolApprovalMode = useCallback(async (mode: ToolApprovalMode): Promise<void> => {
+  const setToolApprovalMode = useCallback(async (mode: ToolApprovalMode, beforeSend = false): Promise<void> => {
     if (!activeTabId) return;
-    await app.SetToolApprovalModeForTab(activeTabId, mode).catch(() => {});
-    if (mode === "auto" || mode === "yolo") dispatchTo(activeTabId, { type: "clearApproval" });
+    try {
+      await app.SetToolApprovalModeForTab(activeTabId, mode);
+    } catch (error) {
+      // Never submit under a previous, potentially more permissive policy.
+      if (beforeSend) throw error;
+      return;
+    }
+    // Only the controller knows which pending approvals this mode resolved.
     await refreshMetaForTab(activeTabId, dispatchTo);
   }, [activeTabId, dispatchTo]);
 
@@ -1449,12 +1488,9 @@ export function useController() {
     } catch {
       return; // backend refused (workspace starting / failed) — keep the transcript
     }
-    if (tabId) {
-      dispatchTo(tabId, { type: "reset" });
-      requestContextRefresh(tabId);
-      await refreshMetaForTab(tabId, dispatchTo);
-    }
-  }, [activeTabId, bumpCheckpointRefreshSeq, dispatchTo, requestContextRefresh]);
+    // A browser-only session may have rotated its tab ID; never reset the old owner.
+    await syncActiveTabFromBackend(true);
+  }, [activeTabId, bumpCheckpointRefreshSeq, syncActiveTabFromBackend]);
 
   const clearSession = useCallback(async () => {
     const tabId = activeTabId;
@@ -1494,7 +1530,7 @@ export function useController() {
 
   useEffect(() => {
     const catalogChanged = () => {
-      const id = activeTabIdRef.current;
+      const id = activeRef.current?.id;
       if (!id) return;
       void refreshEffortForTab(id, dispatchTo).catch(() => undefined);
       void refreshContextForTab(id);
@@ -1610,12 +1646,16 @@ export function useController() {
 
   // Tab management: switch preserves per-tab state; open creates it.
   const switchTab = useCallback(async (tabId: string) => {
+    const activated = activateDesktopTab(tabId);
     setActiveTabId(tabId);
     try {
-      await app.SetActiveTab(tabId);
+      await activated;
       await reconcileTabRuntime(tabId);
-    } catch { /* ignore */ }
-  }, [reconcileTabRuntime]);
+    } catch {
+      const active = await activeTabFromBackend();
+      if (active && activeRef.current?.id === tabId) setActiveTabId(active.id);
+    }
+  }, [activeTabFromBackend, reconcileTabRuntime, setActiveTabId]);
 
   const openProjectTab = useCallback(async (workspaceRoot: string, topicId: string): Promise<TabMeta> => {
     const meta = await app.OpenProjectTab(workspaceRoot, topicId);
@@ -1678,11 +1718,12 @@ export function useController() {
     state: activeState,
     runtimeSwitch: activeState.runtimeSwitch,
     activeTabId,
+    isCurrentTab,
     send, runShell, steer, notice, cancel, approve, answerQuestion, setControllerMode, setCollaborationMode, setToolApprovalMode, setAskWorkflow, setStepThinking, setEnhancedMode, togglePause, setGoal, clearGoal,
     newSession, clearSession, listSessions, listTrashedSessions, resumeSession, previewSession, deleteSession, restoreSession, purgeTrashedSession, renameSession,
     refreshMeta, pickWorkspace, switchWorkspace, compact, rewind, setModel, setEffort,
     fetchMemory, remember, forget, saveDoc,
     switchTab, openProjectTab, openGlobalTab, openAutomationTab, ensureBlankTab, closeTab, reorderTabs,
-    syncActiveTab: syncActiveTabFromBackend,
+    rotateSession, syncActiveTab: syncActiveTabFromBackend,
   };
 }

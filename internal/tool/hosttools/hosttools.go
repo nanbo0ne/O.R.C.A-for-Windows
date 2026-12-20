@@ -1,7 +1,6 @@
 package hosttools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
@@ -39,9 +39,11 @@ func Tools(workDir string, settingsOpt ...config.ToolLibraryConfig) []tool.Tool 
 	}
 	rt := newRuntimeManager(workDir)
 	out := []tool.Tool{
-		automationCreate{workDir: workDir},
-		automationList{},
-		automationCancel{},
+		automationCreate{workDir: workDir, hostCommands: settings.HostSystemToolsEnabled},
+		automationList{modelAutomationAccess(workDir)},
+		automationCancel{modelAutomationAccess(workDir)},
+		NewAutomationView(workDir),
+		NewAutomationEdit(workDir),
 	}
 	if settings.HostSystemToolsEnabled {
 		out = append(out,
@@ -216,13 +218,17 @@ func (s *automationStore) list() []automationItem {
 		copy.cancel = nil
 		out = append(out, copy)
 	}
+	sortAutomationItems(out)
+	return out
+}
+
+func sortAutomationItems(out []automationItem) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Status != out[j].Status {
 			return automationStatusRank(out[i].Status) < automationStatusRank(out[j].Status)
 		}
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	return out
 }
 
 func (s *automationStore) startLocked(item *automationItem) {
@@ -269,19 +275,23 @@ func (s *automationStore) pause(id string) bool {
 	return true
 }
 
-func (s *automationStore) resume(id string) bool {
+func (s *automationStore) resume(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
-	item := s.items[id]
-	if item == nil || item.Status != "paused" {
-		return false
+	item, err := s.resumeCandidateLocked(id, readAutomationHostTools)
+	if err != nil {
+		return err
 	}
-	item.Status = "scheduled"
-	item.NextRunAt = nextAutomationRun(item, time.Now())
-	s.startLocked(item)
+	// A cancelled timer may still hold the old pointer.
+	next := *item
+	next.Status = "scheduled"
+	next.Error = ""
+	next.NextRunAt = nextAutomationRun(item, time.Now())
+	s.items[id] = &next
+	s.startLocked(&next)
 	s.persistLocked()
-	return true
+	return nil
 }
 
 func (s *automationStore) clearFinished() int {
@@ -322,17 +332,41 @@ func automationStatusRank(status string) int {
 	}
 }
 
-type automationCreate struct{ workDir string }
+type automationCreate struct {
+	workDir      string
+	hostCommands bool
+}
 
 func (automationCreate) Name() string { return "automation_create" }
-func (automationCreate) Description() string {
+func (a automationCreate) Description() string {
+	if !a.hostCommands {
+		return "Create a persistent notification reminder with action=notify only when the user explicitly asks for a recurring reminder."
+	}
 	return "Create a persistent automation only for clearly recurring, continuous, or background-monitoring tasks. Use action=notify for repeated reminders and action=host_command for repeated native host commands. Do not use this tool unless the user explicitly asks for a recurring/continuous/monitoring automation. The automation records status/result for automation_list and the desktop automation manager."
 }
-func (automationCreate) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"label":{"type":"string","description":"Short user-facing automation name."},"interval_seconds":{"type":"integer","minimum":60,"description":"Run repeatedly every N seconds."},"daily_time":{"type":"string","description":"Run every day at HH:MM local time."},"weekly_day":{"type":"string","enum":["monday","tuesday","wednesday","thursday","friday","saturday","sunday"],"description":"Run weekly on this day; requires weekly_time."},"weekly_time":{"type":"string","description":"Run weekly at HH:MM local time; requires weekly_day."},"monitor":{"type":"string","description":"Continuous/background monitoring intent label; combine with interval_seconds."},"action":{"type":"string","enum":["notify","host_command"],"description":"Structured recurring automation action."},"message":{"type":"string","description":"Notification body for notify action."},"command":{"type":"string","description":"Native host command for host_command action. Prefer host tools directly for immediate system actions."}},"required":["action"]}`)
+func (a automationCreate) Schema() json.RawMessage {
+	const common = `{"type":"object","properties":{"label":{"type":"string","description":"Short user-facing automation name."},"interval_seconds":{"type":"integer","minimum":60,"description":"Run repeatedly every N seconds."},"daily_time":{"type":"string","description":"Run every day at HH:MM local time."},"weekly_day":{"type":"string","enum":["monday","tuesday","wednesday","thursday","friday","saturday","sunday"],"description":"Run weekly on this day; requires weekly_time."},"weekly_time":{"type":"string","description":"Run weekly at HH:MM local time; requires weekly_day."},"monitor":{"type":"string","description":"Continuous/background monitoring intent label; combine with interval_seconds."},"message":{"type":"string","description":"Notification body for notify action."},"action":{"type":"string","description":"Structured recurring automation action.","enum":`
+	if !a.hostCommands {
+		return json.RawMessage(common + `["notify"]}},"required":["action"]}`)
+	}
+	return json.RawMessage(common + `["notify","host_command"]},"command":{"type":"string","description":"Native host command for host_command action. Prefer host tools directly for immediate system actions."}},"required":["action"]}`)
 }
 func (automationCreate) ReadOnly() bool { return false }
 func (a automationCreate) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	item, err := a.prepare(args, readAutomationHostTools)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	automations.add(item)
+	return fmt.Sprintf("status=done action=automation_create id=%s label=%q schedule=%s next_run_at=%s", item.ID, item.Label, automationScheduleLabel(item), item.NextRunAt.Format(time.RFC3339)), nil
+}
+
+// The registry snapshot is a ceiling. Approval may have been queued while
+// the workspace settings changed, so also check the live policy before add.
+func (a automationCreate) prepare(args json.RawMessage, read automationHostToolsReader) (*automationItem, error) {
 	var p struct {
 		Label           string `json:"label"`
 		IntervalSeconds int    `json:"interval_seconds"`
@@ -345,22 +379,34 @@ func (a automationCreate) Execute(ctx context.Context, args json.RawMessage) (st
 		Command         string `json:"command"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
+		return nil, err
 	}
 	if p.Label == "" {
 		p.Label = p.Action
 	}
 	kind, err := automationKind(p.IntervalSeconds, p.DailyTime, p.WeeklyDay, p.WeeklyTime, p.Monitor)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if p.Action == "notify" && strings.TrimSpace(p.Message) == "" {
-		return "", fmt.Errorf("message is required for notify automation")
+	switch p.Action {
+	case "notify":
+		if strings.TrimSpace(p.Message) == "" || p.Command != "" {
+			return nil, errors.New("notify automation requires a message and does not accept a command")
+		}
+	case "host_command":
+		if !a.hostCommands {
+			return nil, errAutomationHostDisabled
+		}
+		if strings.TrimSpace(p.Command) == "" {
+			return nil, errors.New("command is required for host_command automation")
+		}
+		if err := checkAutomationHostTools(a.workDir, p.Command, read); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("unsupported automation action")
 	}
-	if p.Action == "host_command" && strings.TrimSpace(p.Command) == "" {
-		return "", fmt.Errorf("command is required for host_command automation")
-	}
-	item := &automationItem{
+	return &automationItem{
 		Label:           p.Label,
 		Kind:            kind,
 		Action:          p.Action,
@@ -372,10 +418,7 @@ func (a automationCreate) Execute(ctx context.Context, args json.RawMessage) (st
 		WeeklyTime:      p.WeeklyTime,
 		Monitor:         p.Monitor,
 		WorkDir:         a.workDir,
-	}
-	automations.add(item)
-	_ = ctx
-	return fmt.Sprintf("status=done action=automation_create id=%s label=%q schedule=%s next_run_at=%s", item.ID, item.Label, automationScheduleLabel(item), item.NextRunAt.Format(time.RFC3339)), nil
+	}, nil
 }
 
 func automationKind(interval int, dailyTime, weeklyDay, weeklyTime, monitor string) (string, error) {
@@ -415,7 +458,9 @@ func automationKind(interval int, dailyTime, weeklyDay, weeklyTime, monitor stri
 
 func runAutomation(ctx context.Context, item *automationItem) {
 	for {
+		automations.mu.Lock()
 		wait := time.Until(item.NextRunAt)
+		automations.mu.Unlock()
 		if wait < 0 {
 			wait = 0
 		}
@@ -438,6 +483,7 @@ func runAutomation(ctx context.Context, item *automationItem) {
 			return
 		}
 		item.Status = "running"
+		lastRun := item.LastRunAt
 		item.LastRunAt = time.Now()
 		automations.persistLocked()
 		automations.mu.Unlock()
@@ -445,10 +491,17 @@ func runAutomation(ctx context.Context, item *automationItem) {
 		result, runErr := executeAutomation(ctx, item)
 
 		automations.mu.Lock()
+		if item.Status != "running" || ctx.Err() != nil {
+			automations.mu.Unlock()
+			finish()
+			return
+		}
 		if runErr != nil {
-			item.Status = "failed"
-			item.Error = runErr.Error()
-			item.Result = result
+			if !pauseBlockedAutomation(item, runErr, lastRun) {
+				item.Status = "failed"
+				item.Error = runErr.Error()
+				item.Result = result
+			}
 			item.cancel = nil
 			automations.persistLocked()
 			automations.mu.Unlock()
@@ -471,21 +524,25 @@ func executeAutomation(ctx context.Context, item *automationItem) (string, error
 		err := notify.NewPlatformSender().Send(notify.Message{Title: firstNonEmpty(item.Label, "O.R.C.A Automation"), Body: item.Message})
 		return "status=done action=notify result=notification_sent", err
 	case "host_command":
-		argv := nativeShellArgv("auto", item.Command)
-		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		proc.HideWindow(cmd)
-		cmd.Dir = item.WorkDir
-		out, runErr := cmd.CombinedOutput()
-		decoded := strings.TrimSpace(decodeOutput(out))
-		result := strings.TrimSpace("status=done action=host_command shell=auto\n" + decoded)
-		if runErr != nil {
-			return result, runErr
-		}
-		_ = notify.NewPlatformSender().Send(notify.Message{Title: "O.R.C.A Automation Done", Body: item.Label})
-		return result, nil
+		return runAutomationCommand(ctx, item, readAutomationHostTools, executeNativeAutomationCommand)
 	default:
 		return "", fmt.Errorf("unknown automation action %q", item.Action)
 	}
+}
+
+func executeNativeAutomationCommand(ctx context.Context, item *automationItem) (string, error) {
+	argv := nativeShellArgv("auto", item.Command)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	proc.HideWindow(cmd)
+	cmd.Dir = item.WorkDir
+	out, runErr := cmd.CombinedOutput()
+	decoded := strings.TrimSpace(decodeOutput(out))
+	result := strings.TrimSpace("status=done action=host_command shell=auto\n" + decoded)
+	if runErr != nil {
+		return result, runErr
+	}
+	_ = notify.NewPlatformSender().Send(notify.Message{Title: "O.R.C.A Automation Done", Body: item.Label})
+	return result, nil
 }
 
 func nextAutomationRun(item *automationItem, now time.Time) time.Time {
@@ -583,47 +640,34 @@ func automationScheduleLabel(item *automationItem) string {
 	}
 }
 
-type automationList struct{}
+type automationList struct{ automationAccess }
 
 func (automationList) Name() string { return "automation_list" }
 func (automationList) Description() string {
-	return "List persistent recurring/continuous automations."
+	return "List existing recurring/continuous automations owned by this workspace."
 }
 func (automationList) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{}}`)
+	return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 }
 func (automationList) ReadOnly() bool { return true }
-func (automationList) Execute(context.Context, json.RawMessage) (string, error) {
-	b, _ := json.MarshalIndent(ListAutomations(), "", "  ")
-	return string(b), nil
-}
 
-type automationCancel struct{}
+type automationCancel struct{ automationAccess }
 
 func (automationCancel) Name() string { return "automation_cancel" }
 func (automationCancel) Description() string {
-	return "Cancel a persistent automation."
+	return "Cancel an existing automation owned by this workspace."
 }
 func (automationCancel) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`)
 }
 func (automationCancel) ReadOnly() bool { return false }
-func (automationCancel) Execute(_ context.Context, args json.RawMessage) (string, error) {
-	var p struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
-	}
-	if automations.cancel(p.ID) {
-		return "status=cancelled result=automation_cancelled", nil
-	}
-	return "status=not_found result=automation_not_found", nil
-}
 
 // ListAutomations returns automation state for desktop management.
 func ListAutomations() []AutomationView {
-	items := automations.list()
+	return automationViews(automations.list())
+}
+
+func automationViews(items []automationItem) []AutomationView {
 	out := make([]AutomationView, 0, len(items))
 	for _, item := range items {
 		out = append(out, automationView(item))
@@ -632,9 +676,14 @@ func ListAutomations() []AutomationView {
 }
 
 func PauseAutomation(id string) bool  { return automations.pause(id) }
-func ResumeAutomation(id string) bool { return automations.resume(id) }
+func ResumeAutomation(id string) bool { return ResumeAutomationChecked(id) == nil }
 func CancelAutomation(id string) bool { return automations.cancel(id) }
 func ClearFinishedAutomations() int   { return automations.clearFinished() }
+
+// ResumeAutomationChecked also reports when workspace policy prevents resuming.
+func ResumeAutomationChecked(id string) error {
+	return automations.resume(id)
+}
 
 func automationView(item automationItem) AutomationView {
 	view := AutomationView{
@@ -709,7 +758,7 @@ type conversationSearch struct{ workDir string }
 
 func (conversationSearch) Name() string { return "conversation_search" }
 func (conversationSearch) Description() string {
-	return "Search older local Orca conversation transcripts after context compression. Returns short snippets and locators; use conversation_read for fuller nearby transcript. Read-only."
+	return "Search older local Orca conversation transcripts after context compression. Returns short snippets and locators. For nearby messages, pass a returned locator to " + ConversationHistoryReadName + " if available. Read-only."
 }
 func (conversationSearch) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Words or phrase to search for in user/assistant conversation text."},"scope":{"type":"string","enum":["current_workspace","all"],"description":"current_workspace searches sessions for the active workspace plus legacy/global sessions; all searches every known local session directory."},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}`)
@@ -743,9 +792,13 @@ func (c conversationSearch) Execute(_ context.Context, args json.RawMessage) (st
 	return string(b), nil
 }
 
+// ConversationHistoryReadName is distinct from Orca's conversation_read,
+// which takes a conversation_id rather than a local transcript locator.
+const ConversationHistoryReadName = "conversation_history_read"
+
 type conversationRead struct{ workDir string }
 
-func (conversationRead) Name() string { return "conversation_read" }
+func (conversationRead) Name() string { return ConversationHistoryReadName }
 func (conversationRead) Description() string {
 	return "Read a fuller nearby transcript window for a locator returned by conversation_search. Read-only and limited to local Orca session files."
 }
@@ -1053,11 +1106,12 @@ func (h hostCommand) Execute(ctx context.Context, args json.RawMessage) (string,
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	proc.HideWindow(cmd)
 	cmd.Dir = h.workDir
-	var buf bytes.Buffer
+	cmd.WaitDelay = 5 * time.Second
+	var buf hostCommandCapture
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	err := cmd.Run()
-	out := decodeOutput(buf.Bytes())
+	out := buf.text()
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return out, fmt.Errorf("status=failed tool=host_command shell=%s timeout=%s reason=timeout", normalizedHostShell(p.Shell), timeout)
 	}
@@ -1068,6 +1122,56 @@ func (h hostCommand) Execute(ctx context.Context, args json.RawMessage) (string,
 		return fmt.Sprintf("status=done tool=host_command shell=%s result=no_output", normalizedHostShell(p.Shell)), nil
 	}
 	return fmt.Sprintf("status=done tool=host_command shell=%s\n%s", normalizedHostShell(p.Shell), out), nil
+}
+
+const (
+	hostCommandLimit = 4 << 20
+	hostCommandTail  = 1024
+)
+
+// os/exec serializes writes to the shared stdout/stderr writer. Drain
+// excess bytes without short writes so the child can finish normally.
+type hostCommandCapture struct {
+	data    []byte
+	dropped int64
+}
+
+func (w *hostCommandCapture) Write(p []byte) (int, error) {
+	n := len(p)
+	keep := min(n, hostCommandLimit-len(w.data))
+	w.data = append(w.data, p[:keep]...)
+	p = p[keep:]
+	if len(p) > 0 {
+		w.dropped += int64(len(p))
+		tail := w.data[hostCommandLimit-hostCommandTail:]
+		p = p[max(0, len(p)-len(tail)):]
+		copy(tail, tail[len(p):])
+		copy(tail[len(tail)-len(p):], p)
+	}
+	return n, nil
+}
+
+func (w *hostCommandCapture) text() string {
+	if w.dropped == 0 {
+		return decodeOutput(w.data)
+	}
+	head := completeTextPrefix(w.data[:hostCommandLimit-hostCommandTail])
+	tail := w.data[hostCommandLimit-hostCommandTail:]
+	for i := 0; i < utf8.UTFMax-1 && !utf8.RuneStart(tail[0]); i++ {
+		tail = tail[1:]
+	}
+	omitted := w.dropped + int64(len(w.data)-len(head)-len(tail))
+	return decodeOutput(head) + fmt.Sprintf("\n[host_command output truncated: %d raw bytes omitted; narrow the command output]\n", omitted) + decodeOutput(tail)
+}
+
+// Avoid sending a split UTF-8 prefix through legacy code-page detection.
+func completeTextPrefix(data []byte) []byte {
+	for i := max(0, len(data)-utf8.UTFMax+1); i < len(data); i++ {
+		if !utf8.FullRune(data[i:]) && utf8.Valid(data[:i]) {
+			return data[:i]
+		}
+	}
+	return data
 }
 
 func nativeShellArgv(shell, command string) []string {
@@ -1480,6 +1584,7 @@ type searchResult struct {
 	Title   string `json:"title"`
 	URL     string `json:"url"`
 	Snippet string `json:"snippet,omitempty"`
+	Warning string `json:"warning,omitempty"`
 }
 
 type searchSource struct {
@@ -1510,21 +1615,46 @@ func runWebSearch(ctx context.Context, query string, limit int) ([]searchResult,
 			errs = append(errs, source.Name+": "+err.Error())
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
 			errs = append(errs, fmt.Sprintf("%s: HTTP %d", source.Name, resp.StatusCode))
 			continue
 		}
-		if results := source.Parse(string(body), limit); len(results) > 0 {
+		results, readErr := readSearchResults(resp.Body, source, limit)
+		resp.Body.Close()
+		if readErr == nil {
 			return results, searched, nil
 		}
-		errs = append(errs, source.Name+": no results parsed")
+		errs = append(errs, source.Name+": "+readErr.Error())
 	}
 	if len(errs) > 0 {
 		return nil, searched, fmt.Errorf("web_search failed after trying %s: %s", strings.Join(searched, ", "), strings.Join(errs, "; "))
 	}
 	return nil, searched, nil
+}
+
+const searchResponseLimit = 1 << 20
+
+func readSearchResults(r io.Reader, source searchSource, limit int) ([]searchResult, error) {
+	body, err := io.ReadAll(io.LimitReader(r, searchResponseLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	var warning string
+	if len(body) > searchResponseLimit {
+		body = completeTextPrefix(body[:searchResponseLimit])
+		warning = "Search response truncated at 1 MiB before parsing. Narrow the query or use web_fetch on a specific URL."
+	}
+	results := source.Parse(string(body), limit)
+	if len(results) == 0 {
+		if warning != "" {
+			return nil, fmt.Errorf("no results parsed: %s", warning)
+		}
+		return nil, errors.New("no results parsed")
+	}
+	// Preserve the JSON array contract, including on partial responses.
+	results[0].Warning = warning
+	return results, nil
 }
 
 func parseBingHTML(html string, limit int) []searchResult {
@@ -1573,146 +1703,28 @@ func parseBaiduHTML(html string, limit int) []searchResult {
 	return out
 }
 
-type runtimeManager struct {
-	workDir string
-	mu      sync.Mutex
-	node    *replState
-	python  *replState
-}
-
-type replState struct {
-	Vars map[string]string `json:"vars"`
-}
-
-func newRuntimeManager(workDir string) *runtimeManager {
-	return &runtimeManager{workDir: workDir}
-}
-
-type nodeRepl struct{ rt *runtimeManager }
+type nodeRepl struct{ rt *RuntimeManager }
 
 func (nodeRepl) Name() string { return "node_repl_exec" }
 func (nodeRepl) Description() string {
-	return "Execute JavaScript in a lightweight persistent Node-style REPL. Variables set through the vars object persist across calls. Use for scripts, JSON transforms, package checks, and calculations; not for visual desktop automation."
+	return "Execute JavaScript in a session-local Node REPL. Bindings, require() results and vars persist until reset, inactivity, permission changes or process exit. Use console.log for output."
 }
-func (nodeRepl) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"code":{"type":"string"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"String variables to persist before execution."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["code"]}`)
-}
-func (nodeRepl) ReadOnly() bool { return false }
+func (nodeRepl) Schema() json.RawMessage { return replSchema() }
+func (nodeRepl) ReadOnly() bool          { return false }
 func (n nodeRepl) Execute(ctx context.Context, args json.RawMessage) (string, error) {
-	var p struct {
-		Code           string            `json:"code"`
-		Vars           map[string]string `json:"vars"`
-		TimeoutSeconds int               `json:"timeout_seconds"`
-	}
-	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
-	}
-	n.rt.mu.Lock()
-	if n.rt.node == nil {
-		n.rt.node = &replState{Vars: map[string]string{}}
-	}
-	for k, v := range p.Vars {
-		n.rt.node.Vars[k] = v
-	}
-	envJSON, _ := json.Marshal(n.rt.node.Vars)
-	n.rt.mu.Unlock()
-	script := "globalThis.vars = " + string(envJSON) + ";\n" + p.Code + "\nif (globalThis.vars) console.error('__VARS__'+JSON.stringify(globalThis.vars));"
-	return runInterpreter(ctx, n.rt.workDir, "node", []string{"-e", script}, p.TimeoutSeconds, func(stderr string) {
-		if i := strings.LastIndex(stderr, "__VARS__"); i >= 0 {
-			var vars map[string]string
-			if json.Unmarshal([]byte(strings.TrimSpace(stderr[i+8:])), &vars) == nil {
-				n.rt.mu.Lock()
-				n.rt.node.Vars = vars
-				n.rt.mu.Unlock()
-			}
-		}
-	})
+	return n.rt.execute(ctx, "node", args)
 }
 
-type pythonRepl struct{ rt *runtimeManager }
+type pythonRepl struct{ rt *RuntimeManager }
 
 func (pythonRepl) Name() string { return "python_repl_exec" }
 func (pythonRepl) Description() string {
-	return "Execute Python in a lightweight persistent REPL. Variables set through vars persist as strings across calls. Use for data processing, document helpers, calculations, and scripts."
+	return "Execute Python in a session-local REPL. Variables, imports and vars persist until reset, inactivity, permission changes or process exit. Use print for output."
 }
-func (pythonRepl) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"code":{"type":"string"},"vars":{"type":"object","additionalProperties":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["code"]}`)
-}
-func (pythonRepl) ReadOnly() bool { return false }
+func (pythonRepl) Schema() json.RawMessage { return replSchema() }
+func (pythonRepl) ReadOnly() bool          { return false }
 func (pyt pythonRepl) Execute(ctx context.Context, args json.RawMessage) (string, error) {
-	var p struct {
-		Code           string            `json:"code"`
-		Vars           map[string]string `json:"vars"`
-		TimeoutSeconds int               `json:"timeout_seconds"`
-	}
-	if err := json.Unmarshal(args, &p); err != nil {
-		return "", err
-	}
-	pyt.rt.mu.Lock()
-	if pyt.rt.python == nil {
-		pyt.rt.python = &replState{Vars: map[string]string{}}
-	}
-	for k, v := range p.Vars {
-		pyt.rt.python.Vars[k] = v
-	}
-	envJSON, _ := json.Marshal(pyt.rt.python.Vars)
-	pyt.rt.mu.Unlock()
-	script := "import json, sys\nvars = json.loads(" + strconv.Quote(string(envJSON)) + ")\n" + p.Code + "\nprint('__VARS__'+json.dumps(vars), file=sys.stderr)"
-	return runInterpreter(ctx, pyt.rt.workDir, pythonExe(), []string{"-c", script}, p.TimeoutSeconds, func(stderr string) {
-		if i := strings.LastIndex(stderr, "__VARS__"); i >= 0 {
-			var vars map[string]string
-			if json.Unmarshal([]byte(strings.TrimSpace(stderr[i+8:])), &vars) == nil {
-				pyt.rt.mu.Lock()
-				pyt.rt.python.Vars = vars
-				pyt.rt.mu.Unlock()
-			}
-		}
-	})
-}
-
-func runInterpreter(ctx context.Context, dir, exe string, args []string, timeoutSec int, capture func(stderr string)) (string, error) {
-	timeout := time.Duration(timeoutSec) * time.Second
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, exe, args...)
-	proc.HideWindow(cmd)
-	cmd.Dir = dir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	errText := decodeOutput(stderr.Bytes())
-	if capture != nil {
-		capture(errText)
-	}
-	cleanErr := strings.TrimSpace(stripVarsMarker(errText))
-	out := strings.TrimSpace(decodeOutput(stdout.Bytes()))
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return out, fmt.Errorf("%s timed out after %s", exe, timeout)
-	}
-	if err != nil {
-		if cleanErr != "" {
-			return out, fmt.Errorf("%s failed: %s", exe, cleanErr)
-		}
-		return out, err
-	}
-	if cleanErr != "" {
-		return out + "\nstderr:\n" + cleanErr, nil
-	}
-	if out == "" {
-		return "Execution completed with no output.", nil
-	}
-	return out, nil
-}
-
-func stripVarsMarker(s string) string {
-	if i := strings.LastIndex(s, "__VARS__"); i >= 0 {
-		return strings.TrimSpace(s[:i])
-	}
-	return s
+	return pyt.rt.execute(ctx, "python", args)
 }
 
 func pythonExe() string {
@@ -1759,16 +1771,17 @@ type documentExtract struct{ workDir string }
 
 func (documentExtract) Name() string { return "document_extract" }
 func (documentExtract) Description() string {
-	return "Extract text from text/markdown/json/csv files and best-effort text from PDF/DOCX/XLSX/PPTX using available local runtimes. For complex editing use python_repl_exec with document libraries."
+	return "Extract text from plain text, Markdown, JSON, or CSV, and best-effort text from PDF, DOCX, XLSX, or PPTX. Read-only; does not edit the document."
 }
 func (documentExtract) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1024,"maximum":10485760}},"required":["path"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"max_bytes":{"type":"integer","minimum":1024,"maximum":10485760,"description":"Default 1 MiB. Plain-text pages are capped at 4 MiB."},"offset_bytes":{"type":"integer","minimum":0,"description":"Plain UTF-8 text only: zero-based source byte offset from the preceding page, before newline normalization."}},"required":["path"]}`)
 }
 func (documentExtract) ReadOnly() bool { return true }
-func (d documentExtract) Execute(_ context.Context, args json.RawMessage) (string, error) {
+func (d documentExtract) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	var p struct {
-		Path     string `json:"path"`
-		MaxBytes int64  `json:"max_bytes"`
+		Path        string `json:"path"`
+		MaxBytes    int64  `json:"max_bytes"`
+		OffsetBytes int64  `json:"offset_bytes"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
@@ -1780,7 +1793,15 @@ func (d documentExtract) Execute(_ context.Context, args json.RawMessage) (strin
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".txt", ".md", ".json", ".csv", ".tsv", ".xml", ".html", ".log", ".go", ".ts", ".tsx", ".js", ".py":
-		return extractTextFile(path, p.MaxBytes)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return extractTextFile(path, p.MaxBytes, p.OffsetBytes)
+	}
+	if p.OffsetBytes != 0 {
+		return "", errors.New("offset_bytes is only supported for plain UTF-8 text")
+	}
+	switch ext {
 	case ".pdf":
 		return runDocPython(path, "pdf")
 	case ".docx":
@@ -1790,19 +1811,55 @@ func (d documentExtract) Execute(_ context.Context, args json.RawMessage) (strin
 	case ".pptx":
 		return documentextract.Extract(path, p.MaxBytes)
 	default:
-		return "", fmt.Errorf("unsupported extension %q; use python_repl_exec for custom extraction", ext)
+		return "", fmt.Errorf("unsupported extension %q for document_extract", ext)
 	}
 }
 
-func extractTextFile(path string, maxBytes int64) (string, error) {
-	b, err := os.ReadFile(path)
+const plainTextPageLimit = 4 << 20
+
+func extractTextFile(path string, maxBytes, offset int64) (string, error) {
+	if offset < 0 || maxBytes <= 0 {
+		return "", errors.New("offset_bytes must be nonnegative and max_bytes positive")
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
-	if int64(len(b)) > maxBytes {
-		b = b[:maxBytes]
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
 	}
-	return decodeOutput(b), nil
+	if !info.Mode().IsRegular() || offset > info.Size() {
+		return "", errors.New("expected a regular text file and offset_bytes at or before EOF")
+	}
+	limit := min(maxBytes, plainTextPageLimit)
+	b, err := io.ReadAll(io.NewSectionReader(f, offset, limit+1))
+	if err != nil {
+		return "", err
+	}
+	more := int64(len(b)) > limit
+	if more {
+		if b[limit-1] == '\r' && b[limit] == '\n' {
+			limit--
+		}
+		b = completeTextPrefix(b[:limit])
+		if len(b) == 0 {
+			return "", errors.New("max_bytes is too small for the next character or newline")
+		}
+	}
+	out := decodeOutput(b)
+	isUTF8 := utf8.Valid(b) && strings.IndexByte(out, 0) < 0
+	if offset > 0 && !isUTF8 {
+		return "", errors.New("offset_bytes must start on a UTF-8 character; use read_file with line offsets for other encodings")
+	}
+	if !more {
+		return out, nil
+	}
+	if !isUTF8 {
+		return out + "\n[document_extract truncated; use read_file with line offset and limit for non-UTF-8 text]", nil
+	}
+	return out + fmt.Sprintf("\n[document_extract truncated; pass offset_bytes=%d to continue in the same UTF-8 file]", offset+int64(len(b))), nil
 }
 
 func runDocPython(path, kind string) (string, error) {
@@ -1848,11 +1905,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 func documentHint(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".docx":
-		return "Word DOCX: document_extract can read XML text; use python_repl_exec for structured editing."
+		return "Word DOCX: document_extract can read document text."
 	case ".pptx":
-		return "PowerPoint PPTX: document_extract can read slide XML text; use python_repl_exec for structured editing."
+		return "PowerPoint PPTX: document_extract can read slide text."
 	case ".xlsx":
-		return "Excel XLSX: document_extract can read worksheet XML; use python_repl_exec for formulas/tables."
+		return "Excel XLSX: document_extract can read worksheet text."
 	case ".pdf":
 		return "PDF: document_extract tries PyPDF2 when installed."
 	default:

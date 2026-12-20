@@ -55,7 +55,7 @@ func (t browserTool) Description() string {
 	case "stop":
 		return "Cancel this conversation's browser task without affecting other conversations."
 	default:
-		return "Return this conversation's browser task state and consent receipts, without page text or screenshots."
+		return "Return this conversation's browser task state, tab IDs and number of consent receipts, without URLs, actions, input, page text or screenshots."
 	}
 }
 func (t browserTool) Schema() json.RawMessage {
@@ -88,21 +88,28 @@ type browserTaskInput struct {
 	URL          string `json:"url"`
 }
 
+// Keep the parent model's status separate from human approval receipts:
+// reasons can include full URLs, form values and the chosen model endpoint.
+func browserTaskStatus(st BrowserState) string {
+	ids := make([]string, 0, len(st.Tabs))
+	for _, tab := range st.Tabs {
+		ids = append(ids, tab.ID)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"taskState": st.TaskState, "taskId": st.TaskID, "busy": st.Busy,
+		"consentCount": len(st.Consents), "tabIds": ids,
+		"activeTabId": st.ActiveTabID, "controlledTabId": st.ControlledTabID,
+	})
+	return string(body)
+}
+
 func (t browserTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	s, err := t.app.browserOwner(t.owner)
 	if err != nil {
 		return "", err
 	}
 	if t.op == "status" {
-		// State contains tab URLs for the human UI; the parent tool receives only
-		// task accounting so it cannot inspect an unapproved conversation page.
-		st := s.state(t.owner)
-		ids := make([]string, 0, len(st.Tabs))
-		for _, tab := range st.Tabs {
-			ids = append(ids, tab.ID)
-		}
-		body, _ := json.Marshal(map[string]any{"taskState": st.TaskState, "taskId": st.TaskID, "busy": st.Busy, "consents": st.Consents, "tabIds": ids, "activeTabId": st.ActiveTabID, "controlledTabId": st.ControlledTabID})
-		return string(body), nil
+		return browserTaskStatus(s.state(t.owner)), nil
 	}
 	if t.op == "stop" {
 		turn, _ := agent.ParentTurn(ctx)
@@ -235,6 +242,32 @@ func (a *App) browserProvider(ctx context.Context, owner string) (provider.Provi
 	return prov, identity, err
 }
 
+// Native feedback is optional; headless backends do not impersonate a cursor.
+type browserPointerHost interface {
+	ShowControl(tabID, taskID string, active bool)
+}
+
+func (s *browserService) movePointer(t *browserTask, from string) {
+	pointer, ok := s.host.(browserPointerHost)
+	if !ok {
+		return
+	}
+	if from != "" {
+		pointer.ShowControl(from, t.id, false)
+	}
+	if t.ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	tab := t.tab
+	s.mu.Unlock()
+	pointer.ShowControl(tab, t.id, true)
+	// Cancellation can interleave with a post to the native UI thread.
+	if t.ctx.Err() != nil {
+		pointer.ShowControl(tab, t.id, false)
+	}
+}
+
 func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, model string, autoCreate ...bool) (*browserTask, func(error), error) {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
@@ -291,39 +324,68 @@ func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, mo
 		})
 	}
 	if b.stopped || b.actions >= browserMaxActions || !time.Now().Before(b.deadline) || b.seen["parent:"+callID] {
+		err := errBrowserStopped
+		switch {
+		case b.stopped: // Keep the original failure in the preceding receipt.
+		case b.actions >= browserMaxActions:
+			err = fmt.Errorf("browser action limit (%d) reached: %w", browserMaxActions, err)
+		case !time.Now().Before(b.deadline):
+			err = fmt.Errorf("browser time budget exhausted: %w", err)
+		default:
+			err = fmt.Errorf("duplicate browser task ID: %w", err)
+		}
 		s.mu.Unlock()
-		return nil, nil, errBrowserStopped
+		return nil, nil, err
 	}
 	b.seen["parent:"+callID] = true
 	if create {
 		tabID = browserID()
-		s.tabs[tabID] = &browserTab{Tab: browserhost.Tab{ID: tabID, URL: "about:blank", Zoom: 1}, owner: owner}
+		tab = &browserTab{Tab: browserhost.Tab{ID: tabID, URL: "about:blank", Zoom: 1}, owner: owner}
+		s.tabs[tabID] = tab
 		o.tabs = append(o.tabs, tabID)
 		o.active = tabID
+	} else if !o.background && !o.viewport.Visible && s.shownOwner != owner {
+		// The first reveal should show the controlled page. Once the user
+		// is watching, selection and subsequent agent actions stay separate.
+		o.active = tabID
 	}
-	needsHost := create || !s.tabs[tabID].created
-	initialURL := ""
-	if needsHost {
-		initialURL = s.tabs[tabID].URL
-	}
+	// A restored page is still user data. Do not replace it with an
+	// about:blank navigation while origin consent or the probe is pending.
+	needsHost := !tab.created
+	restore := needsHost && tab.URL != "about:blank"
+	taskID := browserID()
 	taskBase, expire := context.WithCancelCause(ctx)
-	taskCtx := browserActiveContext{taskBase}
+	taskCtx := browserActiveContext{browserhost.WithTaskID(taskBase, taskID)}
 	cancel := func() { expire(context.Canceled) }
 	stopParent := context.AfterFunc(lifetime, cancel)
-	t := &browserTask{id: browserID(), owner: owner, tab: tabID, profile: o.profile, turn: turn, session: session, model: model, ctx: taskCtx, cancel: cancel, expire: expire, budget: b, origins: map[string]bool{}}
-	t.visited = map[string]bool{tabID: true}
+	t := &browserTask{id: taskID, owner: owner, tab: tabID, profile: o.profile, turn: turn, session: session, model: model, ctx: taskCtx, cancel: cancel, expire: expire, budget: b, origins: map[string]bool{}}
+	t.visited = make(map[string]bool)
+	if restore {
+		t.initialURL = tab.URL
+		tab.manualOpen = true
+	} else {
+		t.visited[tabID] = true
+	}
 	t.timer = time.AfterFunc(time.Until(b.deadline), func() { s.expireTask(t) })
 	stopClock := context.AfterFunc(taskCtx, func() {
 		s.mu.Lock()
 		t.timer.Stop()
 		s.mu.Unlock()
 	})
-	t.initialURL = initialURL
 	o.task = t
 	o.taskState = "running"
 	o.err = ""
+	o.staleTabID = ""
+	for _, other := range s.owners {
+		if other.profile == o.profile {
+			other.clearApproval = nil
+		}
+	}
 	s.leases[o.profile] = t
 	s.mu.Unlock()
+	if restore {
+		s.saveMetadata(owner)
+	}
 	// A failed task seals this turn, not the tab or future parent turns.
 	end := func(taskErr error) {
 		stopParent()
@@ -335,6 +397,7 @@ func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, mo
 			b.stopped = true
 		}
 		t.pending = nil
+		t.popup = nil
 		if s.leases[t.profile] == t {
 			delete(s.leases, t.profile)
 		}
@@ -342,10 +405,15 @@ func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, mo
 			current.taskState = "succeeded"
 			if taskErr != nil {
 				current.taskState = "failed"
-				if errors.Is(taskErr, context.Canceled) {
+				switch {
+				case t.failure == nil && browserCancellationOnly(taskErr):
+					// Stopping or taking over a task does not break its page.
 					current.taskState = "cancelled"
+				case errors.Is(taskErr, browserhost.ErrStaleObservation) && t.failure == nil && current.err == "" && t.stopState == "":
+					current.staleTabID = t.tab
+				default:
+					current.err = boundedComputerText(taskErr.Error(), 2048)
 				}
-				current.err = boundedComputerText(taskErr.Error(), 2048)
 			}
 			if t.stopState != "" {
 				current.taskState = t.stopState
@@ -354,9 +422,11 @@ func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, mo
 		s.mu.Unlock()
 		s.notify(owner)
 	}
-	if needsHost {
+	if needsHost && !restore {
 		if err := s.host.Create(taskCtx, filepath.Join(s.root, o.profile), tabID, "about:blank"); err != nil {
-			s.removeTab(tabID)
+			if create {
+				s.removeTab(tabID)
+			}
 			end(err)
 			return nil, nil, err
 		}
@@ -370,7 +440,35 @@ func (s *browserService) beginTask(ctx context.Context, owner, callID, tabID, mo
 		}
 		s.mu.Unlock()
 	}
+	if !restore {
+		s.movePointer(t, "")
+	}
+	if pointer, ok := s.host.(browserPointerHost); ok {
+		context.AfterFunc(taskCtx, func() {
+			s.mu.Lock()
+			visited := make([]string, 0, len(t.visited))
+			for id := range t.visited {
+				visited = append(visited, id)
+			}
+			s.mu.Unlock()
+			for _, id := range visited {
+				pointer.ShowControl(id, t.id, false)
+			}
+		})
+	}
+	s.notify(owner)
 	return t, end, nil
+}
+
+// Unlike errors.Is, do not hide a simultaneous transfer or navigation
+// failure joined to the cancellation error during task cleanup.
+func browserCancellationOnly(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == context.Canceled {
+			return true
+		}
+	}
+	return false
 }
 
 // Approval changes the active deadline; parent deadlines and cancellation still apply.
@@ -427,7 +525,8 @@ func (s *browserService) exposeOrigin(t *browserTask, address string) error {
 	if approved {
 		return nil
 	}
-	if err := s.consent(t, origin, "Allow this task to verify structured-tool support using synthetic data, read page text and DOM from "+address+" and send it to "+t.model+"? This does not authorize form submission, payments, deletion, publication, login, or sending messages."); err != nil {
+	if err := s.consent(t, BrowserApproval{Kind: "expose", URL: address, Recipient: t.model, Origin: origin,
+		Reason: "Allow this task to verify structured-tool support using synthetic data, read page text and DOM from " + address + " and send it to " + t.model + "? This does not authorize form submission, payments, deletion, publication, login, or sending messages."}); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -492,11 +591,25 @@ func (s *browserService) current(t *browserTask, o browserObserved) error {
 	return nil
 }
 func (s *browserService) observeFresh(t *browserTask) (browserObserved, error) {
-	deadline := time.Now().Add(browserNativeTimeout)
+	return s.observeWithin(t, browserNativeTimeout)
+}
+
+func (s *browserService) observeWithin(t *browserTask, window time.Duration) (browserObserved, error) {
+	deadline := time.Now().Add(window)
+	extended := false
 	for {
 		o, err := s.observe(t)
-		if !errors.Is(err, browserhost.ErrStaleObservation) || time.Now().After(deadline) {
+		if !errors.Is(err, browserhost.ErrStaleObservation) {
 			return o, err
+		}
+		// WebView2 can still be loading after Navigate returns. Spend at
+		// most one shared retry on a new snapshot, never on the action.
+		if !time.Now().Before(deadline) {
+			if extended || !s.replanStale(t, "", err) {
+				return browserObserved{}, err
+			}
+			extended = true
+			deadline = time.Now().Add(window)
 		}
 		select {
 		case <-t.ctx.Done():
@@ -506,9 +619,32 @@ func (s *browserService) observeFresh(t *browserTask) (browserObserved, error) {
 	}
 }
 
-// observeReady waits for the panel to restore only when the page itself needs
-// a screenshot; whether the model accepts images is no longer negotiated.
+// Wait only for a previously visible page hidden by an approval. Do not
+// hold ioMu here: the frontend needs it to restore the native child.
+func (s *browserService) awaitPanel(t *browserTask) error {
+	s.mu.Lock()
+	restored := t.restored
+	s.mu.Unlock()
+	if restored != nil {
+		select {
+		case <-t.ctx.Done():
+			return t.ctx.Err()
+		case <-restored:
+		case <-time.After(350 * time.Millisecond):
+			s.mu.Lock()
+			if t.restored == restored {
+				t.restored = nil
+			}
+			s.mu.Unlock()
+		}
+	}
+	return t.ctx.Err()
+}
+
 func (s *browserService) observeReady(t *browserTask, _ bool) (browserObserved, error) {
+	if err := s.awaitPanel(t); err != nil {
+		return browserObserved{}, err
+	}
 	o, err := s.observeFresh(t)
 	if err != nil || !browserNeedsVision(o.Observation) || len(o.Screenshot) != 0 || o.ScreenshotBlocked != "" {
 		return o, err
@@ -799,6 +935,28 @@ func browserAction(raw string, o browserObserved, vision bool) (browserhost.Acti
 	}
 	return a, nil
 }
+
+// Label the exact observed target without echoing its current input value.
+// The element ID and full action remain available for inspection.
+func browserActionApproval(o browserObserved, a browserhost.Action) BrowserApproval {
+	payload, _ := json.Marshal(a)
+	_, origin, _ := browserURL(o.URL)
+	info := BrowserApproval{Kind: "action", Origin: origin, URL: o.URL, Action: &a,
+		Reason: "Approve exactly one browser interaction on " + o.URL + " using this current observation: " + string(payload) + ". A click/type/select may submit data or trigger an irreversible operation. Deny and take over if its effect is unclear."}
+	for _, e := range o.Elements {
+		if e.ID == "" || browserSensitive(e) {
+			continue
+		}
+		if e.ID == a.ElementID {
+			info.Target = e.Name
+		}
+		if e.ID == a.ToElementID {
+			info.ToTarget = e.Name
+		}
+	}
+	return info
+}
+
 func (s *browserService) execute(t *browserTask, callID string, o browserObserved, a browserhost.Action) (retErr error) {
 	if err := s.current(t, o); err != nil {
 		return err
@@ -822,13 +980,14 @@ func (s *browserService) execute(t *browserTask, callID string, o browserObserve
 		}
 	}
 	if a.Kind != "wait" && a.Kind != "scroll" && a.Kind != "hover" && a.Kind != "waitfor" {
-		payload, _ := json.Marshal(a)
-		_, origin, _ := browserURL(o.URL)
 		// Gate every potentially consequential interaction. Page labels and
 		// model-written risk classifications cannot relax this approval boundary.
-		if err := s.consent(t, origin, "Approve exactly one browser interaction on "+o.URL+" using this current observation: "+string(payload)+". A click/type/select may submit data or trigger an irreversible operation. Deny and take over if its effect is unclear."); err != nil {
+		if err := s.consent(t, browserActionApproval(o, a)); err != nil {
 			return err
 		}
+	}
+	if err := s.awaitPanel(t); err != nil {
+		return err
 	}
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
@@ -841,9 +1000,13 @@ func (s *browserService) execute(t *browserTask, callID string, o browserObserve
 		s.mu.Unlock()
 		return browserhost.ErrStaleObservation
 	}
-	if t.budget.actions >= browserMaxActions || callID == "" || t.budget.seen["action:"+callID] {
+	if t.budget.actions >= browserMaxActions {
 		s.mu.Unlock()
-		return errBrowserStopped
+		return fmt.Errorf("browser action limit (%d) reached: %w", browserMaxActions, errBrowserStopped)
+	}
+	if callID == "" || t.budget.seen["action:"+callID] {
+		s.mu.Unlock()
+		return fmt.Errorf("missing or duplicate browser action ID: %w", errBrowserStopped)
 	}
 	t.budget.seen["action:"+callID] = true
 	t.budget.actions++
@@ -855,9 +1018,11 @@ func (s *browserService) execute(t *browserTask, callID string, o browserObserve
 	defer cancel()
 	if a.Kind == "tab" {
 		s.mu.Lock()
+		from := t.tab
 		t.tab = a.TabID
 		t.visited[a.TabID] = true
 		s.mu.Unlock()
+		s.movePointer(t, from)
 		s.notify(t.owner)
 		return nil
 	}
@@ -882,7 +1047,8 @@ func (s *browserService) execute(t *browserTask, callID string, o browserObserve
 }
 
 func (s *browserService) navigateInitial(t *browserTask, address string) (retErr error) {
-	if err := s.consent(t, "", "Open exactly this URL in the owned browser tab: "+address+"? Navigating to a URL may trigger a server-side operation."); err != nil {
+	if err := s.consent(t, BrowserApproval{Kind: "navigate", URL: address,
+		Reason: "Open exactly this URL in the owned browser tab: " + address + "? Navigating to a URL may trigger a server-side operation."}); err != nil {
 		return err
 	}
 	s.ioMu.Lock()
@@ -894,45 +1060,67 @@ func (s *browserService) navigateInitial(t *browserTask, address string) (retErr
 	}
 	if t.budget.actions >= browserMaxActions {
 		s.mu.Unlock()
-		return errBrowserStopped
+		return fmt.Errorf("browser action limit (%d) reached: %w", browserMaxActions, errBrowserStopped)
+	}
+	tab := s.tabs[t.tab]
+	var saved *browserTab
+	if !tab.created {
+		_, origin, err := browserURL(address)
+		if err != nil || !t.origins[origin] || tab.owner != t.owner || tab.URL != t.initialURL {
+			s.mu.Unlock()
+			return browserhost.ErrNavigationDenied
+		}
+		snapshot := *tab
+		saved = &snapshot
+		tab.restoring = &saved.Tab
 	}
 	t.budget.actions++
-	s.tabs[t.tab].epoch++
+	tab.epoch++
 	receipt := s.startExecutionLocked(t, "", "", browserhost.Action{Kind: "navigate", URL: address})
 	s.mu.Unlock()
 	defer func() { s.finishExecution(t, receipt, retErr) }()
 	ctx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	defer cancel()
-	if err := s.host.Navigate(ctx, t.tab, address); err != nil {
+	if saved != nil {
+		// Create dispatches the approved navigation itself, just as for a popup.
+		// Never wake the saved URL first when the user approved another one.
+		err := s.host.Create(ctx, filepath.Join(s.root, t.profile), t.tab, address)
+		s.mu.Lock()
+		if err == nil {
+			err = s.checkTaskLocked(t)
+		}
+		if s.tabs[t.tab] != tab {
+			// closeOwner owns native teardown after ioMu is released.
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			return errBrowserOwner
+		}
+		if err != nil {
+			*tab = *saved
+			tab.failedCreate = t.id
+			s.mu.Unlock()
+			// The host may have installed its controller before Navigate failed.
+			cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			defer stop()
+			if closeErr := s.host.Close(cleanup, t.tab); closeErr != nil {
+				return errors.Join(err, closeErr)
+			}
+			return err
+		}
+		tab.restoring = nil
+		tab.created = true
+		tab.manualOpen = false
+		t.visited[t.tab] = true
+		s.mu.Unlock()
+		s.movePointer(t, "")
+		s.saveMetadata(t.owner)
+		s.notify(t.owner)
+	} else if err := s.host.Navigate(ctx, t.tab, address); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		raw, err := s.host.Command(ctx, t.tab, "state", "")
-		if err != nil {
-			return err
-		}
-		var tab browserhost.Tab
-		if err = json.Unmarshal([]byte(raw), &tab); err != nil {
-			return err
-		}
-		if tab.Error != "" {
-			return errors.New("browser navigation failed")
-		}
-		_, origin, urlErr := browserURL(tab.URL)
-		s.mu.Lock()
-		approved := t.origins[origin]
-		s.mu.Unlock()
-		if tab.ID == t.tab && urlErr == nil && approved && !tab.Loading && (tab.URL != "about:blank" || address == "about:blank") {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	return s.waitNavigationLocked(ctx, t, address)
 }
 
 // The host retains acknowledged messages, never rebuilding a webpage prefix
@@ -1073,15 +1261,15 @@ func (s *browserService) run(ctx context.Context, owner, callID string, input br
 			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			s.ioMu.Lock()
 			for id := range t.visited {
-				_, _ = s.host.Command(cleanup, id, "download-cancel-pending", "")
-				_, _ = s.host.Command(cleanup, id, "upload-cancel-pending", "")
+				_, _ = s.host.Command(cleanup, id, "download-cancel-pending", t.id)
+				_, _ = s.host.Command(cleanup, id, "upload-cancel-pending", t.id)
 			}
 			s.ioMu.Unlock()
 			cancel()
 		}
 		end(retErr)
-		if retErr != nil {
-			retErr = errors.Join(retErr, errBrowserStopped)
+		if retErr != nil && !errors.Is(retErr, errBrowserStopped) {
+			retErr = fmt.Errorf("%w; %w", retErr, errBrowserStopped)
 		}
 	}()
 	if input.URL == "" && t.initialURL != "" && t.initialURL != "about:blank" {
@@ -1168,13 +1356,16 @@ func (s *browserService) run(ctx context.Context, owner, callID string, input br
 		switch call.Name {
 		case "browser_action":
 			if used >= browserMaxActions {
-				return "", errBrowserStopped
+				return "", fmt.Errorf("browser action limit (%d) reached: %w", browserMaxActions, errBrowserStopped)
 			}
 			action, err := browserAction(call.Arguments, o, vision)
 			if err != nil {
-				if errors.Is(err, browserhost.ErrStaleObservation) {
+				if s.replanStale(t, call.ID, err) {
 					history.toolResult(call, browserStaleReceipt)
 					continue
+				}
+				if errors.Is(err, browserhost.ErrStaleObservation) {
+					return "", err
 				}
 				// A malformed action never reaches the page. Return the rejection to
 				// the model instead of failing the whole task, but stop after a few
@@ -1220,30 +1411,53 @@ func (s *browserService) run(ctx context.Context, owner, callID string, input br
 			if err != nil {
 				return "", err
 			}
-			fresh, err := s.observeReady(t, vision)
-			if err != nil {
-				return "", err
-			}
-			if fresh.Generation == o.Generation && fresh.DocumentID == o.DocumentID {
-				return "", browserhost.ErrStaleObservation
-			}
-			if err = s.exposeOrigin(t, fresh.URL); err != nil {
-				return "", err
-			}
 			history.toolResult(call, fmt.Sprintf("Completion proposal received; success is NOT confirmed. Independent fresh-evidence verification is required. Host-confirmed completed downloads: %d.", completed))
-			msg, err := s.observationForModel(t, fresh, prov, &vision, history)
-			if err != nil {
-				return "", err
-			}
-			verify, err := s.verificationMessages(t, input, msg, completed)
-			if err != nil {
-				return "", err
-			}
-			if err := history.verify(t.ctx, prov, verify); err != nil {
-				return "", err
-			}
-			if err = s.current(t, fresh); err != nil {
-				return "", err
+			// One shared retry for a stale observation or an otherwise valid
+			// positive verdict with extra keys. Never restart the action loop.
+			repairFormat := false
+			for attempt := 0; ; attempt++ {
+				fresh, err := s.observeReady(t, vision)
+				if err != nil {
+					return "", err
+				}
+				if fresh.Generation == o.Generation && fresh.DocumentID == o.DocumentID {
+					return "", browserhost.ErrStaleObservation
+				}
+				if err = s.exposeOrigin(t, fresh.URL); err != nil {
+					return "", err
+				}
+				msg, err := s.observationForModel(t, fresh, prov, &vision, history)
+				if err == nil {
+					verify, err := s.verificationMessages(t, input, msg, completed)
+					if err != nil {
+						return "", err
+					}
+					if repairFormat {
+						verify[0].Content += " Discard the previous invalid output. Verify the new evidence independently. Output only the required satisfied and reason fields; no other fields."
+					}
+					if rejected := history.verify(t.ctx, prov, verify); rejected != nil {
+						var verdict *browserVerificationError
+						if attempt != 0 || !errors.As(rejected, &verdict) || verdict.Kind != "unknown_field" {
+							return "", rejected
+						}
+						if err := s.current(t, fresh); err != nil {
+							return "", err
+						}
+						repairFormat = true
+						o = fresh
+						continue
+					}
+				}
+				if err == nil {
+					err = s.current(t, fresh)
+				}
+				if err == nil {
+					break
+				}
+				if attempt != 0 || !s.replanStale(t, "", err) {
+					return "", err
+				}
+				o = fresh
 			}
 			if _, err = s.awaitTaskDownloads(t); err != nil {
 				return "", err
@@ -1286,7 +1500,8 @@ func (s *browserService) observationForModel(t *browserTask, o browserObserved, 
 	}
 	if len(m.Images) > 0 {
 		_, origin, _ := browserURL(o.URL)
-		if err = s.consent(t, origin, "Send exactly this current browser screenshot of "+o.URL+" to "+t.model+" for visual inspection? The image may contain private information."); err != nil {
+		if err = s.consent(t, BrowserApproval{Kind: "screenshot", URL: o.URL, Recipient: t.model, Origin: origin,
+			Reason: "Send exactly this current browser screenshot of " + o.URL + " to " + t.model + " for visual inspection? The image may contain private information."}); err != nil {
 			return provider.Message{}, err
 		}
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/billing"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
 )
 
 const OfficialDeepSeekFlashModel = "deepseek-flash"
@@ -246,7 +247,15 @@ func migrateDeepSeekV41File(path string, inherited *Config) error {
 	}
 	backup := path + ".pre-v41.bak"
 	if backupInfo, backupErr := os.Stat(backup); os.IsNotExist(backupErr) {
-		if err = writeDeepSeekV41File(backup, raw, info.Mode().Perm()); err != nil {
+		missing := func() error {
+			if _, err := os.Lstat(backup); os.IsNotExist(err) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			return fmt.Errorf("model settings backup already exists")
+		}
+		if err = writeDeepSeekV41File(backup, raw, info.Mode().Perm(), missing); err != nil {
 			return fmt.Errorf("backup model settings: %w", err)
 		}
 	} else if backupErr != nil {
@@ -254,19 +263,24 @@ func migrateDeepSeekV41File(path string, inherited *Config) error {
 	} else if !backupInfo.Mode().IsRegular() {
 		return fmt.Errorf("model settings backup is not a regular file")
 	}
-	latest, err := os.ReadFile(path)
-	if err != nil {
-		return err
+	// New workspace tabs may be reading the same config. Check for a
+	// concurrent edit again after every Windows sharing delay.
+	unchanged := func() error {
+		latest, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(latest, raw) {
+			return fmt.Errorf("model settings changed during migration: %s", path)
+		}
+		return nil
 	}
-	if !bytes.Equal(latest, raw) {
-		return fmt.Errorf("model settings changed during migration: %s", path)
-	}
-	return writeDeepSeekV41File(path, out.Bytes(), info.Mode().Perm())
+	return writeDeepSeekV41File(path, out.Bytes(), info.Mode().Perm(), unchanged)
 }
 
 // Unlike the legacy writer's copy fallback, a failed replacement here must
 // leave the source intact. Startup can then report and retry the migration.
-func writeDeepSeekV41File(path string, body []byte, mode fs.FileMode) error {
+func writeDeepSeekV41File(path string, body []byte, mode fs.FileMode, validate func() error) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".deepseek-v41-*.tmp")
 	if err != nil {
 		return err
@@ -287,5 +301,5 @@ func writeDeepSeekV41File(path string, body []byte, mode fs.FileMode) error {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return fileutil.RenameReplaceChecked(tmp.Name(), path, validate)
 }

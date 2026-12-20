@@ -30,6 +30,7 @@ const path = require('node:path');
           fixture.calls.push(structuredClone(command));
           if (command.op === 'upload-approve') await new Promise(resolve => setTimeout(resolve, 300));
           if (command.op === 'approve') fixture.state.approval = undefined;
+          if (command.op === 'clear') fixture.state.approval = { kind:'clear', id:'clear-once', origin:'shared profile', reason:'fixture only' };
           if (command.op === 'new' && fixture.state.tabs.length === 0) {
             fixture.state.tabs = [{ id: 'fixture-tab', title: 'Fixture page', url: 'about:blank', loading: false, canGoBack: false, canGoForward: false, zoom: 1 }];
             fixture.state.activeTabId = 'fixture-tab';
@@ -108,7 +109,10 @@ const path = require('node:path');
       await page.locator('.browser-panel [aria-label="Clear browser data"]').click();
       await page.getByRole('alertdialog').waitFor();
       await page.waitForFunction(() => window.__browserFixture.viewports.at(-1)?.visible === false);
+      qa.check(report, await page.getByRole('alertdialog').getByText(/conversations sharing/).count() === 1, 'Clear warns about other conversations sharing the profile', { style });
       await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click();
+      await page.waitForFunction(() => !window.__browserFixture.state.approval);
+      qa.check(report, await page.evaluate(() => window.__browserFixture.calls.filter(c => c.op === 'clear').length === 1 && window.__browserFixture.calls.some(c => c.op === 'approve' && c.approvalId === 'clear-once' && c.allow === false)), 'Single backend confirmation can be dismissed without a second prompt', { style });
       await context.close();
     }
     const narrow = await qa.appPage(browser, report, { url, style: 'modern', width: 1024, browserAvailable: true });
@@ -201,7 +205,7 @@ const path = require('node:path');
       const { page, context } = await qa.appPage(browser, report, { url, style, width: 1366, browserAvailable: true });
       await page.evaluate(taskState => {
         const fixture = window.__browserFixture = {
-          state: { supported: true, tabs: [{ id: 'leased-tab', title: 'Active task', url: 'about:blank', loading: false, canGoBack: false, canGoForward: false, zoom: 1 }], activeTabId: 'leased-tab', busy: true, taskState, downloads: [], uploads: [] },
+          state: { supported: true, tabs: [{ id: 'leased-tab', title: 'Active task', url: 'about:blank', loading: false, canGoBack: false, canGoForward: false, zoom: 1 }], activeTabId: 'leased-tab', busy: true, taskId: 'live-task-' + taskState, taskState, downloads: [], uploads: [] },
           calls: [], viewports: [],
         };
         if (taskState === 'awaiting_approval') fixture.state.approval = { id: 'synthetic-consent', origin: 'http://localhost:3272', reason: 'Synthetic fixture, no website content.' };
@@ -224,6 +228,72 @@ const path = require('node:path');
       }
       report.cases.push({ style, taskState });
       await qa.screenshot(page, report, output, `${style}-task-${taskState}.png`);
+      const action = taskState === 'running' ? 'cancelTask' : 'takeover';
+      const control = page.locator('.browser-panel').getByRole('button', { name: action === 'cancelTask' ? 'Stop task' : 'Take over', exact: true });
+      await control.click({timeout: 3500});
+      const call = await page.evaluate(() => window.__browserFixture.calls.at(-1));
+      qa.check(report, call?.op === action && call?.taskId === 'live-task-' + taskState, 'Control targets exactly the task shown', { style, action, call });
+      await context.close();
+    }
+
+    for (const style of ['modern','classic']) {
+      const {page,context}=await qa.appPage(browser,report,{url,style,width:1366,browserAvailable:true,beforeMount: function failPresentation(mock) {
+        const f=window.__surface={fail:true,displays:0,operations:[],reads:0};
+        const state=f.state={supported:true,activeTabId:'restored',tabs:[{id:'restored',title:'Existing',url:'https://example.test/view',zoom:1}],pageReady:true,busy:false,uploads:[],downloads:[]};
+        mock.GetBrowserState=async()=>{f.reads++;return structuredClone(state);};
+        mock.BrowserCommand=async(_owner,cmd)=>{f.operations.push(cmd.op);f.last=cmd;return structuredClone(state);};
+        mock.SetBrowserViewport=async(_owner,v)=>{
+          if (v.visible && f.fail) {
+            if (f.fail === 'once') f.fail = false;
+            throw new Error('synthetic display error');
+          }
+          if (v.visible) f.displays++;
+        };
+      }});
+      await page.locator('.app-chrome [data-browser-state]').click();
+      const restore=page.getByRole('button',{name:'Restore browser view'});
+      await restore.waitFor({timeout:8000});
+      const polls=await page.evaluate(()=>window.__surface.reads);
+      await page.waitForFunction(n=>window.__surface.reads>n,polls,{timeout:5000});
+      qa.check(report,await restore.isVisible(),'A successful state poll cannot hide a failed native surface',{style});
+      await page.evaluate(()=>{window.__surface.fail=false;});
+      await restore.click();
+      await page.waitForFunction(()=>window.__surface.displays>0,null,{timeout:4500});
+      const result=await page.evaluate(()=>window.__surface);
+      qa.check(report,await restore.isHidden() && result.operations.length===0,'Restore only presents the current page without replaying a command',{style,result});
+      report.cases.push({style,recovery:result});
+      await qa.settle(page);
+      for (let fault = 1; fault <= 2; fault++) {
+        const displays = await page.evaluate(() => {
+          const f = window.__surface;
+          f.fail = 'once';
+          window.dispatchEvent(new Event('resize'));
+          return f.displays;
+        });
+        await page.waitForFunction(n => window.__surface.displays > n || document.querySelector('.browser-panel__recovery'), displays);
+        const after = await page.evaluate(() => window.__surface);
+        qa.check(report, after.fail === false && after.displays > displays && after.operations.length === 0 && await restore.isHidden(),
+          'Independent transient failure recovers without navigation', {style, fault, displays, after});
+        if (await restore.isVisible()) await restore.click();
+        await qa.settle(page);
+      }
+      const manual = async () => {
+        await page.getByRole('button',{name:'More page actions'}).click();
+        await page.getByRole('button',{name:'Take over in a new tab'}).click();
+        await page.locator('#browser-address-confirm').waitFor();
+      };
+      await manual();
+      await page.keyboard.press('Escape');
+      await page.locator('#browser-address-confirm').waitFor({state:'hidden'});
+      await manual();
+      await page.evaluate(()=>{window.__surface.state.tabs[0].url='https://example.test/changed';});
+      await page.locator('#browser-address-confirm').waitFor({state:'hidden',timeout:5000});
+      qa.check(report,await page.evaluate(()=>!window.__surface.operations.includes('manualCopy')),'Cancel and page changes invalidate handoff confirmation',{style});
+      await manual();
+      await page.locator('[role=alertdialog]').getByRole('button',{name:'Confirm'}).click();
+      await page.waitForFunction(()=>window.__surface.last.op==='manualCopy');
+      const handoff=await page.evaluate(()=>window.__surface.last);
+      qa.check(report,handoff.tabId==='restored' && handoff.value==='https://example.test/changed','Manual copy is bound to the explicitly confirmed tab and URL',{style,handoff});
       await context.close();
     }
 

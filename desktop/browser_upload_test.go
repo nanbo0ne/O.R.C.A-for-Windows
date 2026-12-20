@@ -233,8 +233,8 @@ func TestBrowserUploadWaitDoesNotInvalidateNativeRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer end(nil)
-	u := browserhost.Upload{ID: "u", TabID: id, Status: "pending"}
-	s.onEvent(browserhost.Event{Kind: "upload", TabID: id, Upload: &u})
+	u := browserhost.Upload{ID: "u", TaskID: task.id, TabID: id, Status: "pending"}
+	s.onEvent(browserhost.Event{Kind: "upload", TaskID: u.TaskID, TabID: id, Upload: &u})
 	done := make(chan error, 1)
 	go func() { done <- s.waitUploads(task) }()
 	select {
@@ -246,7 +246,7 @@ func TestBrowserUploadWaitDoesNotInvalidateNativeRequest(t *testing.T) {
 		t.Fatal("upload waiting reobserved the page")
 	}
 	u.Status = "selected"
-	s.onEvent(browserhost.Event{Kind: "upload", TabID: id, Upload: &u})
+	s.onEvent(browserhost.Event{Kind: "upload", TaskID: u.TaskID, TabID: id, Upload: &u})
 	select {
 	case err := <-done:
 		if err != nil {
@@ -262,7 +262,7 @@ func TestBrowserManualAndApprovedAgentPopup(t *testing.T) {
 		t.Run(map[bool]string{false: "manual", true: "agent"}[agentPopup], func(t *testing.T) {
 			s, _, id := browserFixture(t)
 			if !agentPopup {
-				s.onEvent(browserhost.Event{TabID: id, Kind: "popup", URL: "https://popup.test/path"})
+				s.onEvent(browserhost.Event{TabID: id, Kind: "popup", UserInitiated: true, URL: "https://popup.test/path"})
 				deadline := time.Now().Add(time.Second)
 				for len(s.state("owner").Tabs) != 2 && time.Now().Before(deadline) {
 					time.Sleep(time.Millisecond)
@@ -278,7 +278,7 @@ func TestBrowserManualAndApprovedAgentPopup(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer end(nil)
-			s.onEvent(browserhost.Event{TabID: id, Kind: "popup", URL: "https://popup.test/path"})
+			s.onEvent(browserhost.Event{TabID: id, Kind: "popup", TaskID: task.id, URL: "https://popup.test/path"})
 			if err = s.handlePopup(task); err != nil {
 				t.Fatal(err)
 			}

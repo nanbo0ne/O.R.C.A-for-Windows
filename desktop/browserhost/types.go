@@ -35,6 +35,14 @@ type Event struct {
 	CanGoForward bool      `json:"canGoForward"`
 	Download     *Download `json:"download,omitempty"`
 	Upload       *Upload   `json:"upload,omitempty"`
+
+	// Native callback snapshot. WebView2 also sets UserInitiated for some
+	// synthesized input, so a TaskID takes precedence even after cancellation.
+	TaskID        string `json:"taskId,omitempty"`
+	DocumentID    string `json:"documentId,omitempty"`
+	Generation    uint64 `json:"generation,omitempty"`
+	UserInitiated bool   `json:"userInitiated,omitempty"`
+	DialogKind    string `json:"dialogKind,omitempty"`
 }
 
 // Upload requests file-selection consent, not permission to run arbitrary CDP.
@@ -43,6 +51,7 @@ type Event struct {
 type Upload struct {
 	ID               string `json:"id"`
 	TabID            string `json:"tabId"`
+	TaskID           string `json:"taskId,omitempty"` // Creator, not the tab's current lease or an approval.
 	URL              string `json:"url"`
 	Origin           string `json:"origin"`
 	DocumentID       string `json:"documentId"`
@@ -62,6 +71,7 @@ type Upload struct {
 type Download struct {
 	ID       string `json:"id"`
 	TabID    string `json:"tabId"`
+	TaskID   string `json:"taskId,omitempty"` // Empty for manual requests, including during an active task.
 	URL      string `json:"url"`
 	Filename string `json:"filename"`
 	Path     string `json:"path,omitempty"`

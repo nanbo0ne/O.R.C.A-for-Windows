@@ -75,9 +75,26 @@ import type {
 export interface BrowserTab { id: string; title: string; url: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; error?: string }
 export interface BrowserDownload { id: string; tabId: string; url: string; filename: string; path: string; status: string; phase?: string; error?: string; bytesReceived: number; totalBytes: number; requiresApproval: boolean }
 export interface BrowserUpload { id: string; tabId: string; url: string; origin: string; documentId: string; generation: number; frameId: string; backendNodeId: number; multiple: boolean; accept: string; status: string; error?: string; requiresApproval: boolean }
-export interface BrowserState { supported: boolean; tabs: BrowserTab[]; activeTabId: string; controlledTabId?: string; pageViewports?: Record<string, { width: number; height: number }>; busy: boolean; downloads: BrowserDownload[]; uploads: BrowserUpload[]; error?: string; approval?: { id: string; origin: string; reason: string }; taskState?: string }
-export interface BrowserCommand { op: string; tabId?: string; value?: string; approvalId?: string; allow?: boolean }
-export interface BrowserViewport { x: number; y: number; width: number; height: number; scale: number; visible: boolean }
+export interface BrowserApproval {
+  id: string;
+  kind?: string;
+  origin: string;
+  reason: string;
+  url?: string;
+  recipient?: string;
+  target?: string;
+  toTarget?: string;
+  fileName?: string;
+  fileBytes?: number;
+  sha256?: string;
+  action?: {
+    kind: string; elementId: string; toElementId?: string; text: string; key: string; url: string;
+    x: number; y: number; toX?: number; toY?: number; tabId?: string; width?: number; height?: number;
+  };
+}
+export interface BrowserState { supported: boolean; pageReady?: boolean; manualOpen?: boolean; tabs: BrowserTab[]; activeTabId: string; controlledTabId?: string; pageViewports?: Record<string, { width: number; height: number }>; busy: boolean; downloads: BrowserDownload[]; uploads: BrowserUpload[]; error?: string; staleTabId?: string; approval?: BrowserApproval; taskId?: string; taskState?: string }
+export interface BrowserCommand { op: string; taskId?: string; tabId?: string; value?: string; approvalId?: string; allow?: boolean }
+export interface BrowserViewport { tabId?: string; x: number; y: number; width: number; height: number; scale: number; visible: boolean }
 
 const GLOBAL_PROJECT_ORDER_KEY = "__global__";
 
@@ -268,8 +285,8 @@ export interface AppBindings {
   GitCheckout(branch: string): Promise<void>;
   WorkspaceGitHistory(path: string): Promise<GitCommitView[]>;
   WorkspaceGitCommitDetail(hash: string, path: string): Promise<GitCommitDetailView>;
-  OpenWorkspacePath(rel: string): Promise<void>;
-  RevealWorkspacePath(rel: string): Promise<void>;
+  OpenWorkspacePath(tabId: string, rel: string): Promise<void>;
+  RevealWorkspacePath(tabId: string, rel: string): Promise<void>;
   RevealPath(path: string): Promise<void>;
   OpenPath(path: string): Promise<void>;
   OpenPathWith(path: string): Promise<void>;
@@ -498,6 +515,15 @@ export function onEvent(cb: (e: WireEvent) => void): () => void {
   return mockSubscribe(cb);
 }
 
+export async function replyToApproval(tabId: string, id: string, allow: boolean, session: boolean, persist: boolean): Promise<void> {
+  await app.ApproveTab(tabId, id, allow, session, persist);
+  // The browser mock has no controller to complete the request. In Wails a
+  // successful RPC alone does not imply that the source owned the prompt.
+  if (typeof window !== "undefined" && !window.runtime) {
+    emit({ kind: "approval_resolved", tabId, approvalId: id });
+  }
+}
+
 export function onRuntimeSwitchProgress(cb: (progress: RuntimeSwitchProgress) => void): () => void {
   if (realApp() && typeof window !== "undefined" && window.runtime) {
     return window.runtime.EventsOn(RUNTIME_SWITCH_EVENT_CHANNEL, (payload) => cb(payload as RuntimeSwitchProgress));
@@ -571,6 +597,17 @@ export function onReady(cb: () => void): () => void {
   return () => {};
 }
 
+export interface SessionRotation { oldTabId: string; newTabId: string; active: boolean }
+
+export function onSessionRotated(cb: (change: SessionRotation) => void): () => void {
+  if (!realApp() || typeof window === "undefined" || !window.runtime) return () => {};
+  return window.runtime.EventsOn("session:rotated", (payload) => {
+    const change = payload as Partial<SessionRotation> | null;
+    if (typeof change?.oldTabId === "string" && change.oldTabId && typeof change.newTabId === "string" &&
+      change.newTabId && typeof change.active === "boolean") cb(change as SessionRotation);
+  });
+}
+
 export function onProjectTreeChanged(cb: () => void): () => void {
   if (realApp() && typeof window !== "undefined" && window.runtime) {
     return window.runtime.EventsOn("project-tree:changed", () => cb());
@@ -613,6 +650,17 @@ export const app: AppBindings = new Proxy({} as AppBindings, {
 // One native surface: preserve issue order across effect cleanup, remounts and
 // owner changes. Concurrent Wails bindings need not acquire the Go lock in order.
 let browserViewportTail: Promise<void> = Promise.resolve();
+// Register the native owner before React can present a restored conversation.
+// Multiple rapid clicks cannot reorder the Go calls or target the previous owner.
+export function activateDesktopTab(tabId: string): Promise<void> {
+  browserViewportTail = browserViewportTail.catch(() => {}).then(() => app.SetActiveTab(tabId));
+  return browserViewportTail;
+}
+// The UI selects a conversation optimistically. Its browser and work monitor
+// must wait for the same native owner switch before claiming either surface.
+export function waitForDesktopTab(): Promise<void> {
+  return browserViewportTail.catch(() => {});
+}
 export function setBrowserViewport(ownerTabID: string, viewport: BrowserViewport): Promise<void> {
   const snapshot = { ...viewport };
   browserViewportTail = browserViewportTail.catch(() => {}).then(() => app.SetBrowserViewport(ownerTabID, snapshot));
@@ -2128,11 +2176,11 @@ function makeMockApp(): AppBindings {
       }
       return { files: ["mock_file_1.ts", "mock_file_2.ts"] };
     },
-    async OpenWorkspacePath(rel: string) {
-      console.info("mock OpenWorkspacePath", rel);
+    async OpenWorkspacePath(tabId: string, rel: string) {
+      console.info("mock OpenWorkspacePath", tabId, rel);
     },
-    async RevealWorkspacePath(rel: string) {
-      console.info("mock RevealWorkspacePath", rel);
+    async RevealWorkspacePath(tabId: string, rel: string) {
+      console.info("mock RevealWorkspacePath", tabId, rel);
     },
     async RevealPath(path: string) {
       console.info("mock RevealPath", path);

@@ -8,6 +8,7 @@
 # (Each `!` un-ignore needs its parent dir un-ignored first.)
 !/build/windows
 /build/windows/*
+!/build/windows/wails.exe.manifest
 !/build/windows/info.json
 !/build/windows/icon.ico
 !/build/windows/installer

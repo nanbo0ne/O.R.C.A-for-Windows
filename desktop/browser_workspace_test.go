@@ -10,6 +10,110 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 )
 
+type browserSurfaceProbe struct {
+	browserhost.Backend
+	onShow func() error
+}
+
+func (b browserSurfaceProbe) Present(ctx context.Context, v browserhost.Viewport) error {
+	if err := b.Backend.Present(ctx, v); err != nil || !v.Visible {
+		return err
+	}
+	return b.onShow()
+}
+
+func TestBrowserVisibilityRequiresNativeAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"failed", "owner changed", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			s, host, id := browserFixture(t)
+			v := BrowserViewport{TabID: id, Visible: true, Width: 640, Height: 480, Scale: 1}
+			failed := errors.New("frame unavailable")
+			s.host = browserSurfaceProbe{host, func() error {
+				s.mu.Lock()
+				appeared := s.owners["owner"].viewport.Visible
+				s.mu.Unlock()
+				if appeared {
+					t.Error("published frame before native acknowledgement")
+				}
+				switch mode {
+				case "failed":
+					return failed
+				case "owner changed":
+					s.switchOwner("owner", "other")
+				}
+				return nil
+			}}
+			err := s.present(t.Context(), "owner", v)
+			if mode == "success" {
+				if err != nil || s.shownOwner != "owner" || !s.owners["owner"].viewport.Visible || !host.view.Visible {
+					t.Fatal("confirmed page not visible", err)
+				}
+				return
+			}
+			if err == nil || (mode == "failed" && !errors.Is(err, failed)) {
+				t.Fatal("native failure or owner change not propagated", err)
+			}
+			if host.view.Visible || s.shownOwner != "" || s.owners["owner"].viewport.Visible {
+				t.Fatal("unconfirmed surface left active")
+			}
+			if mode == "failed" {
+				s.host = host
+				if err := s.present(t.Context(), "owner", v); err != nil || s.shownOwner != "owner" || !host.view.Visible {
+					t.Fatal("re-present failed", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBrowserFirstRevealFollowsOnlyFoldedForeground(t *testing.T) {
+	for _, mode := range []string{"folded", "visible", "background"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _, controlled := browserFixture(t)
+			ctx := t.Context()
+			st := s.command(ctx, "owner", BrowserCommand{Op: "new", Value: "https://example.test/selected"})
+			chosen := st.ActiveTabID
+			if chosen == controlled || st.Error != "" {
+				t.Fatal(st)
+			}
+			if err := s.present(ctx, "owner", BrowserViewport{TabID: chosen, Visible: true, Scale: 1, Width: 560, Height: 600}); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "folded" {
+				if err := s.present(ctx, "owner", BrowserViewport{TabID: chosen}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "background" {
+				if err := s.register("next", "project-b"); err != nil {
+					t.Fatal(err)
+				}
+				s.switchOwner("owner", "next")
+				s.hideBackground("owner")
+			}
+			_, end, err := s.beginTask(computerParentTestContext(t), "owner", "start", controlled, "fake/model")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer end(nil)
+			want := chosen
+			if mode == "folded" {
+				want = controlled
+			}
+			if actual := s.state("owner"); actual.ActiveTabID != want || actual.ControlledTabID != controlled {
+				t.Fatalf("selected %s, want %s, controlled %s", actual.ActiveTabID, want, actual.ControlledTabID)
+			}
+			if mode != "background" {
+				s.command(ctx, "owner", BrowserCommand{Op: "select", TabID: chosen})
+				s.notify("owner")
+				if s.state("owner").ActiveTabID != chosen {
+					t.Fatal("a subsequent update took back the manually chosen tab")
+				}
+			}
+		})
+	}
+}
+
 func TestBrowserFailedTurnDoesNotPoisonNextTurnOrTab(t *testing.T) {
 	s, _, id := browserFixture(t)
 	ctx := computerParentTestContext(t)

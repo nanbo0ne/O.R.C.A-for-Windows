@@ -8,7 +8,10 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Decision is the outcome of evaluating a tool call against a Policy.
@@ -122,6 +125,16 @@ type Policy struct {
 	Allow []Rule
 	Ask   []Rule
 	Deny  []Rule
+
+	// Bind both before copying this policy into interactive/headless gates.
+	// The callback is builtin.PatchPaths, injected to avoid an import cycle.
+	// WorkspaceDir is the trusted absolute root for relative path aliases.
+	PatchPaths   func(json.RawMessage) ([]string, error) `json:"-"`
+	WorkspaceDir string                                  `json:"-"`
+
+	// Boot copies a policy into the controller and its headless tools. Publish
+	// immutable rules to those copies without changing the workspace bindings.
+	updates *atomic.Pointer[Policy]
 }
 
 // New builds a Policy from config string slices and a mode string ("ask" by
@@ -132,7 +145,46 @@ func New(mode string, allow, ask, deny []string) Policy {
 		Allow: parseRules(allow),
 		Ask:   parseRules(ask),
 		Deny:  parseRules(deny),
+	}.WithUpdates()
+}
+
+// WithUpdates also supports controllers initialized with a literal Policy.
+func (p Policy) WithUpdates() Policy {
+	if p.updates == nil {
+		p.updates = new(atomic.Pointer[Policy])
 	}
+	return p
+}
+
+// Snapshot detaches one consistent decision from future updates. Rule slices
+// are read-only. Interactive gates may set Mode without changing child gates.
+func (p Policy) Snapshot() Policy {
+	if p.updates != nil {
+		if current := p.updates.Load(); current != nil {
+			return *current
+		}
+		p.updates = nil
+	}
+	return p
+}
+
+// ReplaceRules reports whether the effective rules changed. Project overrides
+// can mask a global edit; in that case live work and grants stay valid.
+func (p *Policy) ReplaceRules(next Policy) bool {
+	current := p.Snapshot()
+	next = next.Snapshot()
+	if current.Mode == next.Mode && slices.Equal(current.Allow, next.Allow) &&
+		slices.Equal(current.Ask, next.Ask) && slices.Equal(current.Deny, next.Deny) {
+		return false
+	}
+	next.WorkspaceDir, next.PatchPaths = p.WorkspaceDir, p.PatchPaths
+	next.Allow, next.Ask, next.Deny = slices.Clone(next.Allow), slices.Clone(next.Ask), slices.Clone(next.Deny)
+	if p.updates == nil {
+		*p = next // Unshared literal or detached snapshot.
+	} else {
+		p.updates.Store(&next)
+	}
+	return true
 }
 
 // Decide evaluates a tool call. readOnly is the tool's own classification; args
@@ -145,7 +197,15 @@ func (p Policy) Decide(toolName string, readOnly bool, args json.RawMessage) Dec
 }
 
 func (p Policy) DecideDetailed(toolName string, readOnly bool, args json.RawMessage) (Decision, DecisionSource) {
-	return p.DecideSubjectDetailed(toolName, readOnly, Subject(args))
+	p = p.Snapshot()
+	if delegationTool(toolName) {
+		return p.decideRules(toolName, readOnly, Subject(args))
+	}
+	subject, err := p.ApprovalSubject(toolName, args)
+	if err != nil {
+		return Deny, DecisionDenyRule
+	}
+	return p.DecideSubjectDetailed(toolName, readOnly, subject)
 }
 
 // DecideSubject evaluates a tool call when the caller already extracted the
@@ -156,6 +216,20 @@ func (p Policy) DecideSubject(toolName string, readOnly bool, subject string) De
 }
 
 func (p Policy) DecideSubjectDetailed(toolName string, readOnly bool, subject string) (Decision, DecisionSource) {
+	p = p.Snapshot()
+	if delegationTool(toolName) {
+		return p.recheckDelegation(toolName, readOnly, subject)
+	}
+	if scopedTool(toolName) {
+		return p.decideScoped(toolName, readOnly, subject)
+	}
+	if workspaceFileTool(toolName) && subject != "" {
+		return p.decideWorkspaceFile(toolName, readOnly, subject)
+	}
+	return p.decideRules(toolName, readOnly, subject)
+}
+
+func (p Policy) decideRules(toolName string, readOnly bool, subject string) (Decision, DecisionSource) {
 	switch {
 	case matchAny(p.Deny, toolName, subject):
 		return Deny, DecisionDenyRule
@@ -194,7 +268,16 @@ func matchAny(rules []Rule, toolName, subject string) bool {
 // given tool subject. It is used for session grants as well as persisted config
 // rules so both paths share identical matching semantics.
 func RuleMatchesString(rule, toolName, subject string) bool {
+	if delegationTool(toolName) {
+		return false // summaries cannot prove two delegated calls are identical
+	}
 	r, ok := ParseRule(rule)
+	if scopedTool(toolName) {
+		// The controller uses this for session grants, after Policy has
+		// evaluated deny/ask rules. Never inherit an old bare session grant.
+		return ok && r.Literal && r.Tool == toolName && r.Subject == subject &&
+			scopedGrant(toolName, subject) != ""
+	}
 	return ok && matchAny([]Rule{r}, toolName, subject)
 }
 
@@ -316,6 +399,7 @@ type Approver interface {
 // Gate is what the agent consults at execute time: a Policy plus an optional
 // Approver. It satisfies the agent's Gate interface structurally.
 type Gate struct {
+	mu           sync.Mutex // guards policy snapshots and remembered grants
 	Policy       Policy
 	Approver     Approver
 	Bypass       bool
@@ -333,21 +417,44 @@ func NewGate(p Policy, a Approver) *Gate { return &Gate{Policy: p, Approver: a} 
 // interface expects. A denied or refused call returns allow=false with a short
 // reason the agent feeds back to the model.
 func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage, readOnly bool) (bool, string, error) {
+	scoped := scopedTool(toolName)
+	if scoped && ctx.Err() != nil {
+		return false, "approval aborted", ctx.Err()
+	}
 	if toolName == "bash" && !readOnly {
 		subject := Subject(args)
 		if isReadOnlyBashSubject(subject) {
 			readOnly = true
 		}
 	}
-	decision, source := g.Policy.DecideDetailed(toolName, readOnly, args)
-	if decision == Deny && source == DecisionDenyRule {
+	g.mu.Lock()
+	policy := g.Policy.Snapshot()
+	g.mu.Unlock()
+	var subject string
+	var decision Decision
+	var source DecisionSource
+	delegated := delegationTool(toolName)
+	if delegated {
+		subject, decision, source = policy.delegationCall(toolName, readOnly, args)
+	} else {
+		var err error
+		subject, err = policy.ApprovalSubject(toolName, args)
+		if err != nil {
+			return false, err.Error(), nil
+		}
+		decision, source = policy.DecideSubjectDetailed(toolName, readOnly, subject)
+	}
+	if decision == Deny && (source == DecisionDenyRule || scoped) {
 		return false, "被权限策略拒绝：此工具或命令位于 deny 列表中。不要重试；请选择其他方案，或停止并解释。", nil
 	}
-	if g.Bypass {
+	if g.Bypass && !RequiresExplicitApproval(toolName) {
 		return true, "", nil
 	}
 	if decision == Allow && source == DecisionFallback && g.AutoReviewer != nil {
-		autoAllow, err := g.AutoReviewer.Review(ctx, toolName, Subject(args), args, readOnly)
+		autoAllow, err := g.AutoReviewer.Review(ctx, toolName, subject, args, readOnly)
+		if scoped && ctx.Err() != nil {
+			return false, "approval aborted", ctx.Err()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return false, "approval aborted", ctx.Err()
@@ -364,28 +471,46 @@ func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage,
 		return false, "被权限策略拒绝：此工具或命令位于 deny 列表中。不要重试；请选择其他方案，或停止并解释。", nil
 	case Ask:
 		if g.Approver == nil {
+			if source == DecisionAskRule && workspaceFileTool(toolName) && policy.fileRestrictionMatches(policy.Ask, toolName, subject, true) {
+				return false, "explicit file approval required", nil
+			}
+			if scoped && (toolName == "image_send" || source == DecisionAskRule || g.AutoReviewer != nil) {
+				return false, "explicit approval required", nil
+			}
 			return true, "", nil // non-interactive: preserve autonomy
 		}
-		subject := Subject(args)
+		if delegated {
+			// Other approvers may also render the argument preview.
+			args = json.RawMessage(subject)
+		}
 		allow, remember, err := g.Approver.Approve(ctx, toolName, subject, args)
 		if err != nil {
 			return false, "approval aborted", err
 		}
+		if scoped && ctx.Err() != nil {
+			return false, "approval aborted", ctx.Err()
+		}
 		if !allow {
 			return false, "用户拒绝了这次工具调用。不要重试；请询问用户希望如何继续，或选择其他方案。", nil
 		}
-		if remember && g.OnRemember != nil {
-			// "Always allow" is tool-wide: persist the bare tool name so any
-			// later subject (a different file / command) is allowed without
-			// re-prompting. Deny rules still take precedence on every call.
-			g.OnRemember(toolName)
+		if remember && !delegated && g.OnRemember != nil {
+			grant := toolName // preserve legacy tool-wide always-allow
+			if scoped {
+				grant = scopedGrant(toolName, subject)
+				if grant == "" {
+					return true, "", nil
+				}
+			}
+			g.OnRemember(grant)
 			// Also add the rule to the in-memory Policy immediately so it
 			// takes effect in the current session without requiring a restart.
 			// The session-level grant (controller.granted) already covers the
 			// Approver path, but any code path that consults Policy.Decide()
 			// directly would miss the rule until the next controller build.
-			if rule, ok := ParseRule(toolName); ok {
-				g.Policy.Allow = append(g.Policy.Allow, rule)
+			if rule, ok := ParseRule(grant); ok {
+				g.mu.Lock()
+				g.Policy.Allow = append(slices.Clone(g.Policy.Allow), rule)
+				g.mu.Unlock()
 			}
 		}
 		return true, "", nil
@@ -407,9 +532,15 @@ func rememberRule(toolName, subject string) string {
 // an always-allow option. Bash commands prefer a safe prefix (go test:*) so
 // similar invocations (different search terms, different test packages) match;
 // when no safe prefix can be extracted the exact command is used. File
-// mutation tools are always remembered tool-wide (Edit). Other tools use their
-// bare tool name. Deny rules still take precedence on every call.
+// mutation tools historically use Edit. Scoped tools are exact; an empty
+// result means one-shot approval, never a bare tool grant.
 func RememberRuleForScope(toolName, subject string) string {
+	if delegationTool(toolName) {
+		return ""
+	}
+	if scopedTool(toolName) {
+		return scopedGrant(toolName, subject)
+	}
 	subject = strings.TrimSpace(subject)
 	if subject != "" && toolName == "bash" {
 		if pattern := BashCommandPrefix(subject); pattern != "" {
@@ -432,8 +563,15 @@ func SessionGrantKey(toolName, subject string) string {
 
 // SessionGrantRuleForScope returns the in-memory rule for a session grant.
 // Bash prefers a command prefix when one is available; file mutation tools
-// share a single Edit grant; all other tools return the bare tool name.
+// share a single Edit grant. Scoped tools use exact rules or return "" for
+// stateful calls that must never be cached.
 func SessionGrantRuleForScope(toolName, subject string) string {
+	if delegationTool(toolName) {
+		return ""
+	}
+	if scopedTool(toolName) {
+		return scopedGrant(toolName, subject)
+	}
 	subject = strings.TrimSpace(subject)
 	if toolName == "bash" && subject != "" {
 		if pattern := BashCommandPrefix(subject); pattern != "" {
@@ -482,7 +620,7 @@ func isPackageManagerRun(base string) bool {
 // IsFileMutationTool reports whether a built-in tool mutates workspace files.
 func IsFileMutationTool(toolName string) bool {
 	switch toolName {
-	case "write_file", "edit_file", "multi_edit", "notebook_edit", "delete_range", "delete_symbol":
+	case "apply_patch", "write_file", "edit_file", "multi_edit", "notebook_edit", "delete_range", "delete_symbol":
 		return true
 	default:
 		return false

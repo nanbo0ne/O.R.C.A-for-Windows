@@ -108,6 +108,19 @@ func TestExplainError(t *testing.T) {
 	}
 }
 
+func TestExplainNativeCountRejection(t *testing.T) {
+	previous := i18n.M
+	t.Cleanup(func() { i18n.M = previous })
+	for language, want := range map[string]string{"zh": "无法精确计算", "en": "could not count input tokens"} {
+		i18n.DetectLanguage(language)
+		got := explainError(&provider.APIError{Provider: "custom", Status: 400, Body: `{"error":{"message":"Exact native input count unavailable"}}`}).Error()
+		if !strings.Contains(got, want) || !strings.Contains(got, "400") ||
+			strings.Contains(got, "压缩") || strings.Contains(strings.ToLower(got), "compact") {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestExplainModelUnavailable(t *testing.T) {
 	previous := i18n.M
 	t.Cleanup(func() { i18n.M = previous })

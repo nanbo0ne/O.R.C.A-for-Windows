@@ -195,6 +195,86 @@ func TestBrowserVerificationRejectsIncompleteExecutionEvidence(t *testing.T) {
 	}
 }
 
+func TestBrowserVerificationFormatRetryNeverReplaysActions(t *testing.T) {
+	const ok = `{"satisfied":true,"reason":"verified"}`
+	const extra = `{"note":"untrusted model text","satisfied":true,"reason":"visible"}`
+	const no = `{"satisfied":false,"reason":"missing evidence"}`
+	for _, tc := range []struct {
+		name, first, second string
+		pass, structured    bool
+	}{
+		{"json", extra, ok, true, false},
+		{"structured", extra, ok, true, true},
+		{"twice invalid", extra, extra, false, false},
+		{"now negative", extra, no, false, false},
+		{"negative first", no, "", false, false},
+		{"unknown before negative", `{"other":1,"satisfied":false,"reason":"no"}`, "", false, false},
+		{"unknown before duplicate", `{"other":1,"satisfied":false,"satisfied":true,"reason":"no"}`, "", false, true},
+		{"unknown before missing reason", `{"other":1,"satisfied":true}`, "", false, false},
+		{"trailing", extra + " false", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, b, _ := browserFixture(t)
+			autoBrowserConsent(s)
+			b.observe = func(o *browserhost.Observation) { o.Text = fmt.Sprintf("fresh page %d", o.Generation) }
+			decisions, checks := 0, 0
+			var page, parent, reqID string
+			p := &controlTestProvider{stream: func(_ context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+				if ch, ok := browserProbeReply(r); ok {
+					return ch, nil
+				}
+				if len(r.Tools) > 1 {
+					decisions++
+					switch decisions {
+					case 1:
+						return browserCall("input", "browser_action", `{"kind":"click","elementId":"input"}`), nil
+					case 2:
+						return browserCall("completion", "browser_complete", `{"summary":"finished"}`), nil
+					}
+					t.Fatal("actor restarted during verification")
+				}
+				checks++
+				e := browserRequestExecutionEvidence(t, r)
+				if len(e.Trace) != 1 || e.TaskCounts.CompletedByKind["click"] != 1 || r.ParentTaskID == "" {
+					t.Fatal("lost task or trace")
+				}
+				body := tc.first
+				observed := r.Messages[len(r.Messages)-1].Content
+				if checks == 1 {
+					page, parent, reqID = observed, r.ParentTaskID, r.RequestID
+				} else {
+					if checks > 2 || tc.second == "" || page == observed || parent != r.ParentTaskID || reqID == r.RequestID {
+						t.Fatal("unexpected retry, identity change or old observation")
+					}
+					body = tc.second
+				}
+				if tc.structured {
+					if len(r.Tools) != 1 || r.Tools[0].Name != "browser_verdict" {
+						t.Fatal("wrong verification tool")
+					}
+					return browserCall(fmt.Sprintf("check-%d", checks), "browser_verdict", body), nil
+				}
+				if len(r.Tools) != 0 {
+					t.Fatal("JSON judge has tools")
+				}
+				return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: body}), nil
+			}}
+			var prov provider.Provider = p
+			if tc.structured {
+				prov = &structuredVerdictProvider{p}
+			}
+			out, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), prov, "fake/model")
+			want := 1
+			if tc.second != "" {
+				want++
+			}
+			if (err == nil) != tc.pass || (out != "") != tc.pass || decisions != 2 || b.actions != 1 || checks != want {
+				t.Fatalf("result=%q error=%v decisions=%d actions=%d checks=%d", out, err, decisions, b.actions, checks)
+			}
+		})
+	}
+}
+
 func TestBrowserVerificationFormatsAndSanitizedFailures(t *testing.T) {
 	for _, tc := range []struct{ name, body, kind string }{
 		{"json", `{"satisfied":true,"reason":"fresh evidence"}`, ""},
@@ -493,7 +573,7 @@ func TestBrowserCanvasWaitsForApprovedPanelRestoration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer end(nil)
-	if err = s.consent(task, "https://example.test", "Synthetic consent"); err != nil {
+	if err = s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Synthetic consent"}); err != nil {
 		t.Fatal(err)
 	}
 	view.Visible = false

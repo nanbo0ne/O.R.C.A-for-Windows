@@ -140,6 +140,14 @@ export function ContextPanel({
   const metrics = sessionMetrics(context, info);
   const { total, prompt, reasoning, partialReasoning, hasReasoning, output, residual, requests, cachePercent } = metrics;
   const windowUsage = occupancy(context, info);
+  const unavailable = t("stats.unavailable");
+  const outputLabel = !hasReasoning ? "context.outputIncludesReasoning" : partialReasoning ? "stats.outputPartial" : "context.output";
+  const shares: Record<string, number> = metrics.split ? { prompt, completion: output, reasoning, other: residual } : { other: 1 };
+  const shareLabels = { prompt: t("stats.input"), completion: t(outputLabel), reasoning: t("stats.reasoning"), other: t("stats.other") };
+  const segments = Object.entries(shares).filter(([, value]) => value > 0);
+  const breakdown = metrics.split ? t("context.cumulativeUsage") + ": " + segments.map(([key, value]) =>
+    shareLabels[key as keyof typeof shareLabels] + " " + (100 * value / total).toLocaleString(undefined, { maximumSignificantDigits: 4 }) + "%"
+  ).join(" · ") : unavailable;
   const compactPct = context?.compactRatio ? Math.round(context.compactRatio * 100) : 0;
   const readFiles = asArray(info?.readFiles);
   const changedFiles = asArray(info?.changedFiles);
@@ -149,8 +157,6 @@ export function ContextPanel({
   const elapsed = context?.elapsedMs ?? info?.elapsedMs ?? 0;
   const totalKnown = metrics.totalKnown;
   const fullTotal = metrics.stats ? total : total || (context?.sessionTokens ?? sessionTokens ?? info?.totalTokens ?? 0);
-  const unavailable = t("stats.unavailable");
-  const outputLabel = !hasReasoning ? "context.outputIncludesReasoning" : partialReasoning ? "stats.outputPartial" : "context.output";
   const readRows = readFiles.map((f, i) => ({
     key: `${f.path}-${i}`,
     path: f.path,
@@ -179,8 +185,12 @@ export function ContextPanel({
                 {windowUsage.window > 0 && <span>/ {windowUsage.window.toLocaleString()} tokens</span>}
               </div>
               {windowUsage.window > 0 && (
-                <div className="context-panel__usage-track" aria-hidden="true">
-                  <span className="context-panel__usage-segment context-panel__usage-segment--prompt" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }} />
+                <div className="context-panel__usage-track" title={breakdown} role="img" aria-label={windowUsage.label + " · " + breakdown}>
+                  <span className="context-panel__usage-fill" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }}>
+                    {segments.map(([key, value]) => (
+                      <span key={key} className={`context-panel__usage-segment context-panel__usage-segment--${key}`} style={{ flex: value + " 1 0%" }} />
+                    ))}
+                  </span>
                   {compactPct > 0 && <span className="context-panel__compact-marker" style={{ left: Math.min(100, compactPct) + "%" }} />}
                 </div>
               )}

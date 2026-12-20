@@ -1333,16 +1333,19 @@ export function Composer({
   };
 
   useEffect(() => {
-    if (!running) return;
+    if (!running || decisionPending) return;
+    // Stop is the last Escape action, after the focused control and overlays.
     const stopOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || event.repeat) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (taRef.current?.closest("[inert]") ||
+        document.querySelector("[aria-modal='true'], dialog[open], [data-anchored-popover='active']")) return;
       event.preventDefault();
-      event.stopPropagation();
       handleCancel();
     };
-    window.addEventListener("keydown", stopOnEscape, true);
-    return () => window.removeEventListener("keydown", stopOnEscape, true);
-  }, [running, onCancel]);
+    window.addEventListener("keydown", stopOnEscape);
+    return () => window.removeEventListener("keydown", stopOnEscape);
+  }, [running, decisionPending, onCancel]);
 
   const pickCommand = (c: CommandInfo) => setTextCaretEnd("/" + c.name + " ");
 

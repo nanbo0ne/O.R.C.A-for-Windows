@@ -219,6 +219,66 @@ func TestSubagentStoreSaveFailedPersistsTranscriptAndRejectsReuse(t *testing.T) 
 	}
 }
 
+func TestSubagentStoreBackgroundContinuationKeepsDurableCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	store := NewSubagentStore(dir)
+	spec := testSubagentSpec(t, "review")
+	spec.ParentToolCallID = "first"
+	first, err := store.PrepareFresh(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Session.Add(provider.Message{Role: provider.RoleUser, Content: "initial"})
+	first.Session.Add(provider.Message{Role: provider.RoleAssistant, Content: "checkpoint"})
+	if err := store.SaveCompleted(first); err != nil {
+		t.Fatal(err)
+	}
+	first.Release()
+
+	spec.ParentToolCallID = "follow-up"
+	run, err := store.PrepareContinue(first.Ref, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Release()
+	if err := store.MarkRunning(run); err != nil {
+		t.Fatal(err)
+	}
+	if meta, err := store.LoadMeta(first.Ref); err != nil || meta.Status != SubagentRunning || meta.ParentToolCallID != "follow-up" {
+		t.Fatalf("background status missing: %+v, err=%v", meta, err)
+	}
+	if other, err := store.PrepareFork(first.Ref, spec); err == nil {
+		other.Release()
+		t.Fatal("fork accepted while a continuation was running")
+	}
+	if other, err := NewSubagentStore(dir).PrepareContinue(first.Ref, spec); err == nil {
+		other.Release()
+		t.Error("a second controller admitted the same in-flight continuation")
+	}
+	checkCheckpoint := func() {
+		t.Helper()
+		meta, err := NewSubagentStore(dir).LoadMeta(first.Ref)
+		if err != nil || meta.Status != SubagentCompleted || meta.ParentToolCallID != "first" || !meta.UpdatedAt.Equal(first.Meta.UpdatedAt) {
+			t.Errorf("durable checkpoint changed: %+v, err=%v", meta, err)
+		}
+	}
+	checkCheckpoint()
+	run.Session.Add(provider.Message{Role: provider.RoleUser, Content: "interrupted"})
+	if err := store.SaveFailed(run); err != nil {
+		t.Fatal(err)
+	}
+	run.Release()
+	checkCheckpoint()
+	retry, err := store.PrepareContinue(first.Ref, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.Release()
+	if msgs := retry.Session.Snapshot(); len(msgs) != 3 || msgs[2].Content != "checkpoint" {
+		t.Fatalf("retry did not load last successful state: %+v", msgs)
+	}
+}
+
 func testSubagentSpec(t *testing.T, name string) SubagentSpec {
 	t.Helper()
 	reg := tool.NewRegistry()

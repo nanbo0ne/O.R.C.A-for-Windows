@@ -1002,13 +1002,13 @@ type ToolsConfig struct {
 // ToolLibraryConfig controls the newer host-tool groups that can be managed
 // from the desktop Tool Library panel. Defaults keep the current full library.
 type ToolLibraryConfig struct {
-	ThreadManagementEnabled   bool `toml:"thread_management_enabled"`
-	WebSearchEnabled          bool `toml:"web_search_enabled"`
-	REPLRuntimeEnabled        bool `toml:"repl_runtime_enabled"`
-	DocumentToolsEnabled      bool `toml:"document_tools_enabled"`
-	HostSystemToolsEnabled    bool `toml:"host_system_tools_enabled"`
-	ConversationSearchEnabled bool `toml:"conversation_search_enabled"`
-	ProactiveToolUseEnabled   bool `toml:"proactive_tool_use_enabled"`
+	ThreadManagementEnabled   bool `toml:"thread_management_enabled" json:"threadManagementEnabled"`
+	WebSearchEnabled          bool `toml:"web_search_enabled" json:"webSearchEnabled"`
+	REPLRuntimeEnabled        bool `toml:"repl_runtime_enabled" json:"replRuntimeEnabled"`
+	DocumentToolsEnabled      bool `toml:"document_tools_enabled" json:"documentToolsEnabled"`
+	HostSystemToolsEnabled    bool `toml:"host_system_tools_enabled" json:"hostSystemToolsEnabled"`
+	ConversationSearchEnabled bool `toml:"conversation_search_enabled" json:"conversationSearchEnabled"`
+	ProactiveToolUseEnabled   bool `toml:"proactive_tool_use_enabled" json:"proactiveToolUseEnabled"`
 }
 
 func DefaultToolLibrarySettings() ToolLibraryConfig {
@@ -1165,12 +1165,12 @@ const TaskTrackingPolicy = `Task tracking policy:
 // stable and concise: it is part of the provider-visible prompt prefix.
 const ToolRoutingPolicy = `工具选择规则：
 - 文件和代码：优先使用 read_file、grep、ls、glob、edit_file、write_file、multi_edit；不要用 shell cat/grep/ls/sed 代替这些专用工具。
-- 开发命令：bash 主要用于构建、测试、git、包管理器和普通项目 shell 命令。
+- 命令执行：可用时优先 exec_command，Windows 默认 PowerShell；只有依赖 Bash 语法时才指定 bash。多文件批量操作先考虑 workflow。
 - 系统/宿主操作：涉及操作系统状态、进程、应用启动、剪贴板、通知、定时自动化、Windows 原生命令、联网搜索、持久 REPL 或文档提取时，先考虑对应 host 工具。
 - host_command 是原生宿主命令兜底；Windows 上它使用 cmd/powershell 语义，通常比 bash 更适合 Windows 原生命令。
 - 自动化：只有用户明确要求重复性、持续性或后台监控类任务时才用 automation_create，并提供清晰 label；用 automation_list/automation_cancel 管理状态。
 - 运行时：计算、JSON/数据转换、临时脚本和可复用变量优先用 node_repl_exec 或 python_repl_exec，避免反复拼复杂 shell one-liner。
-- 文档：Word、PowerPoint、Excel、PDF 先用 document_inspect 和 document_extract；复杂处理再配合 python_repl_exec。
+- 文档：Word、PowerPoint、Excel、PDF 先用 document_inspect 和 document_extract。
 - 联网：不知道 URL 时用 web_search；已有具体 URL 时再用 web_fetch。
 - 工具失败后先阅读结构化 status/error，再修正参数、换推荐的兜底工具或解释阻塞原因；不要原样重复同一个失败调用。`
 
@@ -1192,15 +1192,17 @@ func BuildVisionPolicy(enabled bool) string {
 	return "Native image input is disabled. Image references provide paths and metadata only; do not claim to have inspected their pixels. Use an available OCR or vision tool when visual understanding is required."
 }
 
+const proactiveToolGuidance = "- Be evidence-first: when an answer depends on current facts, external information, repository state, file contents, command output, runtime behavior, or the user's local environment, use the appropriate tool before answering instead of guessing from memory."
+
 func BuildActiveToolRoutingPolicy(settings ToolLibraryConfig) string {
 	settings = NormalizeToolLibrarySettings(settings)
 	lines := []string{"Tool use and evidence policy:"}
 	if settings.ProactiveToolUseEnabled {
-		lines = append(lines, "- Be evidence-first: when an answer depends on current facts, external information, repository state, file contents, command output, runtime behavior, or the user's local environment, use the appropriate tool before answering instead of guessing from memory.")
+		lines = append(lines, proactiveToolGuidance)
 	}
 	lines = append(lines,
 		"- For files and code, prefer read_file, grep, ls, glob, edit_file, write_file, and multi_edit. Do not substitute shell cat/grep/ls/sed when a dedicated tool fits.",
-		"- For development commands, use bash mainly for builds, tests, git, package managers, and ordinary project shell tasks.",
+		"- Prefer the enabled native or interactive command tool for builds, tests, git, and packages. If bash is available, use it for Bash-specific scripts, not as the default for every file.",
 	)
 	if settings.HostSystemToolsEnabled || settings.ThreadManagementEnabled || settings.WebSearchEnabled || settings.REPLRuntimeEnabled || settings.DocumentToolsEnabled || settings.ConversationSearchEnabled {
 		lines = append(lines, "- For managed host capabilities, prefer the matching dedicated host tool before falling back to shell.")
@@ -1216,13 +1218,17 @@ func BuildActiveToolRoutingPolicy(settings ToolLibraryConfig) string {
 		lines = append(lines, "- Use thread_list when you need to inspect saved Orca conversation threads/topics.")
 	}
 	if settings.ConversationSearchEnabled {
-		lines = append(lines, "- Use conversation_search to find older user/model conversation details after context compression; use conversation_read with a returned locator when you need the fuller nearby transcript.")
+		lines = append(lines, "- Use conversation_search to find older user/model conversation details after context compression; use conversation_history_read with a returned locator when you need the fuller nearby transcript.")
 	}
 	if settings.REPLRuntimeEnabled {
 		lines = append(lines, "- Use node_repl_exec or python_repl_exec for calculations, JSON/data transformations, quick scripts, reusable variables, and checks where a persistent runtime is clearer than a complex shell one-liner.")
 	}
 	if settings.DocumentToolsEnabled {
-		lines = append(lines, "- Use document_inspect and document_extract for Word, PowerPoint, Excel, PDF, and similar document work; combine with python_repl_exec for complex processing when the REPL runtime is enabled.")
+		line := "- Use document_inspect and document_extract for Word, PowerPoint, Excel, PDF, and similar document work."
+		if settings.REPLRuntimeEnabled {
+			line += " For complex processing, combine with python_repl_exec."
+		}
+		lines = append(lines, line)
 	}
 	if settings.WebSearchEnabled {
 		lines = append(lines, "- Use web_search when you do not know the URL and need current web information; use web_fetch when you already have a specific URL or after selecting a search result.")
@@ -1238,11 +1244,14 @@ func BuildActiveToolRoutingPolicy(settings ToolLibraryConfig) string {
 // Orca registries.
 func BuildWorkToolRoutingPolicy(settings ToolLibraryConfig) string {
 	settings = NormalizeToolLibrarySettings(settings)
-	lines := []string{
-		"Work tool use and evidence policy:",
-		"- Use the available file and artifact tools to inspect inputs, create deliverables, and validate every written artifact before reporting completion.",
-		"- Prefer a dedicated host, document, web, automation, or REPL tool over a generic command when both can perform the task.",
+	lines := []string{"Work tool use and evidence policy:"}
+	if settings.ProactiveToolUseEnabled {
+		lines = append(lines, proactiveToolGuidance)
 	}
+	lines = append(lines,
+		"- Use the available file and artifact tools to inspect inputs, create deliverables, and validate every written artifact before reporting completion.",
+		"- Prefer an enabled dedicated tool over a generic command when both can perform the task.",
+	)
 	if settings.HostSystemToolsEnabled {
 		lines = append(lines,
 			"- Use host_command for native OS commands; use host_system_info, host_list_processes, host_kill_process, host_open_app, host_clipboard, and notify_user for their matching host actions.",
@@ -1253,7 +1262,7 @@ func BuildWorkToolRoutingPolicy(settings ToolLibraryConfig) string {
 		lines = append(lines, "- Use thread_list only when saved conversation topics are relevant.")
 	}
 	if settings.ConversationSearchEnabled {
-		lines = append(lines, "- Use conversation_search and conversation_read to recover older local transcript details only when the current request needs them.")
+		lines = append(lines, "- Only when the request needs older local transcript details, use conversation_search, then pass a returned locator to conversation_history_read for nearby messages.")
 	}
 	if settings.REPLRuntimeEnabled {
 		lines = append(lines, "- Use node_repl_exec or python_repl_exec for calculations, data transformations, and reusable runtime work.")
@@ -1283,7 +1292,7 @@ func BuildBashHostToolSteer(settings ToolLibraryConfig) string {
 		parts = append(parts, "thread_list for saved conversation topics")
 	}
 	if settings.ConversationSearchEnabled {
-		parts = append(parts, "conversation_search/conversation_read for older local transcript details")
+		parts = append(parts, "conversation_search/conversation_history_read for older local transcript details")
 	}
 	if settings.WebSearchEnabled {
 		parts = append(parts, "web_search for unknown URLs")

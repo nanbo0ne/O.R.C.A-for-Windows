@@ -22,11 +22,9 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/memory"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/netclient"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 )
 
 // --- WorkspaceTab -----------------------------------------------------------
@@ -93,14 +91,20 @@ type WorkspaceTab struct {
 	launchedPendingID     string
 	launchedPendingTurn   string
 	runtimeGeneration     uint64
+	toolLibraryRevision   uint64 // version used to build Ctrl
+	appliedToolLibrary    *ToolLibrarySettings
 	runtimeReconfiguring  bool
+	closing               bool
 	pendingRuntimeSubmits []pendingRuntimeSubmit
+
+	automationAccessOverride *bool // explicit grant/revocation during this tab's lifetime
 }
 
 type pendingRuntimeSubmit struct {
-	display string
-	input   string
-	epoch   uint64
+	display    string
+	input      string
+	epoch      uint64
+	generation uint64
 }
 
 type recentConversationPrefs struct {
@@ -858,8 +862,10 @@ func (s *tabEventSink) RecordRiskReviewAudit(audit event.RiskReviewAudit) {
 
 func (s *tabEventSink) Emit(e event.Event) {
 	var sourceID string
+	var wireCtx context.Context
 	if s.app != nil {
 		s.app.mu.RLock()
+		wireCtx = s.ctx
 		tab := s.app.tabs[s.tabID]
 		var ctrl *control.Controller
 		if tab != nil {
@@ -881,6 +887,8 @@ func (s *tabEventSink) Emit(e event.Event) {
 			}
 			return
 		}
+	} else {
+		wireCtx = s.ctx
 	}
 	s.observeWorkMonitor(e)
 	if e.Kind == event.ChildStarted || e.Kind == event.ChildDone {
@@ -925,12 +933,12 @@ func (s *tabEventSink) Emit(e event.Event) {
 			e = tab.annotateTurnDone(e)
 		}
 	}
-	if s.ctx != nil {
+	if wireCtx != nil {
 		wire := toWireTab(e, s.tabID)
 		if tab != nil && e.Kind == event.Usage && tab.anyCostBlocked() {
 			wire = hideWireUsageCost(wire)
 		}
-		runtime.EventsEmit(s.ctx, eventChannel, wire)
+		runtime.EventsEmit(wireCtx, eventChannel, wire)
 	}
 	if s.app != nil {
 		if status, update := topicActivityStatusFromEvent(e); update && s.app.setTabActivityStatus(s.tabID, status) {
@@ -1247,121 +1255,131 @@ func (a *App) ListTabs() []TabMeta {
 	return out
 }
 
+// History may spell an open root differently (notably Windows drive casing
+// and junctions). Do not create a second owner for the same browser topic.
+func (a *App) projectTabRoot(root string) string {
+	root = normalizeProjectRoot(root)
+	if root == "" || a.browser == nil {
+		return root
+	}
+	a.mu.RLock()
+	roots := make(map[string]struct{})
+	for _, tab := range a.tabs {
+		if tab != nil && tab.Scope == "project" && tab.WorkspaceRoot != "" {
+			roots[tab.WorkspaceRoot] = struct{}{}
+		}
+	}
+	a.mu.RUnlock()
+	if _, found := roots[root]; found || len(roots) == 0 {
+		return root
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return root
+	}
+	key := browserProfileKey("", "project", root)
+	for candidate := range roots {
+		if other, err := os.Stat(candidate); err == nil && os.SameFile(info, other) &&
+			browserProfileKey("", "project", candidate) == key {
+			return candidate
+		}
+	}
+	return root
+}
+
 // OpenProjectTab builds a controller scoped to workspaceRoot and opens a tab
 // for the given topic. If a tab with the same (workspaceRoot, topicID) is
 // already open, it just activates the existing tab.
 func (a *App) OpenProjectTab(workspaceRoot, topicID string) (TabMeta, error) {
-	if workspaceRoot == "" {
-		return TabMeta{}, fmt.Errorf("workspaceRoot is required")
-	}
-	if abs, err := filepath.Abs(workspaceRoot); err == nil {
-		workspaceRoot = abs
-	}
-	saveWorkspace(workspaceRoot)
-	_ = addProject(workspaceRoot, "")
-
-	a.mu.Lock()
-	leave := a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
-	// If already open, just activate.
-	for _, tab := range a.tabs {
-		if tab.Scope == "project" && tab.WorkspaceRoot == workspaceRoot && tab.TopicID == topicID {
-			if a.activeTabID == tab.ID {
-				leave = assistantMemoryCandidate{}
-			}
-			a.activeTabID = tab.ID
-			meta := a.tabMeta(tab, true)
-			a.saveTabsLocked()
-			a.mu.Unlock()
-			a.markAssistantMemoryPendingForCandidate(leave, true)
-			return meta, nil
-		}
-	}
-
-	tabID := a.newUniqueTabIDLocked()
-	topicTitle := topicTitleForTab("project", workspaceRoot, topicID)
-	tab := &WorkspaceTab{
-		ID:               tabID,
-		Scope:            "project",
-		WorkspaceRoot:    workspaceRoot,
-		TopicID:          topicID,
-		TopicTitle:       topicTitle,
-		mode:             "normal",
-		toolApprovalMode: control.ToolApprovalAsk,
-		disabledMCP:      map[string]ServerView{},
-	}
-	a.applyRecentPrefsToNewTabLocked(tab)
-	tab.sink = &tabEventSink{tabID: tabID, app: a}
-
-	a.tabs[tabID] = tab
-	a.tabOrder = append(a.tabOrder, tabID)
-	a.activeTabID = tabID
-	a.saveTabsLocked()
-	a.mu.Unlock()
-
-	a.markAssistantMemoryPendingForCandidate(leave, true)
-	a.startTabControllerBuild(tab)
-	a.emitProjectTreeChanged()
-	return a.tabMeta(tab, true), nil
+	return a.openTopicTab("project", workspaceRoot, topicID, true)
 }
 
 // OpenGlobalTab opens a global-scope topic. Each global topic gets its own
 // independent workspace root so standalone conversations cannot bleed files,
 // attachments, memory, or tool cwd into one another.
 func (a *App) OpenGlobalTab(topicID string) (TabMeta, error) {
-	if strings.TrimSpace(topicID) == "" {
-		topicID = newTopicID()
-	}
-	globalRoot, err := ensureIndependentWorkspaceRoot(topicID)
-	if err != nil {
-		return TabMeta{}, fmt.Errorf("create independent workspace: %w", err)
+	return a.openTopicTab("global", "", topicID, true)
+}
+
+// A broker open adds a normal tab but never selects it. Even a transient
+// selection would retire the foreground browser UI and its pending prompts.
+func (a *App) openTopicTab(scope, workspaceRoot, topicID string, activate bool) (TabMeta, error) {
+	topicID = strings.TrimSpace(topicID)
+	switch scope {
+	case "project":
+		workspaceRoot = a.projectTabRoot(workspaceRoot)
+		if workspaceRoot == "" {
+			return TabMeta{}, fmt.Errorf("workspaceRoot is required")
+		}
+		if activate {
+			saveWorkspace(workspaceRoot)
+			_ = addProject(workspaceRoot, "")
+		}
+	case "global":
+		if topicID == "" {
+			topicID = newTopicID()
+		}
+		var err error
+		workspaceRoot, err = ensureIndependentWorkspaceRoot(topicID)
+		if err != nil {
+			return TabMeta{}, fmt.Errorf("create independent workspace: %w", err)
+		}
+	default:
+		return TabMeta{}, fmt.Errorf("invalid conversation scope")
 	}
 
 	a.mu.Lock()
-	leave := a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
-	for _, tab := range a.tabs {
-		if tab.Scope == "global" && tab.TopicID == topicID {
-			if a.activeTabID == tab.ID {
-				leave = assistantMemoryCandidate{}
-			}
-			if tab.WorkspaceRoot != globalRoot {
-				tab.WorkspaceRoot = globalRoot
-				if strings.TrimSpace(tab.TopicTitle) == "" {
-					tab.TopicTitle = topicTitleForTab("global", "", topicID)
-				}
-			}
-			a.activeTabID = tab.ID
-			meta := a.tabMeta(tab, true)
-			a.saveTabsLocked()
-			a.mu.Unlock()
-			a.markAssistantMemoryPendingForCandidate(leave, true)
-			return meta, nil
+	var tab *WorkspaceTab
+	for _, existing := range a.tabs {
+		if existing.Scope == scope && existing.TopicID == topicID && (scope == "global" || existing.WorkspaceRoot == workspaceRoot) {
+			tab = existing
+			break
 		}
 	}
-
-	tabID := a.newUniqueTabIDLocked()
-	topicTitle := topicTitleForTab("global", "", topicID)
-	tab := &WorkspaceTab{
-		ID:               tabID,
-		Scope:            "global",
-		WorkspaceRoot:    globalRoot,
-		TopicID:          topicID,
-		TopicTitle:       topicTitle,
-		mode:             "normal",
-		toolApprovalMode: control.ToolApprovalAsk,
-		disabledMCP:      map[string]ServerView{},
+	created := tab == nil
+	if created {
+		tab = &WorkspaceTab{
+			ID:               a.newUniqueTabIDLocked(),
+			Scope:            scope,
+			WorkspaceRoot:    workspaceRoot,
+			TopicID:          topicID,
+			TopicTitle:       topicTitleForTab(scope, workspaceRoot, topicID),
+			mode:             "normal",
+			toolApprovalMode: control.ToolApprovalAsk,
+			disabledMCP:      map[string]ServerView{},
+		}
+		a.applyRecentPrefsToNewTabLocked(tab)
+		tab.sink = &tabEventSink{tabID: tab.ID, app: a}
+		a.tabs[tab.ID] = tab
+		a.tabOrder = append(a.tabOrder, tab.ID)
+	} else if activate && scope == "global" && tab.WorkspaceRoot != workspaceRoot {
+		tab.WorkspaceRoot = workspaceRoot
+		if strings.TrimSpace(tab.TopicTitle) == "" {
+			tab.TopicTitle = topicTitleForTab("global", "", topicID)
+		}
 	}
-	a.applyRecentPrefsToNewTabLocked(tab)
-	tab.sink = &tabEventSink{tabID: tabID, app: a}
-
-	a.tabs[tabID] = tab
-	a.tabOrder = append(a.tabOrder, tabID)
-	a.activeTabID = tabID
-	a.saveTabsLocked()
+	var leave assistantMemoryCandidate
+	if activate && a.activeTabID != tab.ID {
+		leave = a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
+		a.setActiveTabLocked(tab.ID)
+	}
+	if created || activate {
+		a.saveTabsLocked()
+	}
 	a.mu.Unlock()
 
-	a.markAssistantMemoryPendingForCandidate(leave, true)
-	a.startTabControllerBuild(tab)
-	return a.tabMeta(tab, true), nil
+	if activate {
+		a.markAssistantMemoryPendingForCandidate(leave, true)
+	}
+	if created {
+		a.startTabControllerBuild(tab)
+		if scope == "project" {
+			a.emitProjectTreeChanged()
+		}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.tabMeta(tab, a.activeTabID == tab.ID), nil
 }
 
 // OpenAutomationTab opens the canonical Orca topic. Calls from stale frontends
@@ -1393,7 +1411,7 @@ func (a *App) OpenAutomationTab(topicID string) (TabMeta, error) {
 			if a.activeTabID == tab.ID {
 				leave = assistantMemoryCandidate{}
 			}
-			a.activeTabID = tab.ID
+			a.setActiveTabLocked(tab.ID)
 			meta := a.tabMeta(tab, true)
 			a.saveTabsLocked()
 			a.mu.Unlock()
@@ -1428,7 +1446,7 @@ func (a *App) OpenAutomationTab(topicID string) (TabMeta, error) {
 	tab.sink = &tabEventSink{tabID: tabID, app: a}
 	a.tabs[tabID] = tab
 	a.tabOrder = append(a.tabOrder, tabID)
-	a.activeTabID = tabID
+	a.setActiveTabLocked(tabID)
 	a.saveTabsLocked()
 	a.mu.Unlock()
 
@@ -1457,12 +1475,9 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 	}
 
 	if scope == "project" {
-		workspaceRoot = strings.TrimSpace(workspaceRoot)
+		workspaceRoot = a.projectTabRoot(workspaceRoot)
 		if workspaceRoot == "" {
 			return TabMeta{}, fmt.Errorf("workspaceRoot is required")
-		}
-		if abs, err := filepath.Abs(workspaceRoot); err == nil {
-			workspaceRoot = abs
 		}
 		saveWorkspace(workspaceRoot)
 		_ = addProject(workspaceRoot, "")
@@ -1475,7 +1490,6 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 		workspaceRoot = ""
 	}
 
-	var created *WorkspaceTab
 	a.mu.Lock()
 	leave := a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
 	for _, id := range a.orderedTabIDsLocked() {
@@ -1484,7 +1498,7 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 			if a.activeTabID == tab.ID {
 				leave = assistantMemoryCandidate{}
 			}
-			a.activeTabID = tab.ID
+			a.setActiveTabLocked(tab.ID)
 			meta := a.tabMeta(tab, true)
 			a.saveTabsLocked()
 			a.mu.Unlock()
@@ -1500,47 +1514,94 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 		}
 	}
 
-	topicID := newTopicID()
-	topicTitle := defaultTopicTitle
-	if err := setTopicTitleWithSource(workspaceRoot, topicID, topicTitle, topicTitleSourceAuto); err != nil {
+	created, err := a.installBlankTabLocked(scope, workspaceRoot, nil)
+	if err != nil {
 		a.mu.Unlock()
 		return TabMeta{}, err
 	}
-	if err := setTopicCreatedAt(workspaceRoot, topicID, time.Now().UnixMilli()); err != nil {
-		a.mu.Unlock()
-		return TabMeta{}, err
+	meta := a.tabMeta(created, true)
+	a.mu.Unlock()
+
+	a.markAssistantMemoryPendingForCandidate(leave, true)
+	a.startTabControllerBuild(created)
+	a.emitProjectTreeChanged()
+	return meta, nil
+}
+
+// Keep the slot, not the owner ID, when replacing a conversation. Native
+// callbacks, tools and the old event sink can still address it while draining.
+func (a *App) installBlankTabLocked(scope, root string, replace *WorkspaceTab) (*WorkspaceTab, error) {
+	previousPrefs := a.recentPrefs
+	if replace != nil {
+		a.rememberConversationPrefsLocked(replace)
 	}
-	f := loadProjectsFile()
-	if scope == scopeAutomation {
-		f.AutomationTopics = prependUniqueString(f.AutomationTopics, topicID)
-		_ = saveProjectsFile(f)
-	} else if workspaceRoot == "" {
-		f.GlobalTopics = prependUniqueString(f.GlobalTopics, topicID)
-		_ = saveProjectsFile(f)
+	next, err := a.newBlankTabLocked(scope, root)
+	if err != nil {
+		a.recentPrefs = previousPrefs
+		return nil, err
+	}
+	order := a.orderedTabIDsLocked()
+	previousOrder, previousActive := a.tabOrder, a.activeTabID
+	if replace == nil {
+		order = append(order, next.ID)
 	} else {
-		for i, p := range f.Projects {
-			if p.Root == workspaceRoot {
-				f.Projects[i].Topics = prependUniqueString(p.Topics, topicID)
-				_ = saveProjectsFile(f)
+		for i, id := range order {
+			if id == replace.ID {
+				order[i] = next.ID
 				break
 			}
 		}
+		delete(a.tabs, replace.ID)
 	}
+	a.tabs[next.ID] = next
+	a.tabOrder = order
+	if replace == nil || previousActive == replace.ID {
+		// Do not change native presentation until the selection is durable.
+		a.activeTabID = next.ID
+	} else {
+		// A background /new inherits its own preferences without changing
+		// the foreground selection or the defaults for the next UI tab.
+		a.recentPrefs = previousPrefs
+	}
+	if err := a.saveTabsLocked(); err != nil {
+		delete(a.tabs, next.ID)
+		if replace != nil {
+			a.tabs[replace.ID] = replace
+		}
+		a.tabOrder, a.activeTabID, a.recentPrefs = previousOrder, previousActive, previousPrefs
+		if cleanupErr := removeTopicIndex(next.TopicID); cleanupErr != nil {
+			return nil, fmt.Errorf("%w (new topic cleanup: %v)", err, cleanupErr)
+		}
+		return nil, err
+	}
+	a.syncBrowserOwnerLocked(previousActive)
+	return next, nil
+}
 
-	tabID := a.newUniqueTabIDLocked()
-	actualRoot := workspaceRoot
+// A new topic needs a new runtime owner as well as a persistent topic key.
+// Both new-session entry points use the same defaults and independent roots.
+func (a *App) newBlankTabLocked(scope, workspaceRoot string) (*WorkspaceTab, error) {
+	topicID := newTopicID()
 	if scope == "global" {
 		var err error
-		actualRoot, err = ensureIndependentWorkspaceRoot(topicID)
+		workspaceRoot, err = ensureIndependentWorkspaceRoot(topicID)
 		if err != nil {
-			a.mu.Unlock()
-			return TabMeta{}, fmt.Errorf("create independent workspace: %w", err)
+			return nil, fmt.Errorf("create independent workspace: %w", err)
 		}
+	} else if strings.TrimSpace(workspaceRoot) == "" {
+		return nil, fmt.Errorf("workspaceRoot is required")
 	}
-	created = &WorkspaceTab{
+	if err := setTopicCreatedAt(topicTitleRoot(scope, workspaceRoot), topicID, time.Now().UnixMilli()); err != nil {
+		return nil, err
+	}
+	if err := ensureTopicIndexed(scope, workspaceRoot, topicID, defaultTopicTitle, topicTitleSourceAuto); err != nil {
+		return nil, err
+	}
+	tabID := a.newUniqueTabIDLocked()
+	created := &WorkspaceTab{
 		ID:               tabID,
 		Scope:            scope,
-		WorkspaceRoot:    actualRoot,
+		WorkspaceRoot:    workspaceRoot,
 		TopicID:          topicID,
 		TopicTitle:       topicTitleForTab(scope, workspaceRoot, topicID),
 		mode:             "normal",
@@ -1553,29 +1614,22 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 		created.enhancedMode = false
 	}
 	created.sink = &tabEventSink{tabID: tabID, app: a}
-	a.tabs[tabID] = created
-	a.tabOrder = append(a.tabOrder, tabID)
-	a.activeTabID = tabID
-	a.saveTabsLocked()
-	meta := a.tabMeta(created, true)
-	a.mu.Unlock()
-
-	a.markAssistantMemoryPendingForCandidate(leave, true)
-	a.startTabControllerBuild(created)
-	a.emitProjectTreeChanged()
-	return meta, nil
+	return created, nil
 }
 
 // blankTabMatchesTargetLocked returns true if tab is a reusable blank tab
 // matching the given scope/project root — no running controller, no real history.
 func (a *App) blankTabMatchesTargetLocked(tab *WorkspaceTab, scope, workspaceRoot string) bool {
-	if tab == nil || tab.Scope != scope {
+	if tab == nil || tab.Scope != scope || tab.ReadOnly || tab.pendingSubmitCount > 0 {
 		return false
 	}
 	if scope == "global" {
 		return false
 	}
 	if scope == "project" && tab.WorkspaceRoot != workspaceRoot {
+		return false
+	}
+	if a.browser.topicHasPages(tab.ID, tab.TopicID, scope, tab.WorkspaceRoot) {
 		return false
 	}
 	if tab.Ctrl == nil {
@@ -1626,12 +1680,48 @@ func (a *App) indexedBlankTopicIDLocked(scope, workspaceRoot string) string {
 		if topicTitleForTab(scope, workspaceRoot, topicID) != defaultTopicTitle {
 			continue
 		}
-		if findTopicSession(config.SessionDir(), topicID) != "" {
+		if path, _ := locationForTopic(scope, workspaceRoot).findSession(topicID); path != "" {
+			continue
+		}
+		if a.browser.topicHasPages("", topicID, scope, workspaceRoot) {
 			continue
 		}
 		return topicID
 	}
 	return ""
+}
+
+// setActiveTabLocked retires user-only browser UI even if the next
+// conversation has no browser panel and will never present a viewport.
+func (a *App) setActiveTabLocked(id string) {
+	previous := a.activeTabID
+	if previous == id {
+		return
+	}
+	a.activeTabID = id
+	a.syncBrowserOwnerLocked(previous)
+}
+
+func (a *App) syncBrowserOwnerLocked(previous string) {
+	s := a.browser
+	if s == nil || previous == a.activeTabID {
+		return
+	}
+	hide := s.switchOwner(previous, a.activeTabID)
+	if !hide || a.tabs[previous] == nil {
+		// A detached tab is hidden synchronously by releaseDetachedTab.
+		return
+	}
+	go func() {
+		// Wait for the selection transaction to release App.mu. Native
+		// presentation can synchronously call back into the app.
+		a.mu.RLock()
+		stillOpen := a.tabs[previous] != nil && a.activeTabID != previous
+		a.mu.RUnlock()
+		if stillOpen {
+			s.hideBackground(previous)
+		}
+	}()
 }
 
 // SetActiveTab switches the frontend's active tab. A no-op when tabID is
@@ -1647,7 +1737,7 @@ func (a *App) SetActiveTab(tabID string) error {
 		return nil
 	}
 	leave := a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
-	a.activeTabID = tabID
+	a.setActiveTabLocked(tabID)
 	a.saveTabsLocked()
 	a.mu.Unlock()
 	a.markAssistantMemoryPendingForCandidate(leave, true)
@@ -1683,17 +1773,60 @@ func (a *App) ReorderTabs(tabIDs []string) error {
 // removes it. The active tab cannot be closed when it is the last one; the
 // frontend should prompt first.
 func (a *App) CloseTab(tabID string) error {
-	a.mu.Lock()
-	tab, ok := a.tabs[tabID]
-	if !ok {
-		a.mu.Unlock()
+	tab := a.tabByID(tabID)
+	if tab == nil || tab.ID != tabID {
 		return fmt.Errorf("tab %q not found", tabID)
 	}
-	if len(a.tabs) <= 1 {
+	// Serialize with foreground admission, not runtimeMu: an unfinished
+	// build must be discardable even while it is blocked in a provider.
+	tab.submitMu.Lock()
+	a.mu.Lock()
+	if a.tabs[tabID] != tab || tab.closing {
 		a.mu.Unlock()
+		tab.submitMu.Unlock()
+		return fmt.Errorf("tab %q not found", tabID)
+	}
+	remaining := 0
+	for _, other := range a.tabs {
+		if other != tab && !other.closing {
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		a.mu.Unlock()
+		tab.submitMu.Unlock()
 		return fmt.Errorf("cannot close the last tab")
 	}
+	tab.closing = true
+	generation := tab.beginRuntimeChangeLocked()
+	ctrl := tab.Ctrl
 	leave := a.assistantMemoryCandidateForTabLocked(tab)
+	a.mu.Unlock()
+	tab.submitMu.Unlock()
+
+	// Keep the owner registered until the old turn's final save has run.
+	// Retire also prevents a stale controller reference starting another turn.
+	var err error
+	if ctrl != nil {
+		ctrl.Retire()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = ctrl.WaitIdle(ctx)
+		cancel()
+	}
+	a.mu.Lock()
+	if a.tabs[tabID] != tab || tab.Ctrl != ctrl || tab.runtimeGeneration != generation {
+		a.mu.Unlock()
+		return fmt.Errorf("conversation changed while closing; try again")
+	}
+	// A replacement owner may have taken over the same path while we waited.
+	if err == nil && ctrl != nil {
+		err = ctrl.Snapshot()
+	}
+	if err != nil {
+		tab.closing, tab.runtimeReconfiguring = false, false
+		a.mu.Unlock()
+		return fmt.Errorf("could not finish closing conversation; retry close: %w", err)
+	}
 	ordered := a.orderedTabIDsLocked()
 	closedIndex := -1
 	for i, id := range ordered {
@@ -1706,7 +1839,7 @@ func (a *App) CloseTab(tabID string) error {
 	a.removeTabOrderLocked(tabID)
 	wasActive := a.activeTabID == tabID
 	if wasActive {
-		a.activeTabID = ""
+		a.setActiveTabLocked("")
 		if len(a.tabOrder) > 0 {
 			nextIndex := closedIndex
 			if nextIndex < 0 {
@@ -1715,26 +1848,87 @@ func (a *App) CloseTab(tabID string) error {
 			if nextIndex >= len(a.tabOrder) {
 				nextIndex = len(a.tabOrder) - 1
 			}
-			a.activeTabID = a.tabOrder[nextIndex]
+			a.setActiveTabLocked(a.tabOrder[nextIndex])
 		}
 	}
 	a.saveTabsLocked()
 	a.mu.Unlock()
 
 	a.markAssistantMemoryPendingForCandidate(leave, true)
-	// Tear down outside the lock.
-	if a.browser != nil {
-		a.browser.closeOwner(tabID)
-	}
+	a.releaseDetachedTab(tab, true)
+	return nil
+}
+
+// Native browser callbacks and controller shutdown can re-enter App. Only
+// call this after detaching the tab and releasing a.mu.
+func (a *App) releaseDetachedTab(tab *WorkspaceTab, snapshotted bool) {
+	a.browser.releaseTabOwner(tab.ID)
 	if tab.Ctrl != nil {
-		tab.Ctrl.Cancel()
-		_ = tab.Ctrl.Snapshot()
+		if !snapshotted {
+			tab.Ctrl.Cancel()
+			_ = tab.Ctrl.Snapshot()
+		}
 		tab.Ctrl.Close()
 	}
 	if tab.sink != nil {
+		a.mu.Lock()
 		tab.sink.ctx = nil // stop further emissions (nil ctx → Emit becomes no-op)
+		a.mu.Unlock()
 	}
-	return nil
+}
+
+func (s *browserService) releaseTabOwner(owner string) {
+	if s == nil {
+		return
+	}
+	// Block stale registration and new tasks before waiting on native calls.
+	// Keep the profile lease until closeOwner has drained the native pages.
+	s.mu.Lock()
+	s.revoked[owner] = true
+	s.paused[owner] = true
+	pages := make(map[string]bool)
+	if o := s.owners[owner]; o != nil {
+		for _, id := range o.tabs {
+			pages[id] = true
+		}
+		if o.task != nil {
+			o.task.budget.stopped = true
+			o.task.cancel()
+		}
+	}
+	s.mu.Unlock()
+
+	// Trash and normal close retain the topic's pages, not its runtime IDs.
+	s.saveMetadata(owner)
+	s.closeOwner(owner)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.paused, owner)
+	if s.shownOwner == owner {
+		s.shownOwner = ""
+	}
+	for profile, task := range s.leases {
+		if task.owner == owner {
+			delete(s.leases, profile)
+		}
+	}
+	for turn, budget := range s.budgets {
+		if budget.owner == owner {
+			budget.stopped = true
+			delete(s.budgets, turn)
+		}
+	}
+	for id, transfer := range s.downloads {
+		if pages[transfer.TabID] && s.tabs[transfer.TabID] == nil {
+			delete(s.downloads, id)
+		}
+	}
+	for id, transfer := range s.uploads {
+		if pages[transfer.TabID] && s.tabs[transfer.TabID] == nil {
+			delete(s.uploads, id)
+		}
+	}
 }
 
 // buildTabController assembles a controller for a tab in the background, the
@@ -1776,7 +1970,6 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 		return
 	}
 	wailsCtx := a.ctx
-	buildCtx := a.bootContext()
 
 	root := tab.WorkspaceRoot
 	if root == "" {
@@ -1789,6 +1982,10 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	cfg, err := config.LoadForRoot(root)
 	if err != nil {
 		a.mu.Lock()
+		if a.tabs[tab.ID] != tab || tab.runtimeGeneration != generation {
+			a.mu.Unlock()
+			return
+		}
 		tab.StartupErr = err.Error()
 		tab.Ready = true
 		a.mu.Unlock()
@@ -1816,17 +2013,20 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	}
 
 	a.mu.Lock()
+	if a.tabs[tab.ID] != tab || tab.runtimeGeneration != generation {
+		a.mu.Unlock()
+		return
+	}
 	tab.model = model
 	tab.Label = model
 	if entry, ok := cfg.ResolveModel(model); ok {
 		tab.effort = restoreTabEffort(entry, requestedModel == model, tab.effort)
 	}
-	a.saveTabsLocked()
-	a.mu.Unlock()
-
 	if tab.sink != nil {
 		tab.sink.ctx = wailsCtx
 	}
+	a.saveTabsLocked()
+	a.mu.Unlock()
 
 	sessionDir := desktopSessionDir(root)
 	topicID := strings.TrimSpace(tab.TopicID)
@@ -1850,7 +2050,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 		}
 	}
 	if topicID != "" {
-		if existingPath, dir := a.findKnownTopicSession(topicID); dir != "" {
+		if existingPath, dir := locationForTopic(tab.Scope, root).findSession(topicID); dir != "" {
 			if tab.Scope == "global" {
 				sourcePath := existingPath
 				if migratedPath, migratedDir, err := ensureGlobalTopicSessionInIndependentRoot(topicID, existingPath); err == nil {
@@ -1875,10 +2075,12 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			sessionDir = dir
 		}
 	}
-	if pinnedDir := tabPinnedSessionDir(tab.SessionPath); pinnedDir != "" {
+	pinned := locationForTopic(tab.Scope, root).pinnedSession(tab.SessionPath, topicID)
+	if pinnedDir := tabPinnedSessionDir(pinned); pinnedDir != "" {
 		if tab.Scope == "global" && topicID != "" {
-			if migratedPath, migratedDir, err := ensureGlobalTopicSessionInIndependentRoot(topicID, tab.SessionPath); err == nil {
+			if migratedPath, migratedDir, err := ensureGlobalTopicSessionInIndependentRoot(topicID, pinned); err == nil {
 				if migratedPath != "" && migratedPath != tab.SessionPath {
+					pinned = migratedPath
 					a.mu.Lock()
 					tab.SessionPath = migratedPath
 					a.saveTabsLocked()
@@ -1898,49 +2100,26 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 		}
 	}
 
-	memoryProfile := conversationMemoryProfile(currentTabPromptMode(tab))
-	assistantStoreDir := ""
-	var extraTools []tool.Tool
-	var turnContext func() string
-	if tab.Scope == scopeAutomation {
-		if store, storeErr := memory.EnsureCanonicalAssistantStore(config.MemoryUserDir()); storeErr == nil {
-			assistantStoreDir = store.Dir
-		} else {
-			a.noticeForTab(tab.ID, fmt.Sprintf("could not prepare shared assistant profile: %v", storeErr))
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          model,
+		WorkspaceRoot:  root,
+		SessionDir:     sessionDir,
+		EffortOverride: cloneStringPtr(tab.effort),
+	})
+	// Boot may outlive a close, a deletion, or a newer build. In particular,
+	// do not resume/prune or create branch metadata for a detached owner.
+	if !a.tabRuntimeGenerationCurrent(tab, generation) {
+		if err == nil {
+			built.ctrl.Close()
 		}
-		if a.conversationBroker != nil {
-			extraTools = a.conversationBroker.Tools(tab.ID, tab.TopicID)
-			turnContext = func() string { return a.conversationBroker.Index(tab.TopicID) }
-		}
-		extraTools = append(extraTools, automationHistoryTool{
-			topicID:     tab.TopicID,
-			currentPath: func() string { return tab.currentSessionPath() },
-		})
+		return
 	}
-	if tab.Scope != scopeAutomation && currentTabPromptMode(tab) == promptModeAssistant {
-		if store, storeErr := memory.EnsureCanonicalAssistantStore(config.MemoryUserDir()); storeErr == nil {
-			assistantStoreDir = store.Dir
-		} else {
-			a.noticeForTab(tab.ID, fmt.Sprintf("could not prepare shared assistant profile: %v", storeErr))
-		}
-	}
-	ctrl, err := a.buildController(buildCtx, boot.Options{
-		Model:                   model,
-		RequireKey:              false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           root,
-		SessionDir:              sessionDir,
-		EffortOverride:          cloneStringPtr(tab.effort),
-		RuntimeProfile:          currentTabPromptMode(tab),
-		MemoryProfile:           memoryProfile,
-		AssistantMemoryStoreDir: assistantStoreDir,
-		ExtraTools:              extraTools,
-		TurnContext:             turnContext,
-		TurnLease:               a.sessionGate.Acquire,
-		RefreshOnLease:          true,
-	}, tab.ID)
 	if err != nil {
 		a.mu.Lock()
+		if a.tabs[tab.ID] != tab || tab.runtimeGeneration != generation {
+			a.mu.Unlock()
+			return
+		}
 		tab.StartupErr = err.Error()
 		tab.Ready = true
 		a.mu.Unlock()
@@ -1948,20 +2127,10 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 		return
 	}
 
-	a.bindControllerDisplayRecorder(ctrl)
-	ctrl.EnableInteractiveApproval()
-	applyTabModeToController(ctrl, tab.mode)
-	if tab.Scope == scopeAutomation && cfg.Desktop.AutomationFullAccess {
-		tab.toolApprovalMode = control.ToolApprovalYolo
-	}
-	applyTabToolApprovalModeToController(ctrl, tab.toolApprovalMode)
-	if tab.Scope == scopeAutomation {
-		ctrl.SetTrustedAutomationAccess(cfg.Desktop.AutomationFullAccess)
-	}
-	ctrl.SetAskWorkflow(tab.askWorkflow)
-	ctrl.SetStepThinking(tab.stepThinking)
-	ctrl.SetGoal(tab.goal)
+	ctrl := built.ctrl
 
+	var path string
+	var interrupted bool
 	if dir := ctrl.SessionDir(); dir != "" {
 		migratedTopics := migrateLegacySessionsIntoGlobalTopics(dir)
 		if len(migratedTopics) > 0 {
@@ -1976,11 +2145,10 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			a.saveTabsLocked()
 			a.mu.Unlock()
 		}
-		var path string
 		// Prefer the exact session file persisted for this tab. Topic lookup is a
 		// compatibility fallback for older desktop-tabs.json files that only stored
 		// topicId and could pick the wrong session when one topic had multiple files.
-		if loaded, pinnedPath, ok := loadPinnedTabSession(dir, tab.SessionPath); ok {
+		if loaded, pinnedPath, ok := loadPinnedTabSession(dir, pinned); ok {
 			if loaded != nil {
 				ctrl.Resume(loaded, pinnedPath)
 			} else {
@@ -1989,7 +2157,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			path = pinnedPath
 		}
 		if path == "" && tab.TopicID != "" {
-			existingPath := findTopicSession(dir, tab.TopicID)
+			existingPath := locationForTopic(tab.Scope, root).findInDir(dir, tab.TopicID)
 			if existingPath != "" {
 				if loaded, err := agent.LoadSession(existingPath); err == nil {
 					ctrl.Resume(loaded, existingPath)
@@ -2001,19 +2169,11 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			path = agent.NewSessionPath(dir, ctrl.Label())
 			ctrl.SetSessionPath(path)
 		}
-		// Write/update scope/session meta.
 		if path != "" {
-			a.persistTabSessionPath(tab, path)
-			if strings.TrimSpace(tab.TopicID) != "" {
-				if err := ensureTopicIndexed(tab.Scope, tab.WorkspaceRoot, tab.TopicID, tab.TopicTitle, loadTopicTitleSource(topicTitleRoot(tab.Scope, tab.WorkspaceRoot), tab.TopicID)); err == nil {
-					a.emitProjectTreeChanged()
-				}
-			}
 			// Restore existing telemetry if resuming a session.
 			telemetryPath := path + ".telemetry.json"
 			if snapshot := compatibleSessionTelemetry(ctrl, loadTelemetry(telemetryPath)); len(snapshot.ReadFiles) > 0 || snapshot.Usage.RequestCount > 0 || len(snapshot.Turns) > 0 || len(snapshot.RuntimeSwitches) > 0 || len(snapshot.RiskReviews) > 0 {
-				runtimeSwitches, interrupted := interruptRuntimeSwitches(snapshot.RuntimeSwitches, time.Now().UnixMilli())
-				snapshot.RuntimeSwitches = runtimeSwitches
+				snapshot.RuntimeSwitches, interrupted = interruptRuntimeSwitches(snapshot.RuntimeSwitches, time.Now().UnixMilli())
 				tab.telemMu.Lock()
 				tab.telemetrySessionID = ctrl.SessionIdentity()
 				tab.readTelemetry = snapshot.ReadFiles
@@ -2023,9 +2183,6 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 				tab.runtimeSwitches = snapshot.RuntimeSwitches
 				tab.riskReviews = snapshot.RiskReviews
 				tab.telemMu.Unlock()
-				if interrupted {
-					_ = saveTelemetry(telemetryPath, tab.telemetrySnapshot())
-				}
 			}
 		}
 	}
@@ -2036,16 +2193,40 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 		ctrl.Close()
 		return
 	}
-	tab.Ctrl = ctrl
+	built.installLocked(tab)
 	tab.Label = ctrl.Label()
 	tab.Ready = true
 	tab.StartupErr = ""
+	indexed := false
+	if path != "" {
+		// Publish the session path and topic while the generation is still
+		// pinned. A later close must not race an out-of-lock index write.
+		tab.persistInstalledPathLocked(path)
+		a.saveTabsLocked()
+		if strings.TrimSpace(tab.TopicID) != "" {
+			indexed = ensureTopicIndexed(tab.Scope, tab.WorkspaceRoot, tab.TopicID, tab.TopicTitle, loadTopicTitleSource(topicTitleRoot(tab.Scope, tab.WorkspaceRoot), tab.TopicID)) == nil
+		}
+		if interrupted {
+			_ = saveTelemetry(path+".telemetry.json", tab.telemetrySnapshot())
+		}
+	}
 	a.mu.Unlock()
 	buildSucceeded = true
+	if indexed {
+		a.emitProjectTreeChanged()
+	}
 	a.emitReady(wailsCtx)
 	if isBrokenAutoTopicTitle(loadTopicTitle(topicTitleRoot(tab.Scope, tab.WorkspaceRoot), tab.TopicID)) &&
 		loadTopicTitleSource(topicTitleRoot(tab.Scope, tab.WorkspaceRoot), tab.TopicID) == topicTitleSourceAuto {
 		go a.maybeAutoTitleTopic(tab)
+	}
+}
+
+// Only after checking both tab owner and generation, before releasing a.mu.
+func (tab *WorkspaceTab) persistInstalledPathLocked(path string) {
+	if path = canonicalTabSessionPath(path); path != "" {
+		tab.SessionPath = path
+		_ = saveTabSessionMeta(tab, path)
 	}
 }
 
@@ -2059,11 +2240,17 @@ func (a *App) beginTabRuntimeReconfigure(tab *WorkspaceTab) uint64 {
 	}
 	defer done()
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.tabs[tab.ID] != tab || tab.closing {
+		return 0
+	}
+	return tab.beginRuntimeChangeLocked()
+}
+
+func (tab *WorkspaceTab) beginRuntimeChangeLocked() uint64 {
 	tab.runtimeGeneration++
 	tab.runtimeReconfiguring = true
-	generation := tab.runtimeGeneration
-	a.mu.Unlock()
-	return generation
+	return tab.runtimeGeneration
 }
 
 func (a *App) tabRuntimeGenerationCurrent(tab *WorkspaceTab, generation uint64) bool {
@@ -2085,7 +2272,7 @@ func (a *App) finishTabRuntimeReconfigure(tab *WorkspaceTab, generation uint64, 
 	}
 	defer done()
 	a.mu.Lock()
-	if tab.runtimeGeneration != generation {
+	if generation == 0 || a.tabs[tab.ID] != tab || tab.runtimeGeneration != generation {
 		a.mu.Unlock()
 		return
 	}
@@ -2109,7 +2296,23 @@ func (a *App) drainRuntimeSubmits(tab *WorkspaceTab, queued []pendingRuntimeSubm
 	defer done()
 	for _, pending := range queued {
 		for {
-			releaseIdentity, err := a.beginIdentityAdmission(tab.ID)
+			a.mu.RLock()
+			current := a.tabs[tab.ID] == tab && !tab.closing && pending.epoch == tab.pendingSubmitEpoch
+			a.mu.RUnlock()
+			if !current {
+				return
+			}
+			releaseIdentity, err := a.beginToolLibraryAdmission(tab.ID, pending.input)
+			// An accepted queue entry survives the previous turn. Rebuild only
+			// once the tab is idle, without cancelling the turn or the queue.
+			if err == errToolLibraryBusy {
+				select {
+				case <-time.After(50 * time.Millisecond):
+					continue
+				case <-a.bootContext().Done():
+					return
+				}
+			}
 			if err != nil {
 				a.mu.Lock()
 				if a.tabs[tab.ID] == tab && pending.epoch == tab.pendingSubmitEpoch {
@@ -2123,7 +2326,7 @@ func (a *App) drainRuntimeSubmits(tab *WorkspaceTab, queued []pendingRuntimeSubm
 			}
 			tab.submitMu.Lock()
 			a.mu.Lock()
-			valid := a.tabs[tab.ID] == tab && pending.epoch == tab.pendingSubmitEpoch
+			valid := a.tabs[tab.ID] == tab && !tab.closing && pending.epoch == tab.pendingSubmitEpoch
 			a.mu.Unlock()
 			if !valid {
 				tab.submitMu.Unlock()
@@ -2141,7 +2344,20 @@ func (a *App) drainRuntimeSubmits(tab *WorkspaceTab, queued []pendingRuntimeSubm
 				if display == "" {
 					display = pending.input
 				}
-				a.submitAdmittedController(ctrl, display, pending.input)
+				if strings.TrimSpace(pending.input) == "/new" {
+					// Consume only this reservation before /new checks for
+					// competing submissions. Keep the drain's work admission.
+					a.mu.Lock()
+					if tab.pendingSubmitCount > 0 {
+						tab.pendingSubmitCount--
+					}
+					a.mu.Unlock()
+					a.submitAdmittedController(tab.ID, ctrl, display, pending.input)
+					tab.submitMu.Unlock()
+					releaseIdentity()
+					break
+				}
+				a.submitAdmittedController(tab.ID, ctrl, display, pending.input)
 				a.mu.Lock()
 				tab.launchedPendingID = pendingSubmitID(tab)
 				tab.launchedPendingTurn = ctrl.TurnStatus().TurnID
@@ -2303,15 +2519,15 @@ func (a *App) scheduleTabSnapshot(tabID string) {
 
 func (a *App) tabSnapshotLoop(tab *WorkspaceTab) {
 	for {
+		tab.submitMu.Lock()
 		a.mu.RLock()
 		ctrl := tab.Ctrl
+		current := a.tabs[tab.ID] == tab && !tab.closing && !tab.runtimeReconfiguring
 		a.mu.RUnlock()
-		if ctrl != nil {
-			if err := ctrl.Snapshot(); err == nil {
-				if !a.maybeAutoTitleTopic(tab) {
-					a.emitProjectTreeChanged()
-				}
-			}
+		saved := current && ctrl != nil && ctrl.Snapshot() == nil
+		tab.submitMu.Unlock()
+		if saved && !a.maybeAutoTitleTopic(tab) {
+			a.emitProjectTreeChanged()
 		}
 		tab.saveMu.Lock()
 		if tab.saveAgain {
@@ -2335,6 +2551,10 @@ func (a *App) maybeAutoTitleTopic(tab *WorkspaceTab) bool {
 		return false
 	}
 	a.mu.RLock()
+	if a.tabs[tab.ID] != tab || tab.closing {
+		a.mu.RUnlock()
+		return false
+	}
 	topicID, workspaceRoot, scope, ctrl, modelRef := tab.TopicID, tab.WorkspaceRoot, tab.Scope, tab.Ctrl, tab.model
 	a.mu.RUnlock()
 	if strings.TrimSpace(topicID) == "" || ctrl == nil {
@@ -2376,8 +2596,7 @@ func (a *App) maybeAutoTitleTopic(tab *WorkspaceTab) bool {
 			return false
 		}
 	}
-	a.updateOpenTopicTitle(topicID, nextTitle)
-	a.updateTopicSessionTitles(topicID, nextTitle)
+	a.updateTopicTitles(locationForTopic(scope, workspaceRoot), topicID, nextTitle)
 	a.emitProjectTreeChanged()
 	return true
 }
@@ -2521,14 +2740,15 @@ func (a *App) GenerateTopicTitle(scope, workspaceRoot, topicID string) (string, 
 		}
 	}
 	titleRoot := topicTitleRoot(scope, workspaceRoot)
+	loc := locationForTopic(scope, workspaceRoot)
 	sessionPath := ""
 	modelRef := ""
 	a.mu.RLock()
 	for _, tab := range a.tabs {
-		if tab == nil || tab.TopicID != topicID || tab.Ctrl == nil {
+		if tab == nil || tab.TopicID != topicID || tab.Ctrl == nil || !loc.same(locationForTopic(tab.Scope, tab.WorkspaceRoot)) {
 			continue
 		}
-		sessionPath = tab.Ctrl.SessionPath()
+		sessionPath = loc.pinnedSession(tab.Ctrl.SessionPath(), topicID)
 		modelRef = tab.Ctrl.ContextMetadata().ModelRef
 		if modelRef == "" {
 			modelRef = tab.model
@@ -2537,10 +2757,7 @@ func (a *App) GenerateTopicTitle(scope, workspaceRoot, topicID string) (string, 
 	}
 	a.mu.RUnlock()
 	if sessionPath == "" {
-		sessionPath = findTopicSession(desktopSessionDir(workspaceRoot), topicID)
-	}
-	if sessionPath == "" && scope == "global" {
-		sessionPath = findTopicSession(config.SessionDir(), topicID)
+		sessionPath, _ = loc.findSession(topicID)
 	}
 	if sessionPath == "" {
 		return "", fmt.Errorf("topic %q has no saved session yet", topicID)
@@ -2562,8 +2779,7 @@ func (a *App) GenerateTopicTitle(scope, workspaceRoot, topicID string) (string, 
 	if err := setTopicTitleWithSource(titleRoot, topicID, title, topicTitleSourceAuto); err != nil {
 		return "", err
 	}
-	a.updateOpenTopicTitle(topicID, title)
-	a.updateTopicSessionTitles(topicID, title)
+	a.updateTopicTitles(loc, topicID, title)
 	a.emitProjectTreeChanged()
 	return title, nil
 }
@@ -4052,136 +4268,110 @@ func (a *App) RenameTopic(topicID, title string) error {
 		return fmt.Errorf("Orca 主对话不能重命名")
 	}
 	trimmed := strings.TrimSpace(title)
-	// Find which workspace this topic belongs to by scanning all project topic titles.
-	f := loadProjectsFile()
-	for _, p := range f.Projects {
-		m := loadTopicTitles(p.Root)
-		if _, ok := m[topicID]; ok {
-			if err := setTopicTitle(p.Root, topicID, trimmed); err != nil {
-				return err
-			}
-			a.updateOpenTopicTitle(topicID, trimmed)
-			a.updateTopicSessionTitles(topicID, trimmed)
-			a.emitProjectTreeChanged()
-			return nil
-		}
+	loc, err := a.resolveTopicLocation(topicID)
+	if err != nil {
+		return err
 	}
-	// Check automation before global; its metadata lives in the canonical
-	// automation workspace root.
-	automationRoot := automationWorkspaceRoot()
-	if m := loadTopicTitles(automationRoot); m[topicID] != "" {
-		if err := setTopicTitle(automationRoot, topicID, trimmed); err != nil {
-			return err
-		}
-		a.updateOpenTopicTitle(topicID, trimmed)
-		a.updateTopicSessionTitles(topicID, trimmed)
-		a.emitProjectTreeChanged()
-		return nil
+	if _, indexed := loadTopicTitles(loc.root)[topicID]; indexed {
+		err = setTopicTitle(loc.root, topicID, trimmed)
+	} else {
+		err = ensureTopicIndexed(loc.scope, loc.root, topicID, trimmed, topicTitleSourceManual)
 	}
-	// Check global.
-	m := loadTopicTitles("")
-	if _, ok := m[topicID]; ok {
-		if err := setTopicTitle("", topicID, trimmed); err != nil {
-			return err
-		}
-		a.updateOpenTopicTitle(topicID, trimmed)
-		a.updateTopicSessionTitles(topicID, trimmed)
-		a.emitProjectTreeChanged()
-		return nil
+	if err != nil {
+		return err
 	}
-	if scope, workspaceRoot, ok := a.findTopicLocation(topicID); ok {
-		if err := ensureTopicIndexed(scope, workspaceRoot, topicID, trimmed, topicTitleSourceManual); err != nil {
-			return err
-		}
-		a.updateOpenTopicTitle(topicID, trimmed)
-		a.updateTopicSessionTitles(topicID, trimmed)
-		a.emitProjectTreeChanged()
-		return nil
-	}
-	return fmt.Errorf("topic %q not found", topicID)
+	a.updateTopicTitles(loc, topicID, trimmed)
+	a.emitProjectTreeChanged()
+	return nil
 }
 
 func (a *App) findTopicLocation(topicID string) (string, string, bool) {
-	topicID = strings.TrimSpace(topicID)
-	if topicID == "" {
-		return "", "", false
+	loc, err := a.resolveTopicLocation(strings.TrimSpace(topicID))
+	return loc.scope, loc.root, err == nil
+}
+
+func (owner *topicLocation) include(id string, loc topicLocation) error {
+	if loc.scope == "" || (owner.scope != "" && !owner.same(loc)) {
+		return fmt.Errorf("话题 %q 的工作区归属不明确，无法仅凭话题 ID 操作", id)
+	}
+	*owner = loc
+	return nil
+}
+
+func indexedTopicLocation(id string) (topicLocation, error) {
+	var owner topicLocation
+	f := loadProjectsFile()
+	indexed := func(scope, root string, ids []string) error {
+		_, titled := loadTopicTitles(root)[id]
+		if titled || stringSliceHas(ids, id) {
+			return owner.include(id, locationForTopic(scope, root))
+		}
+		return nil
+	}
+	if err := indexed("global", "", f.GlobalTopics); err != nil {
+		return topicLocation{}, err
+	}
+	if err := indexed(scopeAutomation, automationWorkspaceRoot(), f.AutomationTopics); err != nil {
+		return topicLocation{}, err
+	}
+	for _, p := range f.Projects {
+		if err := indexed("project", p.Root, p.Topics); err != nil {
+			return topicLocation{}, err
+		}
+	}
+	return owner, nil
+}
+
+// ID-only commands must reconcile the index, open tabs and legacy sidecars
+// before taking a snapshot or detaching even one tab.
+func (a *App) resolveTopicLocation(id string) (topicLocation, error) {
+	owner, err := indexedTopicLocation(id)
+	if err != nil {
+		return topicLocation{}, err
 	}
 	a.mu.RLock()
 	for _, tab := range a.tabs {
-		if tab == nil || tab.TopicID != topicID {
-			continue
+		if tab != nil && tab.TopicID == id {
+			if err := owner.include(id, locationForTopic(tab.Scope, tab.WorkspaceRoot)); err != nil {
+				a.mu.RUnlock()
+				return topicLocation{}, err
+			}
 		}
-		scope := tab.Scope
-		workspaceRoot := tab.WorkspaceRoot
-		a.mu.RUnlock()
-		if scope == "global" {
-			return "global", "", true
-		}
-		if scope == scopeAutomation {
-			return scopeAutomation, automationWorkspaceRoot(), true
-		}
-		return "project", normalizeProjectRoot(workspaceRoot), true
 	}
 	a.mu.RUnlock()
-
 	for _, dir := range a.knownSessionDirs() {
-		infos, err := a.cachedSessionInfos(dir)
+		err := visitTopicSessions(dir, id, func(_ string, _ agent.BranchMeta, loc topicLocation) error {
+			return owner.include(id, loc)
+		})
 		if err != nil {
-			continue
-		}
-		for _, info := range infos {
-			if strings.TrimSpace(info.TopicID) != topicID {
-				continue
-			}
-			scope := strings.TrimSpace(info.Scope)
-			if scope == "" {
-				scope = "global"
-			}
-			if scope == "global" {
-				return "global", "", true
-			}
-			if scope == scopeAutomation {
-				return scopeAutomation, automationWorkspaceRoot(), true
-			}
-			return "project", normalizeProjectRoot(info.WorkspaceRoot), true
+			return topicLocation{}, err
 		}
 	}
-	return "", "", false
+	if owner.scope == "" {
+		return topicLocation{}, fmt.Errorf("topic %q not found", id)
+	}
+	return owner, nil
 }
 
-func (a *App) updateOpenTopicTitle(topicID, title string) {
+func (a *App) updateTopicTitles(loc topicLocation, topicID, title string) {
 	if strings.TrimSpace(topicID) == "" || strings.TrimSpace(title) == "" {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for _, tab := range a.tabs {
-		if tab != nil && tab.TopicID == topicID {
+		if tab != nil && tab.TopicID == topicID && loc.same(locationForTopic(tab.Scope, tab.WorkspaceRoot)) {
 			tab.TopicTitle = title
 		}
 	}
-}
-
-func (a *App) updateTopicSessionTitles(topicID, title string) {
-	if strings.TrimSpace(topicID) == "" || strings.TrimSpace(title) == "" {
-		return
-	}
-	for _, dir := range a.knownSessionDirs() {
-		infos, err := a.cachedSessionInfos(dir)
-		if err != nil {
-			continue
-		}
-		for _, info := range infos {
-			if info.TopicID != topicID {
-				continue
+	a.mu.Unlock()
+	for _, dir := range loc.sessionDirs(topicID) {
+		_ = visitTopicSessions(dir, topicID, func(path string, meta agent.BranchMeta, owner topicLocation) error {
+			if loc.same(owner) {
+				meta.TopicTitle = title
+				_ = agent.SaveBranchMetaPreserveUpdated(path, meta)
 			}
-			meta, ok, err := agent.LoadBranchMeta(info.Path)
-			if err != nil || !ok {
-				continue
-			}
-			meta.TopicTitle = title
-			_ = agent.SaveBranchMetaPreserveUpdated(info.Path, meta)
-		}
+			return nil
+		})
 	}
 }
 
@@ -4207,67 +4397,52 @@ func (a *App) emitProjectTreeChanged() {
 	}
 }
 
-// DeleteTopic removes a topic and its title metadata.
+// DeleteTopic removes the topic from the workspace but keeps its session files.
 func (a *App) DeleteTopic(topicID string) error {
 	if isAutomationMainTopic(topicID) {
 		return fmt.Errorf("Orca 主对话不能删除")
 	}
+	return a.removeTopic(topicID, false)
+}
+
+func removeTopicIndex(topicID string) error {
+	// Rollback of a just-created topic runs under App.mu with no open owner.
+	loc, err := indexedTopicLocation(topicID)
+	if err != nil {
+		return err
+	}
+	return loc.removeIndex(topicID)
+}
+
+func (loc topicLocation) removeIndex(topicID string) error {
+	topicIndexMu.Lock()
+	defer topicIndexMu.Unlock()
 	f := loadProjectsFile()
-	found := false
-	for _, p := range f.Projects {
-		m := loadTopicTitles(p.Root)
-		if _, ok := m[topicID]; ok {
-			delete(m, topicID)
-			_ = saveTopicTitles(p.Root, m)
-			sources := loadTopicTitleSources(p.Root)
-			delete(sources, topicID)
-			_ = saveTopicTitleSources(p.Root, sources)
-			deleteTopicCreatedAt(p.Root, topicID)
-			found = true
-			break
-		}
-	}
-	if !found {
-		m := loadTopicTitles(automationWorkspaceRoot())
-		if _, ok := m[topicID]; ok {
-			delete(m, topicID)
-			_ = saveTopicTitles(automationWorkspaceRoot(), m)
-			sources := loadTopicTitleSources(automationWorkspaceRoot())
-			delete(sources, topicID)
-			_ = saveTopicTitleSources(automationWorkspaceRoot(), sources)
-			deleteTopicCreatedAt(automationWorkspaceRoot(), topicID)
-			f.AutomationTopics = removeString(f.AutomationTopics, topicID)
-			found = true
-		}
-	}
-	if !found {
-		m := loadTopicTitles("")
-		if _, ok := m[topicID]; ok {
-			delete(m, topicID)
-			_ = saveTopicTitles("", m)
-			sources := loadTopicTitleSources("")
-			delete(sources, topicID)
-			_ = saveTopicTitleSources("", sources)
-			deleteTopicCreatedAt("", topicID)
-			f.GlobalTopics = removeString(f.GlobalTopics, topicID)
-			found = true
-		}
-	}
-	if !found {
+	titles := loadTopicTitles(loc.root)
+	if _, ok := titles[topicID]; !ok {
 		return fmt.Errorf("topic %q not found", topicID)
 	}
-	// Remove from project topic list.
-	for i, p := range f.Projects {
-		for j, tid := range p.Topics {
-			if tid == topicID {
-				f.Projects[i].Topics = append(f.Projects[i].Topics[:j], f.Projects[i].Topics[j+1:]...)
-				break
+	delete(titles, topicID)
+	if err := saveTopicTitles(loc.root, titles); err != nil {
+		return err
+	}
+	sources := loadTopicTitleSources(loc.root)
+	delete(sources, topicID)
+	_ = saveTopicTitleSources(loc.root, sources)
+	deleteTopicCreatedAt(loc.root, topicID)
+	switch loc.scope {
+	case "global":
+		f.GlobalTopics = removeString(f.GlobalTopics, topicID)
+	case scopeAutomation:
+		f.AutomationTopics = removeString(f.AutomationTopics, topicID)
+	case "project":
+		for i, p := range f.Projects {
+			if sameHistoryPath(p.Root, loc.root) {
+				f.Projects[i].Topics = removeString(p.Topics, topicID)
 			}
 		}
 	}
-	_ = saveProjectsFile(f)
-	a.emitProjectTreeChanged()
-	return nil
+	return saveProjectsFile(f)
 }
 
 // TrashTopic removes a topic from the project tree and moves its saved session
@@ -4275,18 +4450,27 @@ func (a *App) DeleteTopic(topicID string) error {
 // snapshotted and closed so their autosave files can be moved instead of being
 // recreated immediately after deletion.
 func (a *App) TrashTopic(topicID string) error {
-	if strings.TrimSpace(topicID) == "" {
-		return fmt.Errorf("topicID is required")
-	}
 	if isAutomationMainTopic(topicID) {
 		return fmt.Errorf("Orca 主对话不能移入回收站")
 	}
+	return a.removeTopic(topicID, true)
+}
 
+func (a *App) removeTopic(topicID string, trash bool) error {
+	if strings.TrimSpace(topicID) == "" {
+		return fmt.Errorf("topicID is required")
+	}
+	loc, err := a.resolveTopicLocation(topicID)
+	if err != nil {
+		return err
+	}
+	if _, ok := loadTopicTitles(loc.root)[topicID]; !ok {
+		return fmt.Errorf("topic %q not found", topicID)
+	}
 	type topicTab struct {
 		id            string
 		tab           *WorkspaceTab
 		ctrl          *control.Controller
-		sink          *tabEventSink
 		scope         string
 		workspaceRoot string
 	}
@@ -4296,15 +4480,21 @@ func (a *App) TrashTopic(topicID string) error {
 		if tab == nil || tab.TopicID != topicID {
 			continue
 		}
+		if !loc.same(locationForTopic(tab.Scope, tab.WorkspaceRoot)) {
+			a.mu.RUnlock()
+			return fmt.Errorf("conversation changed during removal; try again")
+		}
 		if tab.Ctrl != nil && tab.Ctrl.Running() {
 			a.mu.RUnlock()
-			return fmt.Errorf("can't move a running conversation to trash; stop it first")
+			if trash {
+				return fmt.Errorf("can't move a running conversation to trash; stop it first")
+			}
+			return fmt.Errorf("can't delete a running conversation; stop it first")
 		}
 		openTabs = append(openTabs, topicTab{
 			id:            tab.ID,
 			tab:           tab,
 			ctrl:          tab.Ctrl,
-			sink:          tab.sink,
 			scope:         tab.Scope,
 			workspaceRoot: tab.WorkspaceRoot,
 		})
@@ -4316,10 +4506,6 @@ func (a *App) TrashTopic(topicID string) error {
 			if err := item.ctrl.Snapshot(); err != nil {
 				return err
 			}
-			item.ctrl.Close()
-		}
-		if item.sink != nil {
-			item.sink.ctx = nil
 		}
 	}
 
@@ -4329,11 +4515,24 @@ func (a *App) TrashTopic(topicID string) error {
 		fallbackScope = openTabs[0].scope
 		fallbackRoot = openTabs[0].workspaceRoot
 		a.mu.Lock()
+		// A controller can finish loading or start a turn during Snapshot.
+		// Do not partially detach the group or close a replacement tab.
+		matching := 0
+		for _, tab := range a.tabs {
+			if tab != nil && tab.TopicID == topicID {
+				matching++
+			}
+		}
+		for _, item := range openTabs {
+			if matching != len(openTabs) || a.tabs[item.id] != item.tab || item.tab.TopicID != topicID ||
+				item.tab.Scope != item.scope || item.tab.WorkspaceRoot != item.workspaceRoot || item.tab.Ctrl != item.ctrl ||
+				(item.ctrl != nil && item.ctrl.Running()) {
+				a.mu.Unlock()
+				return fmt.Errorf("conversation changed during removal; try again")
+			}
+		}
 		removedActive := false
 		for _, item := range openTabs {
-			if a.tabs[item.id] != item.tab {
-				continue
-			}
 			if a.activeTabID == item.id {
 				removedActive = true
 			}
@@ -4341,37 +4540,23 @@ func (a *App) TrashTopic(topicID string) error {
 			a.removeTabOrderLocked(item.id)
 		}
 		if removedActive {
-			a.activeTabID = ""
+			a.setActiveTabLocked("")
 			if len(a.tabOrder) > 0 {
-				a.activeTabID = a.tabOrder[0]
+				a.setActiveTabLocked(a.tabOrder[0])
 			}
 		}
 		needsFallback = len(a.tabs) == 0
 		a.saveTabsLocked()
 		a.mu.Unlock()
+		for _, item := range openTabs {
+			a.releaseDetachedTab(item.tab, true)
+		}
 	}
 
-	for _, dir := range a.knownSessionDirs() {
-		infos, err := a.cachedSessionInfos(dir)
-		if err != nil {
-			return err
-		}
-		for _, info := range infos {
-			if info.TopicID != topicID {
-				continue
-			}
-			sessionPath, _, err := validateSessionPath(dir, info.Path)
-			if err != nil {
-				return err
-			}
-			if err := deleteSessionFile(dir, sessionPath); err != nil {
-				return err
-			}
-		}
-	}
-	if err := a.DeleteTopic(topicID); err != nil {
+	if err := a.finishTopicRemoval(loc, topicID, trash); err != nil {
 		return err
 	}
+	a.emitProjectTreeChanged()
 	if needsFallback {
 		if fallbackScope == "global" {
 			fallbackRoot = ""
@@ -4391,7 +4576,57 @@ func (a *App) TrashTopic(topicID string) error {
 			return err
 		}
 	}
-	a.emitProjectTreeChanged()
+	if trash || needsFallback {
+		a.emitProjectTreeChanged()
+	}
+	return nil
+}
+
+// A restore must not republish the topic between the move and index removal.
+// All native close callbacks have finished before entering this section.
+func (a *App) finishTopicRemoval(loc topicLocation, topicID string, trash bool) error {
+	sessionTrashMu.Lock()
+	defer sessionTrashMu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, tab := range a.tabs {
+		if tab != nil && tab.TopicID == topicID {
+			return fmt.Errorf("conversation reopened during removal; try again")
+		}
+	}
+	if trash {
+		if err := a.trashTopicSessions(loc, topicID); err != nil {
+			return err
+		}
+	}
+	return loc.removeIndex(topicID)
+}
+
+func (a *App) trashTopicSessions(loc topicLocation, topicID string) error {
+	digest, hasPages, err := a.browser.trashMetadata(loc, topicID)
+	if err != nil {
+		return err
+	}
+	moved := false
+	for _, dir := range loc.sessionDirs(topicID) {
+		err := visitTopicSessions(dir, topicID, func(path string, _ agent.BranchMeta, owner topicLocation) error {
+			if !loc.same(owner) {
+				return nil
+			}
+			path, key, err := validateSessionPath(dir, path)
+			if err != nil {
+				return err
+			}
+			moved = true
+			return moveSessionToTrash(dir, path, key, digest)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if !moved && hasPages {
+		return loc.trashBrowserOnly(topicID, digest)
+	}
 	return nil
 }
 
@@ -4666,14 +4901,18 @@ func (a *App) SetTopicPinned(topicID string, pinned bool) error {
 	if topicID == "" {
 		return fmt.Errorf("topicID is required")
 	}
+	loc, err := a.resolveTopicLocation(topicID)
+	if err != nil {
+		return err
+	}
 	updated := false
 
 	a.mu.RLock()
 	for _, tab := range a.tabs {
-		if tab == nil || tab.TopicID != topicID {
+		if tab == nil || tab.TopicID != topicID || !loc.same(locationForTopic(tab.Scope, tab.WorkspaceRoot)) {
 			continue
 		}
-		if path := tab.currentSessionPath(); path != "" {
+		if path := loc.pinnedSession(tab.currentSessionPath(), topicID); path != "" {
 			meta, err := agent.EnsureBranchMeta(path)
 			if err == nil {
 				meta.Pinned = pinned
@@ -4684,30 +4923,17 @@ func (a *App) SetTopicPinned(topicID string, pinned bool) error {
 	}
 	a.mu.RUnlock()
 
-	for _, dir := range a.knownSessionDirs() {
-		infos, err := a.cachedSessionInfos(dir)
-		if err != nil {
-			continue
-		}
-		for _, info := range infos {
-			if strings.TrimSpace(info.TopicID) != topicID {
-				continue
-			}
-			meta, ok, err := agent.LoadBranchMeta(info.Path)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				meta, err = agent.EnsureBranchMeta(info.Path)
-				if err != nil {
-					return err
-				}
+	for _, dir := range loc.sessionDirs(topicID) {
+		err := visitTopicSessions(dir, topicID, func(path string, meta agent.BranchMeta, owner topicLocation) error {
+			if !loc.same(owner) {
+				return nil
 			}
 			meta.Pinned = pinned
-			if err := agent.SaveBranchMetaPreserveUpdated(info.Path, meta); err != nil {
-				return err
-			}
 			updated = true
+			return agent.SaveBranchMetaPreserveUpdated(path, meta)
+		})
+		if err != nil {
+			return err
 		}
 	}
 	if !updated {
@@ -5388,44 +5614,191 @@ func (a *App) knownSessionDirs() []string {
 	return out
 }
 
-// findTopicSession scans the session directory for a .jsonl file whose .meta
-// carries the given topicID. Returns the most recently updated match, or ""
-// if no session exists for this topic.
-func findTopicSession(dir, topicID string) string {
-	if topicID == "" || dir == "" {
+// Topic IDs are local to a workspace. Global topics have their own session
+// directory but still share the global title index.
+type topicLocation struct {
+	scope string
+	root  string
+}
+
+func locationForTopic(scope, root string) topicLocation {
+	return topicLocation{scope, normalizeProjectRoot(topicTitleRoot(scope, root))}
+}
+
+func (loc topicLocation) same(other topicLocation) bool {
+	return loc.scope == other.scope && sameHistoryPath(loc.root, other.root)
+}
+
+func (loc topicLocation) sessionDirs(id string) []string {
+	var dirs []string
+	switch loc.scope {
+	case "global":
+		dirs = []string{desktopSessionDir(independentWorkspaceRoot(id)), desktopSessionDir(globalWorkspaceRoot())}
+	case "project", scopeAutomation:
+		if loc.root == "" {
+			return nil
+		}
+		dirs = []string{desktopSessionDir(loc.root)}
+	default:
+		return nil
+	}
+	return uniqueStrings(append(dirs, config.SessionDir()))
+}
+
+func (loc topicLocation) acceptsDir(dir, id string) bool {
+	for _, candidate := range loc.sessionDirs(id) {
+		if sameHistoryPath(candidate, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func branchTopicLocation(meta agent.BranchMeta) (topicLocation, bool) {
+	id := strings.TrimSpace(meta.TopicID)
+	root := strings.TrimSpace(meta.WorkspaceRoot)
+	scope := meta.Scope
+	if scope == "" {
+		scope = "global"
+		if root != "" {
+			scope = "project"
+		}
+	}
+	switch scope {
+	case "project":
+		if !filepath.IsAbs(root) {
+			return topicLocation{}, false
+		}
+	case "global":
+		if root != "" && !sameHistoryPath(root, independentWorkspaceRoot(id)) && !sameHistoryPath(root, globalWorkspaceRoot()) {
+			return topicLocation{}, false
+		}
+	case scopeAutomation:
+		if root != "" && !sameHistoryPath(root, automationWorkspaceRoot()) {
+			return topicLocation{}, false
+		}
+	default:
+		return topicLocation{}, false
+	}
+	return locationForTopic(scope, root), id != "" && id == meta.TopicID
+}
+
+func (loc topicLocation) pinnedSession(path, id string) string {
+	if path == "" || id == "" {
+		return path
+	}
+	dir := tabPinnedSessionDir(path)
+	if dir == "" || !loc.acceptsDir(dir, id) {
 		return ""
 	}
-	entries, err := os.ReadDir(dir)
+	if _, ok := validatePinnedSessionPath(dir, path); !ok {
+		return ""
+	}
+	meta, ok, err := agent.LoadBranchMeta(path)
 	if err != nil {
 		return ""
 	}
-	var bestPath string
-	var bestTime time.Time
+	if ok && (meta.TopicID != "" || meta.WorkspaceRoot != "" || meta.Scope != "") {
+		if meta.TopicID == "" {
+			meta.TopicID = id
+		}
+		owner, valid := branchTopicLocation(meta)
+		if !valid || meta.TopicID != id || !loc.same(owner) {
+			return ""
+		}
+	} else if loc.scope != "global" && sameHistoryPath(dir, config.SessionDir()) {
+		// An unbound shared transcript cannot establish project ownership.
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			return ""
+		}
+	}
+	return path
+}
+
+// Inspect only branch sidecars. A slug collision or a mixed legacy directory
+// must not make a foreign transcript a candidate, even if it is newer.
+func visitTopicSessions(dir, id string, visit func(string, agent.BranchMeta, topicLocation) error) error {
+	if id == "" || dir == "" {
+		return nil
+	}
+	if err := config.ValidateProfileDataPath(dir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".jsonl" {
+		if !historyFileName(e.Name()) || !e.Type().IsRegular() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
 		meta, ok, err := agent.LoadBranchMeta(path)
-		if err != nil || !ok {
+		if err != nil || !ok || meta.TopicID != id {
 			continue
 		}
-		if meta.TopicID != topicID {
+		loc, valid := branchTopicLocation(meta)
+		if !valid || !loc.acceptsDir(dir, id) {
 			continue
 		}
-		if meta.UpdatedAt.After(bestTime) {
-			bestTime = meta.UpdatedAt
-			bestPath = path
+		if err := visit(path, meta, loc); err != nil {
+			return err
 		}
 	}
-	return bestPath
+	return nil
 }
 
-func (a *App) findKnownTopicSession(topicID string) (string, string) {
-	for _, dir := range a.knownSessionDirs() {
-		if path := findTopicSession(dir, topicID); path != "" {
+func (loc topicLocation) findInDir(dir, id string) string {
+	var best string
+	var updated time.Time
+	_ = visitTopicSessions(dir, id, func(path string, meta agent.BranchMeta, owner topicLocation) error {
+		if loc.same(owner) && (best == "" || meta.UpdatedAt.After(updated)) {
+			best, updated = path, meta.UpdatedAt
+		}
+		return nil
+	})
+	return best
+}
+
+func (loc topicLocation) findSession(id string) (string, string) {
+	for _, dir := range loc.sessionDirs(id) {
+		if path := loc.findInDir(dir, id); path != "" {
 			return path, dir
 		}
 	}
 	return "", ""
+}
+
+// Callers that only have a directory must not guess among multiple owners.
+func findTopicSession(dir, topicID string) string {
+	var loc topicLocation
+	var updated time.Time
+	var best string
+	err := visitTopicSessions(dir, topicID, func(path string, meta agent.BranchMeta, owner topicLocation) error {
+		if best != "" && !loc.same(owner) {
+			return fmt.Errorf("ambiguous topic %q", topicID)
+		}
+		if best == "" || meta.UpdatedAt.After(updated) {
+			best, updated, loc = path, meta.UpdatedAt, owner
+		}
+		return nil
+	})
+	if err != nil {
+		return ""
+	}
+	return best
+}
+
+func (a *App) findKnownTopicSession(topicID string) (string, string) {
+	if isAutomationMainTopic(topicID) {
+		return locationForTopic(scopeAutomation, "").findSession(topicID)
+	}
+	loc, err := a.resolveTopicLocation(topicID)
+	if err != nil {
+		return "", ""
+	}
+	return loc.findSession(topicID)
 }

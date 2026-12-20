@@ -86,6 +86,9 @@ type Options struct {
 	// (for example ACP session/new). They are connected eagerly for this
 	// controller but are not persisted to deepseek-orca.toml.
 	ExtraPlugins []plugin.Spec
+	// DisabledMCP is a per-controller snapshot of explicit session opt-outs.
+	// Skip these names before resolving a binary, connecting or registering tools.
+	DisabledMCP map[string]bool
 	// SessionDir overrides where persisted chat transcripts are written. When
 	// empty, the shared CLI/global session directory is used.
 	SessionDir string
@@ -302,9 +305,13 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		return nil, err
 	}
 	outputStylePrompt := ""
-	toolRoutingPolicy := config.BuildActiveToolRoutingPolicy(cfg.ToolLibrary)
+	historySearch, historyRead := enabledHistoryTools(cfg)
+	// Paired guidance is only usable if the allowlist permits both steps.
+	routingLibrary := cfg.ToolLibrary
+	routingLibrary.ConversationSearchEnabled = historySearch && historyRead
+	toolRoutingPolicy := config.BuildActiveToolRoutingPolicy(routingLibrary)
 	if !codingMode {
-		toolRoutingPolicy = config.BuildWorkToolRoutingPolicy(cfg.ToolLibrary)
+		toolRoutingPolicy = config.BuildWorkToolRoutingPolicy(routingLibrary)
 	}
 	if strings.TrimSpace(sysPrompt) == strings.TrimSpace(config.DefaultAgentSystemPrompt) {
 		sysPrompt = ""
@@ -317,13 +324,17 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			outputStylePrompt = outputstyle.Apply("", st)
 		}
 	}
+	trackingPolicy := config.TaskTrackingPolicy
+	if !trackingToolsEnabled(cfg.Tools.Enabled) {
+		trackingPolicy = ""
+	}
 	switch runtimeProfile {
 	case RuntimeProfileAssistant:
-		sysPrompt = promptprofile.AssistantSystemPromptWithCustom(sysPrompt, outputStylePrompt, config.TaskTrackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
+		sysPrompt = promptprofile.AssistantSystemPromptWithCustom(sysPrompt, outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
 	case RuntimeProfileOrca:
-		sysPrompt = promptprofile.OrcaSystemPrompt(outputStylePrompt, config.TaskTrackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
+		sysPrompt = promptprofile.OrcaSystemPrompt(outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
 	default:
-		sysPrompt = promptprofile.CodingSystemPrompt(sysPrompt, outputStylePrompt, config.TaskTrackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
+		sysPrompt = promptprofile.CodingSystemPrompt(sysPrompt, outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
 	}
 
 	// Persistent memory (ORCA.md / AGENTS.md hierarchy + auto-memory index)
@@ -377,9 +388,13 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	searchSpec := builtin.ResolveSearch(cfg.Tools.Search.Engine, cfg.Tools.Search.RgPath, stderr)
 	bashTimeout := time.Duration(cfg.BashTimeoutSeconds()) * time.Second
-	addBuiltins(reg, cfg.Tools.Enabled, cfg.WriteRootsForRoot(root), bashSpec, bashTimeout, searchSpec, stderr, root, proxySpec, config.BuildBashHostToolSteer(cfg.ToolLibrary))
+	addBuiltins(reg, cfg.Tools.Enabled, cfg.WriteRootsForRoot(root), bashSpec, bashTimeout, searchSpec, stderr, root, proxySpec, config.BuildBashHostToolSteer(routingLibrary))
 	builtin.BindBashEnvironment(reg, cfg.EnvironmentSlice())
-	for _, t := range hosttools.Tools(root, cfg.ToolLibrary) {
+	hostTools := hosttools.Tools(root, cfg.ToolLibrary)
+	for _, t := range hostTools {
+		if (t.Name() == "conversation_search" && !historySearch) || (t.Name() == hosttools.ConversationHistoryReadName && !historyRead) {
+			continue
+		}
 		reg.Add(t)
 	}
 	if !codingMode {
@@ -390,7 +405,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	if !codingMode {
 		// Assistant and Orca keep general file/host/Work abilities while omitting
 		// the shell and symbol-editing surfaces reserved for coding sessions.
-		for _, name := range []string{"bash", "bash_output", "kill_shell", "delete_symbol", "delete_range", "complete_step"} {
+		for _, name := range []string{"bash", "bash_output", "kill_shell", "delete_symbol", "delete_range"} {
 			reg.Remove(name)
 		}
 	}
@@ -406,7 +421,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// Partition configured plugins by tier so eager/lazy/background can each
 	// take the path that fits them. User entries default to background: the
 	// session starts immediately while enabled MCP servers warm up.
-	eagerEntries, lazyEntries, bgEntries := partitionByTier(cfg.AutoStartPlugins())
+	eagerEntries, lazyEntries, bgEntries := partitionByTier(opts.autoStartPlugins(cfg))
 
 	// Auto-demote: any eager plugin that has been chronically slow (recent
 	// samples repeatedly hit the blocking startup budget) drops to lazy
@@ -441,7 +456,8 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	//
 	// CodeGraph is fixed to background startup. Legacy tier values are ignored so
 	// enabling it never blocks chat startup.
-	if codingMode && cfg.Codegraph.Enabled {
+	useCodegraph := codingMode && cfg.Codegraph.Enabled && !opts.DisabledMCP["codegraph"]
+	if useCodegraph {
 		bin, ok := codegraph.Resolve(cfg.Codegraph.Path)
 		switch {
 		case ok && !codegraph.IndexableRoot(root):
@@ -493,7 +509,11 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 				Text: "codegraph: not installed — run `orca codegraph install` to enable symbol-graph tools"})
 		}
 	}
-	eagerSpecs = append(eagerSpecs, opts.ExtraPlugins...)
+	for _, spec := range opts.ExtraPlugins {
+		if !opts.DisabledMCP[spec.Name] {
+			eagerSpecs = append(eagerSpecs, spec)
+		}
+	}
 
 	// Apply caller-supplied stderr override to every spec across tiers.
 	if opts.Stderr != nil {
@@ -543,7 +563,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// are available, so the model knows to prefer them for architecture / call-graph
 	// questions over grep/read_file. Also register codegraph tool names in the
 	// subagent allowed-tools list so explore/research/review can use them.
-	if codingMode && cfg.Codegraph.Enabled {
+	if useCodegraph {
 		prefix := plugin.ToolPrefix("codegraph")
 		var cgTools []string
 		for _, name := range reg.Names() {
@@ -589,6 +609,11 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// Sub-agents always run headless: they have no UI to answer a prompt, so they
 	// inherit this same gate.
 	policy := permission.New(cfg.Permissions.Mode, cfg.Permissions.Allow, cfg.Permissions.Ask, cfg.Permissions.Deny)
+	inheritHistoryReadRestrictions(&policy)
+	policy.PatchPaths = builtin.PatchPaths
+	if path, err := filepath.Abs(root); err == nil {
+		policy.WorkspaceDir = path
+	}
 	headlessGate := permission.NewGate(policy, nil)
 
 	// Hooks: load the global settings.json plus the project's (only when trusted —
@@ -674,7 +699,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		}
 		return models
 	}
-	reg.Add(agent.NewTaskTool(execProv, entry.Price, reg, maxSteps,
+	taskTool := agent.NewTaskTool(execProv, entry.Price, reg, maxSteps,
 		entry.ContextWindow, cfg.Agent.SoftCompactRatio, cfg.Agent.CompactRatio, cfg.Agent.CompactForceRatio,
 		cfg.Agent.Temperature, config.ArchiveDir(), "", headlessGate,
 		taskModel, taskEffort, resolveSubagentProvider).
@@ -684,7 +709,20 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		WithProviderEndpointResolver(resolveSubagentEndpoint).
 		WithVisionDefault(cfg.Agent.SubagentModels[config.VisionSubagentRole]).
 		WithVisionFallback(cfg.ResolveVisionModelRef()).
-		WithVision(visionMode, visionStatus, imageLoader))
+		WithVision(visionMode, visionStatus, imageLoader)
+	for _, t := range agent.NewCollaborationTools(taskTool, cfg) {
+		reg.Add(t)
+	}
+
+	sessionDir := opts.SessionDir
+	if sessionDir == "" {
+		sessionDir = config.SessionDir()
+	}
+	ws := builtin.Workspace{Dir: root, WriteRoots: cfg.WriteRootsForRoot(root), Bash: bashSpec, BashTimeout: bashTimeout}
+	runtimeTools := installSessionTools(reg, cfg, ws, sessionDir, codingMode, hostTools, taskTool, headlessGate)
+	sysPrompt += sessionToolGuidance(reg)
+	previousCleanup := cleanup
+	cleanup = func() { runtimeTools.Close(); previousCleanup() }
 
 	// The `remember` tool lets the model persist durable facts to the project's
 	// auto-memory store; `forget` prunes ones that turn out wrong. The saved index
@@ -775,13 +813,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			ArchiveDir:       config.ArchiveDir(),
 			PauseWait:        opts.PauseWait,
 		}, agent.NestedSink(sctx, event.Discard))
-		if err != nil {
-			return "", errors.Join(err, subagentStore.SaveFailed(run))
-		}
-		if err := subagentStore.SaveCompleted(run); err != nil {
-			return "", errors.Join(err, subagentStore.SaveFailed(run))
-		}
-		return agent.FormatSubagentResult(answer, run.Ref, false), nil
+		return subagentStore.Finish(sctx, run, answer, err, false)
 	}
 	skillProfile := func(sk skill.Skill) *event.Profile {
 		model, effort := subagentModelRef(cfg, sk), subagentEffortRef(cfg, sk)
@@ -792,6 +824,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	reg.Add(skill.NewRunSkillTool(skillStore, skillRunner, skillProfile))
 	reg.Add(skill.NewReadSkillTool(skillStore))
+	reg.Add(skill.NewListSkillsTool(skillStore))
 	reg.Add(skill.NewInstallSkillTool(skillStore, nil))
 	reg.Add(installsource.NewTool(installsource.Options{
 		ProjectRoot: root,
@@ -856,6 +889,8 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		ProviderEndpoint:             entry.BaseURL,
 		Gate:                         headlessGate,
 		Hooks:                        hookRunner,
+		RuntimeTools:                 runtimeTools,
+		LegacySystemPrompt:           sysPrompt,
 		Jobs:                         jm,
 		ProjectChecks:                projectChecks,
 		RequirePostWriteVerification: codingMode,
@@ -925,11 +960,10 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 				return nil, fmt.Errorf("planner %q: %w", pm, err)
 			}
 			plannerSess := agent.NewSession(agent.PlannerPromptWithContext(mem.Block()))
-			plannerTools := agent.PlannerToolRegistry(reg)
-			runner = agent.NewCoordinator(plannerProv, plannerSess, pe.Price, plannerTools, agent.Options{
+			// Coordinator filters the registry and checks the executor's live gate.
+			runner = agent.NewCoordinator(plannerProv, plannerSess, pe.Price, reg, agent.Options{
 				MaxSteps:          cfg.Agent.PlannerMaxSteps,
 				MaxStepsKey:       "agent.planner_max_steps",
-				Gate:              headlessGate,
 				ContextWindow:     pe.ContextWindow,
 				ProviderEndpoint:  pe.BaseURL,
 				SoftCompactRatio:  cfg.Agent.SoftCompactRatio,
@@ -953,11 +987,6 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		}
 		classifierMetadata := modelmeta.Resolve(ce, metadataStore)
 		classifier = control.NewProviderAutoPlanClassifier(classifierProv).WithTelemetry(sink, classifierMetadata.Pricing, ce.BaseURL)
-	}
-
-	sessionDir := opts.SessionDir
-	if sessionDir == "" {
-		sessionDir = config.SessionDir()
 	}
 
 	ctrlOpts := control.Options{
@@ -1363,6 +1392,20 @@ func addBuiltins(reg *tool.Registry, enabled, writeRoots []string, bashSpec sand
 			reg.Add(t)
 		}
 	}
+}
+
+func (o Options) autoStartPlugins(cfg *config.Config) []config.PluginEntry {
+	entries := cfg.AutoStartPlugins()
+	if len(o.DisabledMCP) == 0 {
+		return entries
+	}
+	allowed := entries[:0]
+	for _, entry := range entries {
+		if !o.DisabledMCP[entry.Name] {
+			allowed = append(allowed, entry)
+		}
+	}
+	return allowed
 }
 
 // partitionByTier splits configured plugin entries into the three startup

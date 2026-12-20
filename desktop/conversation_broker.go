@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -29,6 +30,36 @@ type ConversationCatalogEntry struct {
 	Preview        string `json:"preview,omitempty"`
 	LastActivityAt int64  `json:"lastActivityAt,omitempty"`
 	Running        bool   `json:"running,omitempty"`
+
+	target brokerTarget
+}
+
+// Topic IDs are only unique within their owner. Never turn a model-provided
+// ID into a path: match it against the current desktop index instead.
+type brokerTarget struct {
+	loc     topicLocation
+	topicID string
+}
+
+const brokerIDPrefix = "conv:"
+
+func (t brokerTarget) id() string {
+	root := t.loc.root
+	if filepath.Separator == '\\' {
+		root = strings.ToLower(root)
+	}
+	sum := sha256.Sum256([]byte(t.loc.scope + "\x00" + root + "\x00" + t.topicID))
+	return fmt.Sprintf("%s%x", brokerIDPrefix, sum[:16])
+}
+
+func (t brokerTarget) matches(tab *WorkspaceTab) bool {
+	if tab == nil || tab.TopicID != t.topicID || tab.Scope != t.loc.scope || t.topicID == "" {
+		return false
+	}
+	if t.loc.scope == "global" {
+		return sameHistoryPath(tab.WorkspaceRoot, independentWorkspaceRoot(t.topicID))
+	}
+	return t.loc.scope == "project" && sameHistoryPath(tab.WorkspaceRoot, t.loc.root)
 }
 
 type DispatchTask struct {
@@ -44,8 +75,21 @@ type DispatchTask struct {
 	cancel            context.CancelFunc
 	sourceTabID       string
 	targetTabID       string
+	target            *brokerTarget
 	targetCtrl        *control.Controller
 	targetSessionPath string
+}
+
+// Caller holds App.mu. A replacement controller must still serve the
+// workspace selected when the instruction was queued.
+func (task *DispatchTask) boundTo(tab *WorkspaceTab, ctrl *control.Controller) bool {
+	if tab == nil || tab.ID != task.targetTabID || tab.closing || tab.ReadOnly || ctrl == nil || tab.Ctrl != ctrl {
+		return false
+	}
+	if task.target == nil {
+		return task.TargetID == "" // Internal tab-only tasks have no catalog ID.
+	}
+	return task.target.matches(tab) && sameHistoryPath(ctrl.WorkspaceRoot(), tab.WorkspaceRoot)
 }
 
 type pendingBrokerPrompt struct {
@@ -126,7 +170,7 @@ func (b *ConversationBroker) Index(sourceTopicID string) string {
 	return strings.TrimSpace(out.String())
 }
 
-func (b *ConversationBroker) Catalog(sourceTopicID string) []ConversationCatalogEntry {
+func (b *ConversationBroker) catalogEntries(sourceTopicID string) []ConversationCatalogEntry {
 	if b == nil || b.app == nil {
 		return nil
 	}
@@ -136,32 +180,14 @@ func (b *ConversationBroker) Catalog(sourceTopicID string) []ConversationCatalog
 		if topicID == "" || topicID == sourceTopicID || scope == scopeAutomation {
 			return
 		}
-		entry := ConversationCatalogEntry{
-			ID:             topicID,
-			Title:          topicTitleForTab(scope, root, topicID),
+		target := brokerTarget{loc: locationForTopic(scope, root), topicID: topicID}
+		entries = append(entries, ConversationCatalogEntry{
+			ID:             target.id(),
 			Scope:          scope,
 			WorkspaceRoot:  root,
 			WorkspaceLabel: workspaceLabel,
-		}
-		path := findTopicSession(desktopSessionDir(conversationWorkspaceRoot(scope, root, topicID)), topicID)
-		if path != "" {
-			if info, ok := sessionInfoForPath(path); ok {
-				entry.Preview = info.Preview
-				entry.LastActivityAt = info.LastActivityAt.UnixMilli()
-			}
-		}
-		b.app.mu.RLock()
-		for _, tab := range b.app.tabs {
-			if tab != nil && tab.TopicID == topicID {
-				entry.Running = tab.Ctrl != nil && tab.Ctrl.Running()
-				if entry.LastActivityAt == 0 {
-					entry.LastActivityAt = loadTopicCreatedAt(topicTitleRoot(scope, root), topicID)
-				}
-				break
-			}
-		}
-		b.app.mu.RUnlock()
-		entries = append(entries, entry)
+			target:         target,
+		})
 	}
 	for _, topicID := range f.GlobalTopics {
 		appendTopic("global", "", "Independent Workspace", topicID)
@@ -170,6 +196,44 @@ func (b *ConversationBroker) Catalog(sourceTopicID string) []ConversationCatalog
 		label := projectDisplayName(project)
 		for _, topicID := range project.Topics {
 			appendTopic("project", project.Root, label, topicID)
+		}
+	}
+	return entries
+}
+
+func (b *ConversationBroker) Catalog(sourceTopicID string) []ConversationCatalogEntry {
+	entries := b.catalogEntries(sourceTopicID)
+	infos := make(map[string]map[string]agent.SessionInfo)
+	for i := range entries {
+		entry := &entries[i]
+		target := entry.target
+		entry.Title = topicTitleForTab(entry.Scope, entry.WorkspaceRoot, target.topicID)
+		if path, dir := target.loc.findSession(target.topicID); path != "" {
+			if infos[dir] == nil {
+				infos[dir] = make(map[string]agent.SessionInfo)
+				sessions, _ := agent.ListSessions(dir)
+				for _, info := range sessions {
+					infos[dir][info.Path] = info
+				}
+			}
+			if info, ok := infos[dir][path]; ok && info.TopicID == target.topicID &&
+				target.loc.same(locationForTopic(info.Scope, info.WorkspaceRoot)) {
+				entry.Preview = info.Preview
+				entry.LastActivityAt = info.LastActivityAt.UnixMilli()
+			}
+		}
+		b.app.mu.RLock()
+		open := false
+		for _, tab := range b.app.tabs {
+			if target.matches(tab) {
+				open = true
+				entry.Running = tab.Ctrl != nil && tab.Ctrl.Running()
+				break
+			}
+		}
+		b.app.mu.RUnlock()
+		if open && entry.LastActivityAt == 0 {
+			entry.LastActivityAt = loadTopicCreatedAt(target.loc.root, target.topicID)
 		}
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -184,26 +248,6 @@ func (b *ConversationBroker) Catalog(sourceTopicID string) []ConversationCatalog
 	return entries
 }
 
-func conversationWorkspaceRoot(scope, root, topicID string) string {
-	if scope == "global" {
-		return independentWorkspaceRoot(topicID)
-	}
-	return root
-}
-
-func sessionInfoForPath(path string) (agent.SessionInfo, bool) {
-	infos, err := agent.ListSessions(filepath.Dir(path))
-	if err != nil {
-		return agent.SessionInfo{}, false
-	}
-	for _, info := range infos {
-		if canonicalTabSessionPath(info.Path) == canonicalTabSessionPath(path) {
-			return info, true
-		}
-	}
-	return agent.SessionInfo{}, false
-}
-
 func formatCatalogTime(ms int64) string {
 	if ms <= 0 {
 		return "unknown"
@@ -212,11 +256,12 @@ func formatCatalogTime(ms int64) string {
 }
 
 func (b *ConversationBroker) Read(sourceTopicID, targetID string, limit int) (string, error) {
-	entry, ok := b.findCatalogEntry(sourceTopicID, targetID)
-	if !ok {
-		return "", fmt.Errorf("conversation %q not found or is not dispatchable", targetID)
+	entry, err := b.findCatalogEntry(sourceTopicID, targetID)
+	if err != nil {
+		return "", err
 	}
-	path := findTopicSession(desktopSessionDir(conversationWorkspaceRoot(entry.Scope, entry.WorkspaceRoot, entry.ID)), entry.ID)
+	entry.Title = topicTitleForTab(entry.Scope, entry.WorkspaceRoot, entry.target.topicID)
+	path, _ := entry.target.loc.findSession(entry.target.topicID)
 	if path == "" {
 		return fmt.Sprintf("Conversation %s has no saved messages yet.", entry.Title), nil
 	}
@@ -254,14 +299,31 @@ func (b *ConversationBroker) Read(sourceTopicID, targetID string, limit int) (st
 	return fmt.Sprintf("Conversation: %s\nWorkspace: %s\n\n%s", entry.Title, entry.WorkspaceLabel, strings.Join(lines, "\n\n")), nil
 }
 
-func (b *ConversationBroker) findCatalogEntry(sourceTopicID, targetID string) (ConversationCatalogEntry, bool) {
+func (b *ConversationBroker) findCatalogEntry(sourceTopicID, targetID string) (ConversationCatalogEntry, error) {
 	targetID = strings.TrimSpace(targetID)
-	for _, entry := range b.Catalog(sourceTopicID) {
-		if entry.ID == targetID {
-			return entry, true
+	legacy := !strings.HasPrefix(targetID, brokerIDPrefix)
+	var match ConversationCatalogEntry
+	for _, entry := range b.catalogEntries(sourceTopicID) {
+		if entry.ID != targetID && !(legacy && entry.target.topicID == targetID) {
+			continue
+		}
+		if match.ID != "" {
+			return ConversationCatalogEntry{}, fmt.Errorf("ambiguous conversation %q; use the workspace-specific id from conversation_list", targetID)
+		}
+		match = entry
+	}
+	if match.ID == "" {
+		return ConversationCatalogEntry{}, fmt.Errorf("conversation %q not found or is not dispatchable", targetID)
+	}
+	// Old tool results contain bare IDs. A closed or unindexed workspace
+	// may still have a conflicting open tab or a legacy branch.
+	if legacy {
+		owner, err := b.app.resolveTopicLocation(targetID)
+		if err != nil || !match.target.loc.same(owner) {
+			return ConversationCatalogEntry{}, fmt.Errorf("cannot verify conversation %q; use its id from conversation_list", targetID)
 		}
 	}
-	return ConversationCatalogEntry{}, false
+	return match, nil
 }
 
 func (b *ConversationBroker) Dispatch(sourceTabID, sourceTopicID, targetID, instruction string) (*DispatchTask, error) {
@@ -275,9 +337,9 @@ func (b *ConversationBroker) Dispatch(sourceTabID, sourceTopicID, targetID, inst
 			done()
 		}
 	}()
-	entry, ok := b.findCatalogEntry(sourceTopicID, targetID)
-	if !ok {
-		return nil, fmt.Errorf("conversation %q not found or is not dispatchable", targetID)
+	entry, err := b.findCatalogEntry(sourceTopicID, targetID)
+	if err != nil {
+		return nil, err
 	}
 	instruction = strings.TrimSpace(instruction)
 	if instruction == "" {
@@ -288,11 +350,13 @@ func (b *ConversationBroker) Dispatch(sourceTabID, sourceTopicID, targetID, inst
 		return nil, err
 	}
 	b.app.mu.RLock()
-	targetCtrl := tab.Ctrl
-	targetSessionPath := ""
-	if targetCtrl != nil {
-		targetSessionPath = targetCtrl.SessionPath()
+	if b.app.tabs[tab.ID] != tab || !entry.target.matches(tab) || !tab.Ready || tab.Ctrl == nil ||
+		tab.closing || tab.ReadOnly || !sameHistoryPath(tab.Ctrl.WorkspaceRoot(), tab.WorkspaceRoot) {
+		b.app.mu.RUnlock()
+		return nil, fmt.Errorf("target conversation changed or is unavailable")
 	}
+	targetCtrl := tab.Ctrl
+	targetSessionPath := targetCtrl.SessionPath()
 	b.app.mu.RUnlock()
 
 	b.mu.Lock()
@@ -306,27 +370,29 @@ func (b *ConversationBroker) Dispatch(sourceTabID, sourceTopicID, targetID, inst
 	now := time.Now().UnixMilli()
 	task := &DispatchTask{
 		ID:                fmt.Sprintf("dispatch_%d_%d", now, b.nextTask),
-		TargetID:          targetID,
+		TargetID:          entry.ID,
 		Status:            "queued",
 		CreatedAt:         now,
 		UpdatedAt:         now,
 		done:              make(chan struct{}),
 		sourceTabID:       sourceTabID,
 		targetTabID:       tab.ID,
+		target:            &entry.target,
 		targetCtrl:        targetCtrl,
 		targetSessionPath: targetSessionPath,
 	}
 	b.tasks[task.ID] = task
-	lock := b.targetLocks[targetID]
+	lock := b.targetLocks[entry.ID]
 	if lock == nil {
 		lock = &sync.Mutex{}
-		b.targetLocks[targetID] = lock
+		b.targetLocks[entry.ID] = lock
 	}
+	queued := cloneDispatchTask(task)
 	b.mu.Unlock()
 
 	transferred = true
 	go func() { defer done(); b.runDispatch(task, tab, lock, instruction) }()
-	return cloneDispatchTask(task), nil
+	return queued, nil
 }
 
 func (b *ConversationBroker) runDispatch(task *DispatchTask, tab *WorkspaceTab, lock *sync.Mutex, instruction string) {
@@ -340,18 +406,53 @@ func (b *ConversationBroker) runDispatch(task *DispatchTask, tab *WorkspaceTab, 
 		return
 	}
 	task.cancel = cancel
-	task.Status = "running"
-	task.UpdatedAt = time.Now().UnixMilli()
+	expected, path := task.targetCtrl, task.targetSessionPath
 	b.mu.Unlock()
 	defer cancel()
 
-	ctrl := task.targetCtrl
-	if ctrl == nil {
+	b.app.mu.RLock()
+	bound := b.app.tabs[task.targetTabID] == tab && task.boundTo(tab, expected)
+	b.app.mu.RUnlock()
+	if !bound || expected.SessionPath() != path {
 		b.finishTask(task, "", fmt.Errorf("target conversation controller is unavailable"))
 		return
 	}
+	if task.target != nil && task.target.loc.pinnedSession(path, task.target.topicID) == "" {
+		b.finishTask(task, "", fmt.Errorf("cannot verify target conversation session ownership"))
+		return
+	}
+	ctrl, err := b.app.refreshToolLibrary(tab, expected)
+	if err != nil {
+		b.finishTask(task, "", err)
+		return
+	}
+	// RunTurn is synchronous. Register the actual target for retirement, but
+	// never hold identity admission across a provider call or an approval.
+	release, err := b.app.beginIdentityAdmission(tab.ID)
+	if err != nil {
+		b.finishTask(task, "", err)
+		return
+	}
+	b.app.mu.RLock()
+	live := b.app.tabs[tab.ID] == tab && task.boundTo(tab, ctrl) && ctrl.SessionPath() == path &&
+		!tab.runtimeReconfiguring && tab.toolLibraryRevision == b.app.toolLibraryRevision
+	b.app.mu.RUnlock()
+	release()
+	if !live {
+		b.finishTask(task, "", errToolLibraryChanged)
+		return
+	}
+	b.mu.Lock()
+	if task.Status == "cancelled" {
+		b.mu.Unlock()
+		return
+	}
+	task.targetCtrl = ctrl
+	task.Status = "running"
+	task.UpdatedAt = time.Now().UnixMilli()
+	b.mu.Unlock()
 	before := len(ctrl.History())
-	err := ctrl.RunTurn(ctx, instruction)
+	err = ctrl.RunTurn(ctx, instruction)
 	if tab.sink != nil {
 		tab.sink.Emit(event.Event{Kind: event.TurnDone, Err: err})
 	}
@@ -553,6 +654,16 @@ func (b *ConversationBroker) Observe(tabID string, ctrl *control.Controller, e e
 			prompt.id = e.Approval.ID
 			delete(b.rejectedPrompts, prompt.id)
 			b.pendingApprovals[e.Approval.ID] = prompt
+		case event.ApprovalResolved:
+			// Manual replies already removed their entry. A mode change or
+			// cancellation resolves the same wait without going through the broker.
+			if pending, ok := b.pendingApprovals[e.Approval.ID]; ok {
+				if pending.taskID != task.ID || pending.ctrl != ctrl {
+					b.mu.Unlock()
+					return
+				}
+				delete(b.pendingApprovals, e.Approval.ID)
+			}
 		case event.AskRequest:
 			prompt.id = e.Ask.ID
 			delete(b.rejectedPrompts, prompt.id)
@@ -562,11 +673,11 @@ func (b *ConversationBroker) Observe(tabID string, ctrl *control.Controller, e e
 	b.mu.Unlock()
 	if sourceSink != nil {
 		switch e.Kind {
-		case event.ToolDispatch, event.ToolProgress, event.ToolResult, event.ApprovalRequest, event.AskRequest:
+		case event.ToolDispatch, event.ToolProgress, event.ToolResult, event.ApprovalRequest, event.ApprovalResolved, event.AskRequest:
 			sourceSink.Emit(e)
 		}
 	}
-	if sourceTabID != "" && !strings.HasPrefix(sourceTabID, "bot:") && sourceTabID != tabID && b.app.ctx != nil && (e.Kind == event.ApprovalRequest || e.Kind == event.AskRequest) {
+	if sourceTabID != "" && !strings.HasPrefix(sourceTabID, "bot:") && sourceTabID != tabID && b.app.ctx != nil && (e.Kind == event.ApprovalRequest || e.Kind == event.ApprovalResolved || e.Kind == event.AskRequest) {
 		runtime.EventsEmit(b.app.ctx, eventChannel, toWireTab(e, sourceTabID))
 	}
 }
@@ -672,29 +783,20 @@ func (b *ConversationBroker) promptTargetIsLiveLocked(prompt pendingBrokerPrompt
 		return true
 	}
 	tab := b.app.tabs[prompt.targetTabID]
-	return tab != nil && tab.Ctrl == prompt.ctrl
+	task := b.tasks[prompt.taskID]
+	return task != nil && task.boundTo(tab, prompt.ctrl)
 }
 
 func (a *App) ensureBrokerTargetTab(entry ConversationCatalogEntry) (*WorkspaceTab, error) {
 	a.mu.RLock()
 	for _, tab := range a.tabs {
-		if tab != nil && tab.TopicID == entry.ID && tab.Scope != scopeAutomation {
+		if entry.target.matches(tab) {
 			a.mu.RUnlock()
 			return waitForBrokerTabReady(a, tab)
 		}
 	}
-	active := a.activeTabID
 	a.mu.RUnlock()
-	var meta TabMeta
-	var err error
-	if entry.Scope == "project" {
-		meta, err = a.OpenProjectTab(entry.WorkspaceRoot, entry.ID)
-	} else {
-		meta, err = a.OpenGlobalTab(entry.ID)
-	}
-	if active != "" {
-		_ = a.SetActiveTab(active)
-	}
+	meta, err := a.openTopicTab(entry.target.loc.scope, entry.target.loc.root, entry.target.topicID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +814,11 @@ func waitForBrokerTabReady(a *App, tab *WorkspaceTab) (*WorkspaceTab, error) {
 	for time.Now().Before(deadline) {
 		a.mu.RLock()
 		ready, ctrl, startupErr := tab.Ready, tab.Ctrl, tab.StartupErr
+		closed := a.tabs[tab.ID] != tab || tab.closing
 		a.mu.RUnlock()
+		if closed {
+			return nil, fmt.Errorf("target conversation was closed while starting")
+		}
 		if ready {
 			if ctrl == nil {
 				return nil, fmt.Errorf("target conversation failed to start: %s", startupErr)
@@ -779,7 +885,7 @@ type conversationReadTool struct {
 
 func (t conversationReadTool) Name() string { return "conversation_read" }
 func (t conversationReadTool) Description() string {
-	return "Read a bounded recent transcript from one engineering conversation. Call this before claiming to know its contents."
+	return "Read a bounded recent transcript from one engineering conversation. Use the exact id from the conversation index, conversation_list or conversation_create. Call this before claiming to know its contents."
 }
 func (t conversationReadTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","required":["conversation_id"],"properties":{"conversation_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":30}}}`)
@@ -803,7 +909,7 @@ type conversationDispatchTool struct {
 
 func (t conversationDispatchTool) Name() string { return "conversation_dispatch" }
 func (t conversationDispatchTool) Description() string {
-	return "Send a task to one existing engineering conversation. Returns a task id immediately; call conversation_wait when the answer depends on the result."
+	return "Send a task to one existing engineering conversation. Use the exact id from the conversation index, conversation_list or conversation_create. Returns a task id immediately; call conversation_wait when the answer depends on the result."
 }
 func (t conversationDispatchTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","required":["conversation_id","instruction"],"properties":{"conversation_id":{"type":"string"},"instruction":{"type":"string"}}}`)
@@ -942,6 +1048,7 @@ func (t conversationCreateTool) Execute(_ context.Context, args json.RawMessage)
 	if err != nil {
 		return "", err
 	}
+	topic.ID = (brokerTarget{loc: locationForTopic(p.Scope, p.Root), topicID: topic.ID}).id()
 	b, _ := json.Marshal(topic)
 	return string(b), nil
 }

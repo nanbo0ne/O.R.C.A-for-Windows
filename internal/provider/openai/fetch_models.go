@@ -86,11 +86,19 @@ func FetchModelMetadata(ctx context.Context, baseURL, apiKey string) ([]ModelMet
 // FetchModelMetadataURL requests an explicit catalog URL without changing its
 // path or query. Base URL callers should use FetchModelMetadata instead.
 func FetchModelMetadataURL(ctx context.Context, endpoint, apiKey string) ([]ModelMetadata, error) {
+	return FetchModelMetadataWithClient(ctx, &http.Client{Timeout: 10 * time.Second}, endpoint, apiKey)
+}
+
+// FetchModelMetadataWithClient allows callers to restrict redirects and network
+// transports without changing the metadata decoder or the process-wide defaults.
+func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoint, apiKey string) ([]ModelMetadata, error) {
+	if cli == nil {
+		return nil, fmt.Errorf("fetch models: missing HTTP client")
+	}
 	u, err := provider.ParseRequestURL(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("fetch models: %w", err)
 	}
-	cli := &http.Client{Timeout: 10 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetch models: build request: %w", err)

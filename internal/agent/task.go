@@ -25,6 +25,14 @@ const DefaultTaskSystemPrompt = `你是由父级编程 Agent 调用的 subagent�
 
 var subagentMetaTools = []string{
 	"task",
+	"ask", "bash_output", "wait", "kill_shell", "conversation_dispatch",
+	"exec_command", "write_stdin", "job_list", "job_output", "job_kill",
+	"node_repl_exec", "python_repl_exec", "read_tool_result", "tool_search",
+	"workflow", "read_pdf", "view_image",
+	"list_skills", "present",
+	"list_agents", "list_subagent_models",
+	"create_goal", "get_goal", "update_goal",
+	"request_user_input_async", "send_message_to_user_async",
 	"run_skill",
 	"read_skill",
 	"install_skill",
@@ -36,9 +44,8 @@ var subagentMetaTools = []string{
 }
 
 // SubagentMetaTools returns the tool names that spawned agents should not inherit
-// from the parent registry unless a future call site deliberately opts into a
-// different boundary. They can spawn or author more agent work, so excluding them
-// preserves one layer of delegation without adding a spawn-count cap.
+// from the parent registry. Keep delegation one layer deep and do not share
+// mutable process handles, result references or parent interaction callbacks.
 func SubagentMetaTools() []string {
 	out := make([]string, len(subagentMetaTools))
 	copy(out, subagentMetaTools)
@@ -57,6 +64,7 @@ type TaskTool struct {
 	prov              provider.Provider
 	pricing           *provider.Pricing
 	parentReg         *tool.Registry
+	foregroundOnly    bool
 	maxSteps          int
 	contextWindow     int
 	softCompactRatio  float64
@@ -86,9 +94,8 @@ type TaskTool struct {
 // NewTaskTool wires a task tool to the parent agent's environment so its
 // sub-agents can use the same provider and tools. sysPrompt is the system
 // prompt every sub-agent starts with; pass "" for DefaultTaskSystemPrompt. gate
-// is the permission gate sub-agents inherit — pass the headless variant so
-// deny rules still bite while autonomous sub-agents are never blocked on an
-// interactive prompt (there is no UI to answer one).
+// is the fallback for headless calls. Interactive delegation instead uses
+// the parent's current gate, including policy changes and cancellation.
 func NewTaskTool(prov provider.Provider, pricing *provider.Pricing, parentReg *tool.Registry,
 	maxSteps, contextWindow int, softCompactRatio, compactRatio, compactForceRatio, temperature float64, archiveDir, sysPrompt string, gate Gate,
 	subagentModel, subagentEffort string, resolveProvider func(string, string) (provider.Provider, *provider.Pricing, int, error)) *TaskTool {
@@ -167,19 +174,27 @@ func (t *TaskTool) WithVision(mode string, capability func(string) string, loade
 func (t *TaskTool) Name() string { return "task" }
 
 func (t *TaskTool) Description() string {
-	return "Spawn a sub-agent for a focused sub-task. The sub-agent runs in its own session with the same provider and a filtered tool list (defaults to every parent tool except subagent/skill meta-tools, so delegation stays one layer deep). Only its final answer is returned. Use this to (a) keep long exploration sequences out of the parent's context budget, or (b) delegate self-contained work like 'find every place that calls X and summarise the patterns'. If the current user-facing answer depends on the sub-agent's research, run it in the foreground or call wait before giving the final answer; do not start a background task and then treat the turn as complete."
+	const purpose = "Delegate focused work to a sub-agent with its own session and filtered tools. It cannot access parent processes or result handles, REPLs, workflows, media readers, goals, prompts or recursive delegation. Only its final answer is returned."
+	if t.foregroundOnly {
+		return purpose + " Foreground only."
+	}
+	return purpose + " If your answer depends on this work, run it in the foreground or call wait before giving the final answer."
 }
 
 func (t *TaskTool) Schema() json.RawMessage {
+	background := ""
+	if !t.foregroundOnly {
+		background = `  "run_in_background":{"type":"boolean","description":"Use only when the user explicitly wants background work or the task is independent. If the current answer needs this research, call wait first to collect the result."},
+`
+	}
 	return json.RawMessage(`{
 "type":"object",
 "properties":{
   "prompt":{"type":"string","description":"What the sub-agent should accomplish. Be specific about the deliverable — the sub-agent does not see this conversation."},
   "description":{"type":"string","description":"Short label for the sub-task (3-7 words). Surfaced in the dispatch line so the user sees what's running."},
-  "tools":{"type":"array","items":{"type":"string"},"description":"Optional tool whitelist. Subagent/skill meta-tools are still excluded so delegation stays one layer deep."},
+  "tools":{"type":"array","items":{"type":"string"},"description":"Optional tool whitelist. Only accessible tools can be inherited. An entirely unavailable list is rejected."},
   "max_steps":{"type":"integer","description":"Optional cap on tool-call rounds. Defaults to half the parent's cap (min 5).","minimum":1},
-  "run_in_background":{"type":"boolean","description":"Run the sub-agent asynchronously: returns a job id immediately and keeps working across turns. Use only when the user explicitly wants background work or when the sub-task is independent of the current answer. If the current answer needs this research, do not final-answer after starting it; call wait first to collect the result. You'll be notified when it finishes."},
-  "model":{"type":"string","description":"Optional model override for the sub-agent (a configured provider/model name)."},
+` + background + `  "model":{"type":"string","description":"Optional model override for the sub-agent (a configured provider/model name)."},
   "effort":{"type":"string","description":"Optional reasoning effort for the sub-agent (e.g. high, max)."},
   "images":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional current-user image names/snapshot paths or workspace image paths (including generated frames). Workspace images require host read and selected-model image-send approval. Only request these when visual inspection is necessary and the selected sub-agent model supports vision."},
   "continue_from":{"type":"string","description":"Optional subagent transcript reference to continue in place. The current kind, prompt persona, tools, model, effort, and workspace must match the saved transcript."},
@@ -263,6 +278,9 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if p.Prompt == "" {
 		return "", fmt.Errorf("prompt is required")
 	}
+	if p.RunInBackground && (t.foregroundOnly || ctx.Value(collaborationChildKey{}) == true && !t.canCollectBackground()) {
+		return "", errors.New("background task unavailable without wait; use foreground delegation")
+	}
 	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" && t.defaultImageModel() == "" {
 		return "", fmt.Errorf("image task requires a model; provide an explicit model")
 	}
@@ -283,6 +301,9 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	}
 
 	subReg := t.buildSubReg(p.Tools)
+	if len(p.Tools) > 0 && len(subReg.Names()) == 0 {
+		return "", fmt.Errorf("none of the requested tools are available to the sub-agent; keep parent-only operations in the parent session")
+	}
 	modelRef, effortRef := t.effectiveProfileForImages(p.Model, p.Effort, len(p.Images) > 0)
 	selectedImages, err := t.selectImages(ctx, p.Images, modelRef)
 	if err != nil {
@@ -300,12 +321,16 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 		return "", fmt.Errorf("sub-agent profile: %w", err)
 	}
 
+	finish := func(runCtx context.Context, answer string, err error) (string, error) {
+		return t.transcripts.Finish(runCtx, run, answer, err, p.RunInBackground)
+	}
+
 	// Background: register a job that runs the sub-agent under the manager's
 	// session context (so it survives this turn) and return immediately. The
 	// sub-agent's tool activity still streams, nested under this call, because the
 	// nested sink captures the parent ID + stream now (not from the job ctx).
 	if p.RunInBackground {
-		jm, ok := jobs.FromContext(ctx)
+		jm, ok := jobs.ScopeFromContext(ctx)
 		if !ok {
 			if run != nil {
 				run.Release()
@@ -322,23 +347,38 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 				return "", err
 			}
 		}
+		if parent != nil {
+			// Preserve accounting on the captured parent turn, but don't send
+			// nested tool output to a replacement conversation.
+			dest := parent
+			parent = &requestLifecycleForwarder{target: dest, Sink: event.FuncSink(func(e event.Event) {
+				switch e.Kind {
+				case event.ChildStarted, event.ChildDone, event.Usage:
+					dest.Emit(e)
+				default:
+					jm.EmitTo(dest, e)
+				}
+			})}
+		}
 		childSink, childDone := taskLifecycleSink(parentID, parent, parentTurnID)
-		job := jm.Start("task", label, func(jobCtx context.Context, _ io.Writer) (string, error) {
+		job, err := jm.Start("task", label, func(jobCtx context.Context, _ io.Writer) (string, error) {
 			defer childDone()
 			defer run.Release()
+			if access, ok := ctx.Value(delegationKey{}).(delegatedAccess); ok {
+				jobCtx = context.WithValue(jobCtx, delegationKey{}, access)
+			}
 			// Carry attribution and its budget lifetime, not foreground cancellation.
 			if parentTurnID != "" {
 				jobCtx = context.WithValue(jobCtx, parentTurnContextKey{}, parentTurnContext{id: parentTurnID, lifetime: parentTurnLifetime})
 			}
 			answer, err := t.runSubSession(jobCtx, p.Prompt, selectedImages, subReg, childSink, maxSteps, prov, pricing, t.subagentEndpoint(modelRef, effortRef), ctxWin, run.Session)
-			if err != nil {
-				return FormatSubagentResult("", run.Ref, true), errors.Join(err, t.transcripts.SaveFailed(run))
-			}
-			if err := t.transcripts.SaveCompleted(run); err != nil {
-				return FormatSubagentResult("", run.Ref, true), errors.Join(err, t.transcripts.SaveFailed(run))
-			}
-			return FormatSubagentResult(answer, run.Ref, false), nil
+			return finish(jobCtx, answer, err)
 		})
+		if err != nil {
+			defer childDone()
+			defer run.Release()
+			return finish(ctx, "", err)
+		}
 		if run != nil && run.Ref != "" {
 			return fmt.Sprintf("Started background task %q (%s).\nSubagent reference: %s\nIt runs across turns; collect its final answer with wait (or wait will return it once done), and you'll be notified when it finishes. If this task is needed for the current user request, call wait before giving the final answer.", job.ID, label, run.Ref), nil
 		}
@@ -350,16 +390,7 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	childSink, childDone := taskLifecycleSink(parentID, parent, parentTurnID)
 	defer childDone()
 	answer, err := t.runSubSession(ctx, p.Prompt, selectedImages, subReg, childSink, maxSteps, prov, pricing, t.subagentEndpoint(modelRef, effortRef), ctxWin, run.Session)
-	if err != nil {
-		return "", errors.Join(err, t.transcripts.SaveFailed(run))
-	}
-	if t.transcripts != nil && run.Ref != "" {
-		if err := t.transcripts.SaveCompleted(run); err != nil {
-			return "", errors.Join(err, t.transcripts.SaveFailed(run))
-		}
-		return FormatSubagentResult(answer, run.Ref, false), nil
-	}
-	return answer, nil
+	return finish(ctx, answer, err)
 }
 
 // Both foreground and background tasks expose the same observed lifecycle.
@@ -581,6 +612,17 @@ func RunSubAgentWithSession(ctx context.Context, prov provider.Provider, reg *to
 func RunSubAgentWithRichSession(ctx context.Context, prov provider.Provider, reg *tool.Registry, sess *Session, input RichInput, opts Options, sink event.Sink) (string, error) {
 	if sess == nil {
 		return "", fmt.Errorf("sub-agent session is nil")
+	}
+	if access, ok := ctx.Value(delegationKey{}).(delegatedAccess); ok {
+		access.child = opts.Gate
+		opts.Gate = access
+		// Foreground tasks must not inherit parent job handles via ctx.
+		ctx = jobs.WithManager(ctx, nil)
+		if access.permit.store != nil && reg != nil && reg.Len() != 0 {
+			reg = FilterRegistry(reg, nil, "read_tool_result")
+			opts.RuntimeTools = newResultRuntime(reg)
+			defer opts.RuntimeTools.Close()
+		}
 	}
 	sub := New(prov, reg, sess, opts, sink)
 	if err := sub.RunRich(ctx, input); err != nil {

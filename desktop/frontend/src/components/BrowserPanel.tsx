@@ -1,6 +1,7 @@
 import { useImperativeHandle, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowLeft, ArrowRight, Check, Copy, Ellipsis, ExternalLink, Globe, Hand, Plus, RotateCw, Search, SquareStop, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
-import { app, onBrowserChanged, onBrowserStateChanged, openExternal as openInSystemBrowser, setBrowserViewport, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
+import { ArrowLeft, ArrowRight, Copy, Ellipsis, ExternalLink, Globe, Hand, MousePointerClick, Plus, RotateCw, Search, SquareStop, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
+import { BrowserConsent } from "./BrowserConsent";
+import { app, onBrowserChanged, onBrowserStateChanged, openExternal as openInSystemBrowser, setBrowserViewport, waitForDesktopTab, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
 import { useT } from "../lib/i18n";
 import { browserTaskLabel } from "../lib/browserTask";
 export interface BrowserPanelHandle {
@@ -72,33 +73,41 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   // previous owner's tab before the layout-effect reset has been rendered.
   const state = snapshot.owner === ownerTabId ? snapshot.state : emptyBrowserState;
   const [address, setAddress] = useState("");
+  const addressDraft = useRef<string | null>(null);
   const [findText, setFindText] = useState("");
   const [toolRow, setToolRow] = useState<"find" | "more" | null>(null);
   const moreOpen = toolRow === "more";
   const findOpen = toolRow === "find";
   const moreRef = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState("");
-  const [pendingAction, setPendingAction] = useState<{ kind: "clear" } | { kind: "external"; url: string } | null>(null);
+  const [surfaceFailed, setSurfaceFailed] = useState(false);
+  const [presentation, setPresentation] = useState(0);
+  const [pendingAction, setPendingAction] = useState<{ kind: 'external' | 'manual'; tab: string; url: string } | null>(null);
   const [nativeCovered, setNativeCovered] = useState(false);
   const [, setVisibilityRevision] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const ownerRef = useRef(ownerTabId);
   const mountedRef = useRef(false);
-  const activationRetryTimer = useRef<number | null>(null);
   const requestGeneration = useRef(0);
   const stateRequest = useRef<{ owner: string; generation: number; promise: Promise<void> } | null>(null);
   const pollRequest = useRef<{ owner: string; promise: Promise<void> } | null>(null);
   const commandRequest = useRef<{ owner: string; promise: Promise<BrowserState | undefined> } | null>(null);
   const initialActivationRequest = useRef<{ owner: string; promise: Promise<void> } | null>(null);
-  const [activationRetry, setActivationRetry] = useState(0);
+  const [activationFailed, setActivationFailed] = useState(false);
   const [activatedOwner, setActivatedOwner] = useState("");
   const panelRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const active = state.tabs.find((tab) => tab.id === state.activeTabId);
   const taskActive = browserTaskRunning(state.taskState);
+  const clearPrompt = state.approval?.kind === "clear";
   const taskLabel = browserTaskLabel(t, state.taskState);
   const shown = visible && !obstructed && !menuOpen && typeof document !== "undefined" && !document.hidden;
-  const nativeVisible = shown && state.supported && activatedOwner === ownerTabId && !state.approval && !state.error && !active?.error && !pendingAction && !nativeCovered;
+  const pageReady = state.pageReady ?? !state.error;
+  const openSaved = () => { if (active && !state.busy) void command("navigate", active.url, {}, active.id); };
+  const hiddenReason = !visible ? "collapsed" : obstructed ? "overlay" : menuOpen ? "menu" : !shown ? "background"
+    : !state.supported ? "unsupported" : !active ? "no-tab" : activatedOwner !== ownerTabId ? "activating"
+    : state.approval || pendingAction ? "confirmation" : !pageReady || active.error ? "not-ready" : nativeCovered ? "picker" : "";
+  const nativeVisible = !hiddenReason;
 
   useLayoutEffect(() => {
     if (ownerRef.current === ownerTabId) return;
@@ -108,8 +117,8 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     pollRequest.current = null;
     commandRequest.current = null;
     initialActivationRequest.current = null;
-    if (activationRetryTimer.current !== null) window.clearTimeout(activationRetryTimer.current);
-    activationRetryTimer.current = null;
+    setActivationFailed(false);
+    addressDraft.current = null;
     setActivatedOwner("");
     setAddress("");
     setFindText("");
@@ -124,9 +133,6 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      requestGeneration.current++;
-      if (activationRetryTimer.current !== null) window.clearTimeout(activationRetryTimer.current);
-      activationRetryTimer.current = null;
     };
   }, []);
 
@@ -135,17 +141,17 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     const activeCommand = commandRequest.current;
     if (activeCommand?.owner === ownerTabId) return activeCommand.promise.then(() => {});
     const pending = stateRequest.current;
-    if (pending?.owner === ownerTabId) return pending.promise;
+    if (pending?.owner === ownerTabId && pending.generation === requestGeneration.current) return pending.promise;
     const generation = ++requestGeneration.current;
     const requestOwner = ownerTabId;
     let promise: Promise<void>;
     promise = (async () => {
       try {
         const next = normalizeBrowserState(await app.GetBrowserState(requestOwner));
-        if (ownerRef.current !== requestOwner || requestGeneration.current !== generation) return;
+        if (!mountedRef.current || ownerRef.current !== requestOwner || requestGeneration.current !== generation) return;
         setSnapshot({ owner: requestOwner, state: next }); setError("");
       } catch (e) {
-        if (ownerRef.current === requestOwner && requestGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
+        if (mountedRef.current && ownerRef.current === requestOwner && requestGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
       } finally {
         if (stateRequest.current?.generation === generation) stateRequest.current = null;
       }
@@ -161,14 +167,18 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     const request = { owner: requestOwner, promise: Promise.resolve(undefined) as Promise<BrowserState | undefined> };
     const promise = (async () => {
       try {
-        const next = normalizeBrowserState(await app.BrowserCommand(requestOwner, { op, tabId: targetTabId ?? (state.activeTabId || undefined), value, ...extra }));
-        if (ownerRef.current !== requestOwner || requestGeneration.current !== generation) return undefined;
+        const taskId = op === "cancelTask" || op === "takeover" ? state.taskId : undefined;
+        const next = normalizeBrowserState(await app.BrowserCommand(requestOwner, { op, tabId: op === "new" ? undefined : targetTabId ?? (state.activeTabId || undefined), taskId, value, ...extra }));
+        if (!mountedRef.current || ownerRef.current !== requestOwner || requestGeneration.current !== generation) return undefined;
         setSnapshot({ owner: requestOwner, state: next }); setError(next.error ?? "");
-        if ((op === "new" || op === "select") && next.supported && next.tabs.length > 0) setActivatedOwner(requestOwner);
+        if ((op === "new" || op === "select" || op === "manualCopy") && next.supported && next.activeTabId && !next.error) {
+          setActivationFailed(false);
+          setActivatedOwner(requestOwner);
+        }
         if (op === "navigate") setToolRow(null);
         return next;
       } catch (e) {
-        if (ownerRef.current === requestOwner && requestGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
+        if (mountedRef.current && ownerRef.current === requestOwner && requestGeneration.current === generation) setError(e instanceof Error ? e.message : String(e));
         return undefined;
       } finally {
         if (commandRequest.current === request) commandRequest.current = null;
@@ -177,7 +187,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     request.promise = promise;
     commandRequest.current = request;
     return promise;
-  }, [ownerTabId, state.activeTabId]);
+  }, [ownerTabId, state.activeTabId, state.taskId]);
 
   useImperativeHandle(panelHandle, () => ({
     operate: (op, id, url) => command(op, url, {}, id),
@@ -185,29 +195,27 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   useEffect(() => { onSnapshot?.(state); }, [onSnapshot, state]);
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
-    if (!visible || !state.supported || !ownerTabId || activatedOwner === ownerTabId || initialActivationRequest.current?.owner === ownerTabId) return;
-    // Reopening a busy tab is a visibility change, not a manual takeover.
-    if (state.busy) {
-      if (browserTaskRunning(state.taskState) && state.tabs.some((tab) => tab.id === state.activeTabId)) setActivatedOwner(ownerTabId);
+    if (!visible || state.approval || !state.supported || !ownerTabId || activatedOwner === ownerTabId) return;
+    // A live document only needs a viewport. Selecting it again races the
+    // owner switch and can clear page errors or invalidate an observation.
+    if ((state.manualOpen || state.pageReady || (state.busy && browserTaskRunning(state.taskState))) && state.tabs.some(tab => tab.id === state.activeTabId)) {
+      setActivationFailed(false);
+      setActivatedOwner(ownerTabId);
       return;
     }
+    if (state.busy || activationFailed || initialActivationRequest.current?.owner === ownerTabId) return;
     const tabId = state.activeTabId || state.tabs[0]?.id;
     const promise = (async () => {
+      await waitForDesktopTab();
+      if (!mountedRef.current || ownerRef.current !== ownerTabId) return;
       const next = await command(tabId ? "select" : "new", undefined, {}, tabId);
       if (!mountedRef.current || ownerRef.current !== ownerTabId || activatedOwner === ownerTabId) return;
-      if (next?.supported && next.tabs.length > 0) {
-        setActivatedOwner(ownerTabId);
-        return;
-      }
-      activationRetryTimer.current = window.setTimeout(() => {
-        activationRetryTimer.current = null;
-        if (!mountedRef.current || ownerRef.current !== ownerTabId || activatedOwner === ownerTabId) return;
-        if (initialActivationRequest.current?.owner === ownerTabId) initialActivationRequest.current = null;
-        setActivationRetry((value) => value + 1);
-      }, 1000);
+      // A lost acknowledgement may still have created a real tab. Never replay
+      // that side effect on a timer; reconcile state before an explicit retry.
+      if (!next?.supported || !next.activeTabId || next.error) setActivationFailed(true);
     })();
     initialActivationRequest.current = { owner: ownerTabId, promise };
-  }, [activationRetry, activatedOwner, command, ownerTabId, state.activeTabId, state.busy, state.supported, state.tabs, state.taskState, visible]);
+  }, [activationFailed, activatedOwner, command, ownerTabId, state.activeTabId, state.approval, state.busy, state.manualOpen, state.pageReady, state.supported, state.tabs, state.taskState, visible]);
   useEffect(() => {
     const update = () => setVisibilityRevision((value) => value + 1);
     document.addEventListener("visibilitychange", update);
@@ -218,6 +226,9 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     const update = () => {
       const surface = viewRef.current?.getBoundingClientRect();
       const open = [...document.querySelectorAll(".modern-chrome__menu[open], [role='menu'], .context-menu, [data-anchored-popover='active'], [role='dialog'], [role='alertdialog'], [role='listbox']")].some((element) => {
+        // Our own confirmations already hide the surface. Keep polling so
+        // a URL change or a revoked request can dismiss a stale prompt.
+        if (panelRef.current?.contains(element)) return false;
         const details = element.closest("details");
         if (details && !details.open) return false;
         if ((element as HTMLElement).hidden || element.getAttribute("aria-hidden") === "true") return false;
@@ -236,11 +247,29 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     return () => { observer.disconnect(); resizeObserver.disconnect(); window.removeEventListener("resize", update); };
   }, [visible]);
   useEffect(() => {
-    const changed = onBrowserChanged(() => { void refresh(); });
+    // Hidden panels do not poll. An event during a read/command can be the
+    // only signal that its return value is already out of date.
+    let active = true;
+    let queued = false;
+    const invalidate = () => {
+      if (!active || queued) return;
+      const reading = stateRequest.current;
+      const pending = commandRequest.current ?? (reading?.generation === requestGeneration.current ? reading : null);
+      if (!pending || pending.owner !== ownerTabId) {
+        void refresh();
+        return;
+      }
+      queued = true;
+      void pending.promise.then(() => {
+        queued = false;
+        invalidate();
+      });
+    };
+    const changed = onBrowserChanged(invalidate);
     const update = onBrowserStateChanged(event => {
-      if (event.ownerTabId === ownerTabId && ownerRef.current === ownerTabId) void refresh();
+      if (event.ownerTabId === ownerTabId && ownerRef.current === ownerTabId) invalidate();
     });
-    return () => { changed(); update(); };
+    return () => { active = false; changed(); update(); };
   }, [refresh, ownerTabId]);
   useEffect(() => {
     if (!shown) return;
@@ -251,48 +280,75 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     }, 1000);
     return () => window.clearInterval(timer);
   }, [ownerTabId, refresh, shown]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setSurfaceFailed(false);
     if (!state.supported) return;
     const panel = panelRef.current;
     if (!panel) return;
+    let disposed = false;
+    let revision = 0;
+    let timer: number | undefined;
+    let retried = false;
     const send = () => {
+      const current = ++revision;
+      window.clearTimeout(timer);
       const rect = viewRef.current?.getBoundingClientRect();
       const visibleNow = Boolean(nativeVisible && rect && rect.width > 0 && rect.height > 0);
       if (!state.supported) return;
       void setBrowserViewport(ownerTabId, {
         x: rect?.left ?? 0, y: rect?.top ?? 0, width: rect?.width ?? 0, height: rect?.height ?? 0,
-        scale: window.devicePixelRatio || 1, visible: visibleNow,
-      }).catch((e: unknown) => { if (ownerRef.current === ownerTabId) setError(e instanceof Error ? e.message : String(e)); });
+        tabId: visibleNow ? state.activeTabId : undefined, scale: window.devicePixelRatio || 1, visible: visibleNow,
+      }).then(() => {
+        if (!disposed && current === revision) {
+          retried = false;
+          setSurfaceFailed(false);
+        }
+      }, () => {
+        if (disposed || current !== revision || ownerRef.current !== ownerTabId || !visibleNow) return;
+        // Re-presenting is idempotent. Never repeat a navigation, form
+        // submission or tab creation to recover a lost surface.
+        if (!retried) {
+          retried = true;
+          timer = window.setTimeout(send, 180);
+        } else {
+          setSurfaceFailed(true);
+        }
+      });
     };
     const observer = new ResizeObserver(send);
     observer.observe(panel);
     if (viewRef.current) observer.observe(viewRef.current);
     window.addEventListener("resize", send);
     send();
-    return () => { observer.disconnect(); window.removeEventListener("resize", send); void setBrowserViewport(ownerTabId, { x: 0, y: 0, width: 0, height: 0, scale: window.devicePixelRatio || 1, visible: false }).catch(() => {}); };
-  }, [ownerTabId, nativeVisible, state.activeTabId, state.supported]);
-  useEffect(() => { setAddress(active?.url ?? ""); }, [active?.id, active?.url]);
+    return () => { disposed = true; window.clearTimeout(timer); observer.disconnect(); window.removeEventListener("resize", send); void setBrowserViewport(ownerTabId, { x: 0, y: 0, width: 0, height: 0, scale: window.devicePixelRatio || 1, visible: false }).catch(() => {}); };
+  }, [ownerTabId, nativeVisible, state.activeTabId, state.supported, presentation]);
+  useEffect(() => { if (addressDraft.current !== active?.id) setAddress(active?.url ?? ""); }, [active?.id, active?.url]);
   useEffect(() => { setToolRow(null); }, [visible, active?.id]);
+  useLayoutEffect(() => {
+    if (!visible || (pendingAction?.kind === 'manual' && state.busy) || state.approval || pendingAction?.tab !== active?.id || pendingAction?.url !== active?.url) setPendingAction(null);
+  }, [visible, active?.id, active?.url, state.approval, state.busy, pendingAction]);
   useEffect(() => { onTaskStateChange?.(browserTaskRunning(state.taskState) ? state.taskState ?? "" : ""); }, [onTaskStateChange, state.taskState]);
 
   const navigate = () => {
     const input = address.trim();
-    if (!input) return;
+    if (!input || state.busy) return;
+    addressDraft.current = null;
     const url = normalizeAddress(input);
     void command("navigate", url);
   };
   const copyAddress = async () => {
     try { await navigator.clipboard.writeText(active?.url ?? address); } catch (e) { setError(e instanceof Error ? e.message : t("browser.copyFailed")); }
   };
-  const openExternal = () => {
+  const confirmAddress = (kind: "external" | "manual") => {
     const url = active?.url;
-    if (url) setPendingAction({ kind: "external", url });
+    if (active && url && /^https?:\/\//i.test(url)) setPendingAction({ kind, tab: active.id, url });
   };
   const confirmAction = () => {
     const action = pendingAction;
     setPendingAction(null);
-    if (action?.kind === "clear") void command("clear");
-    if (action?.kind === "external") openInSystemBrowser(action.url);
+    if (!action || state.approval || action.tab !== active?.id || action.url !== active?.url) return;
+    if (action.kind === "external") openInSystemBrowser(action.url);
+    else if (!state.busy && !active.loading) void command("manualCopy", action.url, {}, action.tab);
   };
   const zoom = (step: -1 | 1) => {
     const factor = nextZoomFactor(active?.zoom || 1, step);
@@ -344,6 +400,13 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     finally { if (ownerRef.current === requestOwner) setNativeCovered(false); }
   };
   const onPanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === "Escape" && (pendingAction || clearPrompt)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (clearPrompt) void command("approve", undefined, { approvalId: state.approval?.id, allow: false });
+      setPendingAction(null);
+      return;
+    }
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
       if (event.key === "Escape" && (moreOpen || findOpen)) {
         event.preventDefault();
@@ -360,7 +423,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       l: () => { const input = panelRef.current?.querySelector<HTMLInputElement>(".browser-panel__address input"); input?.focus(); input?.select(); },
       t: () => { void command("new"); },
       w: () => { if (active) void command("close", undefined, {}, active.id).then(next => { if (next?.tabs.length === 0) onLastClose?.(); }); },
-      r: () => { void command("reload"); },
+      r: () => { if (state.manualOpen) openSaved(); else void command("reload"); },
       f: () => {
         setToolRow("find");
         panelRef.current?.querySelector<HTMLInputElement>(".browser-panel__find input")?.select();
@@ -368,10 +431,15 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       "+": () => zoom(1), "=": () => zoom(1), "-": () => zoom(-1),
     };
     const action = handled[key];
-    if (action) { event.preventDefault(); event.stopPropagation(); action(); }
+    if (action) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (state.manualOpen && ["f", "+", "=", "-"].includes(key)) return;
+      if (!state.busy || key === "l") action();
+    }
   };
 
-  return <section className="browser-panel" ref={panelRef} aria-label={t("browser.title")} data-native-visible={nativeVisible} onKeyDown={onPanelKeyDown}>
+  return <section className="browser-panel" ref={panelRef} aria-label={t("browser.title")} data-owner-tab-id={ownerTabId} data-native-visible={nativeVisible && !surfaceFailed} data-hidden-reason={hiddenReason || (surfaceFailed ? "surface" : undefined)} onKeyDown={onPanelKeyDown}>
     {!panelHandle && <div className="browser-panel__tabstrip" role="tablist" aria-label={t("browser.tabs")}>
       {state.tabs.map((tab) => <div className={`browser-panel__tab${tab.id === state.activeTabId ? " browser-panel__tab--active" : ""}`} key={tab.id}>
         <button type="button" role="tab" aria-selected={tab.id === state.activeTabId} title={tab.title || tab.url} onClick={() => void command("select", undefined, {}, tab.id)}>{tab.title || tab.url || t("browser.newTab")}</button>
@@ -380,12 +448,19 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       <button type="button" className="browser-panel__icon" title={t("browser.newTab")} aria-label={t("browser.newTab")} onClick={() => void command("new")}><Plus size={15} /></button>
     </div>}
     <div className="browser-panel__toolbar">
-      <button type="button" className="browser-panel__icon" disabled={!active?.canGoBack} title={t("browser.back")} aria-label={t("browser.back")} onClick={() => void command("back")}><ArrowLeft size={15} /></button>
-      <button type="button" className="browser-panel__icon" disabled={!active?.canGoForward} title={t("browser.forward")} aria-label={t("browser.forward")} onClick={() => void command("forward")}><ArrowRight size={15} /></button>
-      <button type="button" className="browser-panel__icon" title={active?.loading ? t("browser.stop") : t("browser.reload")} aria-label={active?.loading ? t("browser.stop") : t("browser.reload")} onClick={() => void command(active?.loading ? "stop" : "reload")}>{active?.loading ? <SquareStop size={14} /> : <RotateCw size={14} />}</button>
+      <button type="button" className="browser-panel__icon" disabled={state.busy || !active?.canGoBack} title={t("browser.back")} aria-label={t("browser.back")} onClick={() => void command("back")}><ArrowLeft size={15} /></button>
+      <button type="button" className="browser-panel__icon" disabled={state.busy || !active?.canGoForward} title={t("browser.forward")} aria-label={t("browser.forward")} onClick={() => void command("forward")}><ArrowRight size={15} /></button>
+      <button type="button" className="browser-panel__icon" disabled={state.busy || state.manualOpen} title={active?.loading ? t("browser.stop") : t("browser.reload")} aria-label={active?.loading ? t("browser.stop") : t("browser.reload")} onClick={() => void command(active?.loading ? "stop" : "reload")}>{active?.loading ? <SquareStop size={14} /> : <RotateCw size={14} />}</button>
       <form className="browser-panel__address" onSubmit={(e) => { e.preventDefault(); navigate(); }}>
         <Globe size={14} aria-hidden="true" />
-        <input aria-label={t("browser.address")} value={address} onChange={(e) => setAddress(e.target.value)} placeholder={t("browser.addressPlaceholder")} />
+        <input aria-label={t("browser.address")} value={address} readOnly={state.busy}
+          onChange={(e) => { addressDraft.current = active?.id ?? null; setAddress(e.target.value); }}
+          onBlur={() => { addressDraft.current = null; setAddress(active?.url ?? ""); }}
+          onKeyDown={(e) => {
+            if (e.key !== "Escape") return;
+            e.preventDefault(); e.stopPropagation(); addressDraft.current = null;
+            setAddress(active?.url ?? ""); e.currentTarget.select();
+          }} placeholder={t("browser.addressPlaceholder")} />
         <button type="button" title={t("browser.copyAddress")} aria-label={t("browser.copyAddress")} onClick={() => void copyAddress()}><Copy size={13} /></button>
       </form>
       {taskActive && <div className="browser-panel__task" role="group" aria-label={taskLabel}>
@@ -398,17 +473,18 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     </div>
     {/* A flyout over a native HWND would have to hide the page. Reflow the viewport instead. */}
     {moreOpen && <div className="browser-panel__tools" role="group" aria-label={t("browser.more")}>
-      <button type="button" className="browser-panel__icon" title={t("browser.find")} aria-label={t("browser.find")} onClick={() => setToolRow("find")}><Search size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.zoomOut")} aria-label={t("browser.zoomOut")} onClick={() => zoom(-1)}><ZoomOut size={14} /></button>
-      <button type="button" className="browser-panel__zoom" title={t("browser.resetZoom")} aria-label={t("browser.resetZoom")} onClick={() => void command("zoom", "1")}>{Math.round((active?.zoom || 1) * 100)}%</button>
-      <button type="button" className="browser-panel__icon" title={t("browser.zoomIn")} aria-label={t("browser.zoomIn")} onClick={() => zoom(1)}><ZoomIn size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.openExternal")} aria-label={t("browser.openExternal")} onClick={() => { setToolRow(null); openExternal(); }}><ExternalLink size={14} /></button>
-      <button type="button" className="browser-panel__icon" title={t("browser.clearData")} aria-label={t("browser.clearData")} onClick={() => { setToolRow(null); setPendingAction({ kind: "clear" }); }}><Trash2 size={14} /></button>
+      <button type="button" disabled={state.busy || state.manualOpen} className="browser-panel__icon" title={t("browser.find")} aria-label={t("browser.find")} onClick={() => setToolRow("find")}><Search size={14} /></button>
+      <button type="button" disabled={state.busy || state.manualOpen} className="browser-panel__icon" title={t("browser.zoomOut")} aria-label={t("browser.zoomOut")} onClick={() => zoom(-1)}><ZoomOut size={14} /></button>
+      <button type="button" disabled={state.busy || state.manualOpen} className="browser-panel__zoom" title={t("browser.resetZoom")} aria-label={t("browser.resetZoom")} onClick={() => void command("zoom", "1")}>{Math.round((active?.zoom || 1) * 100)}%</button>
+      <button type="button" disabled={state.busy || state.manualOpen} className="browser-panel__icon" title={t("browser.zoomIn")} aria-label={t("browser.zoomIn")} onClick={() => zoom(1)}><ZoomIn size={14} /></button>
+      <button type="button" disabled={state.busy || state.manualOpen || !active || active.loading || !/^https?:\/\//i.test(active.url)} className="browser-panel__icon" title={t("browser.manualCopy")} aria-label={t("browser.manualCopy")} onClick={() => { setToolRow(null); confirmAddress("manual"); }}><MousePointerClick size={14} /></button>
+      <button type="button" disabled={!active || !/^https?:\/\//i.test(active.url)} className="browser-panel__icon" title={t("browser.openExternal")} aria-label={t("browser.openExternal")} onClick={() => { setToolRow(null); confirmAddress("external"); }}><ExternalLink size={14} /></button>
+      <button type="button" disabled={state.busy || Boolean(state.approval)} className="browser-panel__icon" title={t("browser.clearData")} aria-label={t("browser.clearData")} onClick={() => { setToolRow(null); void command("clear"); }}><Trash2 size={14} /></button>
     </div>}
     {findOpen && <form className="browser-panel__find" onSubmit={(e) => { e.preventDefault(); void command("find", findText); }}><input autoFocus aria-label={t("browser.find")} value={findText} onChange={(e) => setFindText(e.target.value)} placeholder={t("browser.find")} /><button type="submit">{t("browser.findNext")}</button><button type="button" aria-label={t("browser.closeFind")} onClick={() => { setToolRow(null); moreRef.current?.focus(); }}><X size={14} /></button></form>}
-    {state.approval && <div className="browser-panel__approval" role="alert"><div><strong>{t("browser.approvalTitle", { origin: state.approval.origin })}</strong><p>{state.approval.reason}</p></div><button type="button" onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: true })}><Check size={14} />{t("browser.allow")}</button><button type="button" onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: false })}>{t("browser.deny")}</button></div>}
-    {pendingAction && <div className="browser-panel__approval" role="alertdialog" aria-modal="true"><div><strong>{pendingAction.kind === "clear" ? t("browser.clearConfirm") : t("browser.openExternalConfirm", { url: pendingAction.url })}</strong></div><button type="button" onClick={confirmAction}>{t("common.confirm")}</button><button type="button" onClick={() => setPendingAction(null)}>{t("common.cancel")}</button></div>}
     {(error || state.error || active?.error) && <div className="browser-panel__error" role="alert">{error || active?.error || state.error}</div>}
+    {state.staleTabId && state.staleTabId === active?.id && !error && !state.error && !active.error &&
+      <div className="browser-panel__notice" role="status">{t("browser.observationExpired")}</div>}
     {state.downloads.length > 0 && <section className="browser-panel__downloads" aria-label={t("browser.downloads")}>
       <h3>{t("browser.downloads")}</h3>
       <ul>{state.downloads.map((download) => {
@@ -445,7 +521,46 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       })}</ul>
     </section>}
     <div className="browser-panel__viewport" ref={viewRef} aria-label={t("browser.nativeSurface")}>
-      {!state.supported && <div className="browser-panel__unsupported"><Globe size={23} /><span>{state.error || t("browser.unsupported")}</span></div>}
+      {state.approval && clearPrompt && <div className="browser-panel__approval" role="alertdialog" aria-modal="true" aria-label={t("browser.clearData")}>
+        <div><strong>{t("browser.clearData")}</strong><p>{t("browser.clearConfirm")}</p></div>
+        <button type="button" autoFocus onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: false })}>{t("common.cancel")}</button>
+        <button type="button" onClick={() => void command("approve", undefined, { approvalId: state.approval?.id, allow: true })}><Trash2 size={14} />{t("browser.clearData")}</button>
+      </div>}
+      {state.approval && !clearPrompt && <BrowserConsent key={state.approval.id} request={state.approval}
+        onDecision={allow => command("approve", undefined, { approvalId: state.approval?.id, allow })} />}
+      {pendingAction && !state.approval && <div className="browser-panel__approval" role="alertdialog" aria-modal="true" aria-labelledby="browser-address-confirm">
+        <div><strong id="browser-address-confirm">{t(pendingAction.kind === "manual" ? "browser.manualCopyConfirm" : "browser.openExternalConfirm", { url: pendingAction.url })}</strong></div>
+        <button type="button" onClick={confirmAction}>{t("common.confirm")}</button>
+        <button type="button" autoFocus onClick={() => setPendingAction(null)}>{t("common.cancel")}</button>
+      </div>}
+      {nativeVisible && surfaceFailed && <div className="browser-panel__recovery" role="alert">
+        <Globe size={22} />
+        <span>{t("browser.surfaceUnavailable")}</span>
+        <button type="button" className="browser-panel__icon" title={t("browser.restoreSurface")} aria-label={t("browser.restoreSurface")}
+          onClick={() => setPresentation(n => n + 1)}><RotateCw size={16}/></button>
+      </div>}
+      {state.supported && state.manualOpen && active && !state.busy && !state.approval && !pendingAction &&
+        <div className="browser-panel__recovery">
+          <Globe size={22} />
+          <span>{t("browser.savedPaused")}</span>
+          <button type="button" className="browser-panel__resume" onClick={openSaved}>
+            <ArrowRight size={14}/>{t("browser.openSaved")}
+          </button>
+        </div>}
+      {state.supported && !state.manualOpen && active?.error && !state.approval && !pendingAction && !activationFailed &&
+        <div className="browser-panel__recovery" role="status">
+          <Globe size={22} /><span>{t("browser.pageUnavailable")}</span>
+          {!state.busy && <button type="button" className="browser-panel__icon" title={t("browser.reload")} aria-label={t("browser.reload")}
+            onClick={() => void command("reload")}><RotateCw size={16}/></button>}
+        </div>}
+      {(!state.supported || activationFailed || (state.busy && !taskActive && !active?.error && !pageReady)) && !state.approval &&
+        <div className="browser-panel__unsupported" role="status">
+          <Globe size={23} />
+          {activationFailed || (state === emptyBrowserState && error)
+            ? <button type="button" className="browser-panel__icon" title={t("browser.retry")} aria-label={t("browser.retry")}
+                onClick={() => void refresh().then(() => { initialActivationRequest.current = null; setActivationFailed(false); })}><RotateCw size={16} /></button>
+            : <span>{state === emptyBrowserState ? t("common.loading") : state.busy ? t("browser.profileBusy") : state.error || t("browser.unsupported")}</span>}
+        </div>}
     </div>
   </section>;
 }

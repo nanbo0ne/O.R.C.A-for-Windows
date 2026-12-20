@@ -41,12 +41,15 @@ type Message struct {
 	// replayed on the next turn when a tool call followed thinking; providers
 	// without signed reasoning (e.g. the openai-compatible ones) leave it empty.
 	// Round-tripped alongside ReasoningContent.
-	ReasoningSignature string         `json:"reasoning_signature,omitempty"`
-	ToolCalls          []ToolCall     `json:"tool_calls,omitempty"`   // set by assistant
-	ToolCallID         string         `json:"tool_call_id,omitempty"` // links a tool result to its call
-	Name               string         `json:"name,omitempty"`         // tool message: tool name
-	Images             []ImageContent `json:"images,omitempty"`       // user message image references; data is hydrated only for requests
-	Files              []FileContent  `json:"files,omitempty"`        // explicitly authorized snapshots; bytes are never persisted
+	ReasoningSignature string     `json:"reasoning_signature,omitempty"`
+	ToolCalls          []ToolCall `json:"tool_calls,omitempty"`   // set by assistant
+	ToolCallID         string     `json:"tool_call_id,omitempty"` // links a tool result to its call
+	Name               string     `json:"name,omitempty"`         // tool message: tool name
+	// ToolResultRefs records host-issued result handles for history replay.
+	// Local metadata only: never an authorization or an extra API field.
+	ToolResultRefs []string       `json:"tool_result_refs,omitempty"`
+	Images         []ImageContent `json:"images,omitempty"` // user message image references; data is hydrated only for requests
+	Files          []FileContent  `json:"files,omitempty"`  // explicitly authorized snapshots; bytes are never persisted
 }
 
 type FileContent struct {

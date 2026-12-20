@@ -35,7 +35,7 @@ func (h *Host) clearProfile(ctx context.Context, id string) error {
 			return
 		}
 		defer raw(unsafe.Pointer(p2), p2.Vtbl.Release)
-		handler := newCOMCallback(true, func(hr, unused uintptr) uintptr {
+		handler := newCOMCompletion(func(hr uintptr) uintptr {
 			if int32(hr) < 0 {
 				done <- fmt.Errorf("browser data clear failed: 0x%x", hr)
 			} else {

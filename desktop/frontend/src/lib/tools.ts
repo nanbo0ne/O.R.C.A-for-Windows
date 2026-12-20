@@ -5,7 +5,7 @@
 // highlight.js) so ToolCard stays a renderer and the main bundle stays light.
 
 import { diffLines } from "./diff";
-import { t } from "./i18n";
+import { t, type Translator } from "./i18n";
 import { extToLang } from "./lang";
 import type { DictKey } from "../locales/en";
 
@@ -18,7 +18,8 @@ export interface ToolDiff {
 
 function parse(args: string): Record<string, unknown> {
   try {
-    return JSON.parse(args) as Record<string, unknown>;
+    const value: unknown = JSON.parse(args);
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   } catch {
     return {};
   }
@@ -28,14 +29,63 @@ function str(a: Record<string, unknown>, key: string): string {
   return typeof a[key] === "string" ? (a[key] as string) : "";
 }
 
-// subjectOf pulls the most informative one-liner out of a call's args — the
-// command for bash, the pattern for search, the path for file tools, the
-// description for a sub-task — so the collapsed row reads at a glance.
+// Dispatch precedes validation, including for rejected calls. Never use a raw
+// shell, URI, directory, or command line as the fallback for a compact label.
+function shellName(value: string): string {
+  const shell = value.toLowerCase();
+  if (shell === "powershell") return "PowerShell";
+  return ["bash", "sh", "pwsh", "cmd"].includes(shell) ? shell : "";
+}
+
+function leaf(path: string): string {
+  if (!path || path.trim() !== path || /[?#\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(path)) return "";
+  if (/^[a-z][\w+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return "";
+  const name = path.split(/[\\/]/).pop() ?? "";
+  return name.length > 80 ? "" : name;
+}
+
+function commandName(command: string): string {
+  const word = command.trim().match(/^(?:&\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/);
+  const executable = leaf(word?.[1] || word?.[2] || word?.[3] || "");
+  return /^[a-z][\w.-]{0,63}$/i.test(executable) ? executable : "";
+}
+
+function sessionLabel(id: string): string {
+  return /^[\w-]+$/.test(id) ? id.slice(0, 11) : "";
+}
+
 export function subjectOf(name: string, args: string): string {
   const a = parse(args);
   switch (name) {
+    case "exec_command":
+    case "host_command":
+      return [shellName(str(a, "shell")), commandName(str(a, "command"))].filter(Boolean).join(" · ");
+    case "job_output":
+    case "write_stdin":
+    case "job_kill":
+      return sessionLabel(str(a, "session_id"));
+    case "workflow":
+      return [str(a, "id"), Array.isArray(a.items) ? countOf(a.items.length, "tool.entryOne", "tool.entryOther") : ""].filter(Boolean).join(" · ");
+    case "apply_patch":
+      return leaf(str(a, "patch").match(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/m)?.[1] ?? "");
+    case "read_file":
+    case "write_file":
+    case "edit_file":
+    case "multi_edit":
+    case "view_image":
+    case "read_pdf":
+      return leaf(str(a, "path") || str(a, "file_path"));
+    case "image_send":
+    case "request_user_input_async":
+      return "";
+    case "present":
+      return Array.isArray(a.paths) ? countOf(a.paths.length, "tool.entryOne", "tool.entryOther") : "";
+    case "list_skills":
+    case "tool_search":
+    case "web_search":
+      return str(a, "query");
     case "bash":
-      return str(a, "command");
+      return commandName(str(a, "command"));
     case "grep":
     case "glob":
       return str(a, "pattern") || str(a, "path");
@@ -51,6 +101,122 @@ export function subjectOf(name: string, args: string): string {
     default:
       return str(a, "path") || str(a, "file_path");
   }
+}
+
+function inputScope(scope: Record<string, unknown>, stop: boolean) {
+  const id = str(scope, "session_id");
+  if (!/^[\w-]+$/.test(id)) return;
+  const bytes = typeof scope.chars === "string" ? new TextEncoder().encode(scope.chars).length : scope.input_bytes;
+  return {
+    session_id: id,
+    input_bytes: typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined,
+    close_stdin: scope.close_stdin === true || undefined,
+    stop: stop || scope.stop === true || undefined,
+  };
+}
+
+// Never echo raw stdin, even in expanded details or malformed older calls.
+export function toolArgsForDisplay(name: string, args: string): string {
+  if (name !== "write_stdin" && name !== "job_kill") return args;
+  const safe = inputScope(parse(args), name === "job_kill");
+  return safe ? JSON.stringify(safe) : "";
+}
+
+interface ApprovalPresentation {
+  summary: string;
+  details: string;
+  fields?: [string, string][];
+  once: boolean;
+}
+
+// Display hints only. The host retains the authoritative scope and decides
+// whether a session/persistent rule is valid; the UI never reconstructs it.
+export function approvalPresentation(name: string, subject: string, tr: Translator = t): ApprovalPresentation {
+  const scope = parse(subject);
+  const value = (key: string) => str(scope, key);
+  const view: ApprovalPresentation = {summary: "", details: subject, once: false};
+  switch (name) {
+    case "exec_command": {
+      const shell = value("shell");
+      const command = value("command");
+      const dir = value("workdir");
+      const program = commandName(command);
+      view.summary = [shellName(shell) || tr("approval.defaultShell"), program || tr("approval.shellScript")].filter(Boolean).join(" · ");
+      if (command) view.fields = [
+        [tr("approval.command"), command],
+        [tr("approval.workdir"), dir || "."],
+        ["Shell", shell || tr("approval.defaultShell")],
+      ];
+      // The wire has no reusable flag. Suppress grants for ambiguous or
+      // protected scopes; only the permission gate can authorize reuse.
+      view.once = !shellName(shell) || !program || !dir ||
+        /[;|&<>\r\n\x60]|\$\(|\b(?:bearer|passwd|password|token|secret|api[_-]?key|access[_-]?token|auth(?:orization)?|credential|cookie|sk-|ghp_)/i.test(command) ||
+        /^(?:rm\s+-[a-z]*r|git\s+(?:push\s+.*-f|reset\s+--hard|clean\s+-f)|chmod\s+(?:-r\s+)?777|chown\s|sudo\s|mkfs|dd\s+if=|fdisk)/i.test(command.trim());
+      break;
+    }
+    case "write_stdin":
+    case "job_kill": {
+      const safe = inputScope(scope, name === "job_kill");
+      view.once = true;
+      view.details = safe ? JSON.stringify(safe) : "";
+      if (!safe) {
+        view.summary = tr("approval.unknownSession");
+        break;
+      }
+      const action = safe.stop ? tr("approval.stopProcess") :
+        [safe.input_bytes ? tr("approval.writeBytes", {n: safe.input_bytes}) : "", safe.close_stdin ? tr("approval.closeInput") : ""]
+          .filter(Boolean).join(" · ") || tr("approval.poll");
+      view.summary = [action, sessionLabel(safe.session_id)].join(" · ");
+      break;
+    }
+    case "image_send": {
+      const model = value("destination_model") || (subject.startsWith("{") ? "" : subject);
+      const from = value("fallback_from");
+      const endpoint = value("destination_endpoint_id");
+      const short = leaf(model);
+      const digest = /^sha256:[0-9a-f]{64}$/i.test(endpoint) ? tr("approval.shortFingerprint", {id: endpoint.slice(7, 17)}) : "";
+      view.summary = [tr(from ? "approval.sendFallback" : "approval.sendImage"), short, digest].filter(Boolean).join(" · ");
+      view.once = true;
+      if (model) {
+        view.fields = [[tr("approval.destination"), model]];
+        if (endpoint) view.fields.push([tr("approval.endpoint"), endpoint]);
+        if (from) view.fields.push([tr("approval.fallbackFrom"), from]);
+      }
+      break;
+    }
+    case "apply_patch": {
+      try {
+        const paths: unknown = JSON.parse(subject);
+        if (Array.isArray(paths) && paths.length && paths.every(p => typeof p === "string")) {
+          view.summary = [leaf(paths[0]), tr("approval.fileCount", {n: paths.length})].filter(Boolean).join(" · ");
+          view.fields = [[tr("approval.targets"), paths.join("\n")]];
+        }
+      } catch { /* The full legacy scope remains available only in details. */ }
+      break;
+    }
+    case "view_image":
+    case "read_pdf":
+    case "read_file":
+    case "write_file":
+    case "edit_file":
+    case "multi_edit":
+      view.summary = leaf(subject);
+      break;
+    case "automation_edit":
+    case "node_repl_exec":
+    case "python_repl_exec":
+      view.once = true;
+      break;
+    case "bash":
+    case "host_command":
+    case "powershell":
+    case "cmd":
+      view.summary = commandName(value("command") || subject);
+      break;
+    default:
+      view.summary = subject.split("\n").find(line => line.trim())?.trim() ?? "";
+  }
+  return view;
 }
 
 // diffsFor returns the before/after pairs a writer tool's card renders inline:
@@ -174,6 +340,22 @@ export function summarize(name: string, args: string, output?: string, error?: s
       return countOf(nonEmptyLines(output), "tool.entryOne", "tool.entryOther");
     case "web_fetch":
       return output.split("\n", 1)[0].slice(0, 80);
+    case "exec_command":
+    case "job_output":
+    case "write_stdin": {
+      const r = parse(output);
+      const shell = shellName(str(r, "shell"));
+      const running = r.status === "running" ? t("tool.commandRunning") : "";
+      const exit = typeof r.exit_code === "number" ? t("tool.commandExit", { n: r.exit_code }) : running;
+      return [shell, exit, r.has_more === true ? t("tool.moreOutput") : ""].filter(Boolean).join(" · ");
+    }
+    case "workflow": {
+      const rows = parse(output).items;
+      if (!Array.isArray(rows)) return "";
+      const finished = rows.filter((x) => x?.status === "done" || x?.status === "skipped").length;
+      return t("tool.workflowProgress", { n: finished, total: rows.length });
+    }
+    case "host_command":
     case "bash":
       return output.trim() === "" ? t("tool.noOutput") : countOf(lineCount(output), "tool.lineOne", "tool.lineOther");
     default:

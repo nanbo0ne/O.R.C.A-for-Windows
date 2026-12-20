@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
@@ -42,15 +44,15 @@ func TestToolsExposeDefaultHostLibraryWithoutVisualTools(t *testing.T) {
 		"document_inspect",
 		"document_extract",
 		"conversation_search",
-		"conversation_read",
+		"conversation_history_read",
 	} {
 		if !got[name] {
 			t.Fatalf("missing host tool %q", name)
 		}
 	}
-	for _, name := range []string{"screenshot", "ocr", "computer_use", "click", "type_text"} {
+	for _, name := range []string{"conversation_read", "screenshot", "ocr", "computer_use", "click", "type_text"} {
 		if got[name] {
-			t.Fatalf("visual/control tool %q should not be registered in v2.0.11 host library", name)
+			t.Fatalf("tool %q should not be registered by the host library", name)
 		}
 	}
 }
@@ -73,7 +75,7 @@ func TestToolsRespectToolLibrarySettings(t *testing.T) {
 			t.Fatalf("automation tool %q should remain available", name)
 		}
 	}
-	for _, name := range []string{"host_command", "thread_list", "web_search", "node_repl_exec", "python_repl_exec", "document_inspect", "conversation_search", "conversation_read"} {
+	for _, name := range []string{"host_command", "thread_list", "web_search", "node_repl_exec", "python_repl_exec", "document_inspect", "conversation_search", "conversation_history_read", "conversation_read"} {
 		if got[name] {
 			t.Fatalf("tool %q should be disabled by tool library settings", name)
 		}
@@ -86,8 +88,24 @@ func TestConversationSearchSkipsSyntheticMessagesAndReadLocator(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "Local"))
+	t.Chdir(home)
 	workDir := filepath.Join(home, "workspace")
 	dir := config.ProjectSessionDir(workDir)
+	for _, root := range []string{dir, config.SessionDir(), config.MemoryUserDir()} {
+		if rel, err := filepath.Rel(home, root); err != nil || !filepath.IsLocal(rel) {
+			t.Fatal("history fixture is not isolated")
+		}
+	}
+	reg := tool.NewRegistry()
+	for _, tl := range Tools(workDir, config.ToolLibraryConfig{ConversationSearchEnabled: true}) {
+		reg.Add(tl)
+	}
+	search, hasSearch := reg.Get("conversation_search")
+	read, hasRead := reg.Get("conversation_history_read")
+	if !hasSearch || !hasRead || !search.ReadOnly() || !read.ReadOnly() || !strings.Contains(search.Description(), read.Name()) {
+		t.Fatal("history search and its read-only locator reader must be registered together")
+	}
 	s := &agent.Session{Messages: []provider.Message{
 		{Role: provider.RoleUser, Content: "<system-reminder>needle hidden</system-reminder>"},
 		{Role: provider.RoleUser, Content: "用户要求：查找长期对话检索 needle-visible"},
@@ -99,7 +117,7 @@ func TestConversationSearchSkipsSyntheticMessagesAndReadLocator(t *testing.T) {
 	}
 
 	args, _ := json.Marshal(map[string]any{"query": "needle", "limit": 5})
-	out, err := (conversationSearch{workDir: workDir}).Execute(context.Background(), args)
+	out, err := search.Execute(t.Context(), args)
 	if err != nil {
 		t.Fatalf("conversation_search: %v", err)
 	}
@@ -118,12 +136,85 @@ func TestConversationSearchSkipsSyntheticMessagesAndReadLocator(t *testing.T) {
 		t.Fatalf("decode hits (%d): %v\n%s", len(decoded.Hits), err, out)
 	}
 	readArgs, _ := json.Marshal(map[string]any{"locator": decoded.Hits[0].Locator, "before": 1, "after": 1})
-	readOut, err := (conversationRead{workDir: workDir}).Execute(context.Background(), readArgs)
+	readOut, err := read.Execute(t.Context(), readArgs)
 	if err != nil {
-		t.Fatalf("conversation_read: %v", err)
+		t.Fatalf("conversation_history_read: %v", err)
 	}
 	if !strings.Contains(readOut, "conversation_search") || strings.Contains(readOut, "needle hidden") {
-		t.Fatalf("conversation_read output mismatch: %s", readOut)
+		t.Fatalf("conversation_history_read output mismatch: %s", readOut)
+	}
+	outside := filepath.Join(home, "outside.jsonl")
+	if err := s.Save(outside); err != nil {
+		t.Fatal(err)
+	}
+	invalid, _ := json.Marshal(map[string]string{"locator": conversationLocator(outside, 1)})
+	if out, err := read.Execute(t.Context(), invalid); err == nil || !strings.Contains(err.Error(), "outside") || out != "" {
+		t.Fatalf("unrecognized history directory accepted: %q, %v", out, err)
+	}
+	if _, ok := agent.FilterRegistry(reg, []string{"conversation_read"}).Get(read.Name()); ok {
+		t.Fatal("an allowlist for the broker granted local transcript access")
+	}
+}
+
+func TestDocumentToolsWithoutInheritedPython(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		docs, repl, child bool
+	}{
+		{"disabled", false, true, false},
+		{"documents-only", true, false, false},
+		{"both", true, true, false},
+		{"child", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reg := tool.NewRegistry()
+			for _, tl := range Tools(dir, config.ToolLibraryConfig{DocumentToolsEnabled: tc.docs, REPLRuntimeEnabled: tc.repl}) {
+				reg.Add(tl)
+			}
+			if tc.child {
+				reg = agent.FilterRegistry(reg, nil, agent.SubagentMetaTools()...)
+			}
+			if _, ok := reg.Get("python_repl_exec"); ok != (tc.repl && !tc.child) {
+				t.Fatal("unexpected Python registration")
+			}
+			inspect, hasInspect := reg.Get("document_inspect")
+			extract, hasExtract := reg.Get("document_extract")
+			if hasInspect != tc.docs || hasExtract != tc.docs {
+				t.Fatal("document switch did not control both tools")
+			}
+			if !tc.docs {
+				return
+			}
+			check := func(s string) {
+				t.Helper()
+				if strings.Contains(s, "python_repl_exec") {
+					t.Errorf("document contract assumes a separate runtime: %s", s)
+				}
+			}
+			for _, tl := range []tool.Tool{inspect, extract} {
+				check(tl.Description())
+				check(string(tl.Schema()))
+			}
+			for _, ext := range []string{".docx", ".PPTX", ".xlsx"} {
+				name := "sample" + ext
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("synthetic metadata only"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args, _ := json.Marshal(map[string]string{"path": name})
+				out, err := inspect.Execute(t.Context(), args)
+				var result struct{ ToolHint string }
+				if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.ToolHint == "" {
+					t.Fatalf("inspect %s: %v, %s", ext, err, out)
+				}
+				check(result.ToolHint)
+			}
+			_, err := extract.Execute(t.Context(), json.RawMessage(`{"path":"sample.unknown"}`))
+			if err == nil || !strings.Contains(err.Error(), ".unknown") {
+				t.Fatalf("missing unsupported extension diagnostic: %v", err)
+			}
+			check(err.Error())
+		})
 	}
 }
 

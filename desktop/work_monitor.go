@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,14 +22,15 @@ type workMonitor struct {
 
 // MonitorSubscribe replaces the single visible subscription. Nothing is persisted.
 func (a *App) MonitorSubscribe(tabID string) (monitor.Snapshot, error) {
-	a.mu.RLock()
-	valid := tabID != "" && a.activeTabID == tabID && a.tabs[tabID] != nil
-	a.mu.RUnlock()
-	if !valid {
-		return monitor.Snapshot{}, fmt.Errorf("monitor requires the active tab")
-	}
+	// Match the snapshot lock order. A delayed request must not replace the
+	// current subscription after the operator has switched conversations.
 	a.monitor.mu.Lock()
 	defer a.monitor.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if tabID == "" || a.activeTabID != tabID || a.tabs[tabID] == nil {
+		return monitor.Snapshot{}, fmt.Errorf("monitor requires the active tab")
+	}
 	a.monitor.store.Close()
 	a.monitor.store = monitor.New(tabID)
 	a.monitor.current.Store(a.monitor.store)
@@ -48,6 +51,75 @@ func (a *App) MonitorUnsubscribe(generation string) {
 }
 
 func (a *App) MonitorSnapshot(generation string, after uint64) monitor.Snapshot {
+	v := a.workMonitorSnapshot(generation, after)
+	// A subsequent provider request can replay old tool calls. Rewrite only
+	// the snapshot copy, after releasing the subscription and store locks.
+	for i := range v.Entries {
+		e := &v.Entries[i]
+		if e.Kind != "request" || !bytes.Contains(e.Data, []byte("write_stdin")) {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(e.Data))
+		dec.UseNumber()
+		var payload any
+		if dec.Decode(&payload) != nil {
+			e.Data, e.Incomplete = nil, true
+		} else if redactMonitorStdin(payload, make(map[string]bool)) {
+			clean, err := json.Marshal(payload)
+			if err != nil || len(clean) > monitor.MaxBody {
+				clean = nil
+			}
+			e.Data = clean
+			e.Incomplete = true
+		}
+	}
+	return v
+}
+
+// Providers use function.arguments, tool_use.input or function_call.arguments.
+// Their argument strings can be truncated or malformed, so never parse them.
+func redactMonitorStdin(value any, calls map[string]bool) bool {
+	changed := false
+	switch x := value.(type) {
+	case []any:
+		for _, item := range x {
+			if redactMonitorStdin(item, calls) {
+				changed = true
+			}
+		}
+	case map[string]any:
+		fn, _ := x["function"].(map[string]any)
+		stdin := x["name"] == "write_stdin"
+		if stdin || fn["name"] == "write_stdin" {
+			for _, key := range []string{"id", "call_id"} {
+				if id, _ := x[key].(string); id != "" {
+					calls[id] = true
+				}
+			}
+		}
+		for _, key := range []string{"tool_call_id", "tool_use_id", "call_id"} {
+			if id, _ := x[key].(string); calls[id] {
+				stdin = true
+			}
+		}
+		for key, item := range x {
+			switch key {
+			case "arguments", "input", "args", "chars", "content", "output":
+				if stdin {
+					x[key] = "[withheld]"
+					changed = true
+					continue
+				}
+			}
+			if redactMonitorStdin(item, calls) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func (a *App) workMonitorSnapshot(generation string, after uint64) monitor.Snapshot {
 	a.monitor.mu.Lock()
 	defer a.monitor.mu.Unlock()
 	s := a.monitor.store
@@ -184,11 +256,17 @@ func (s *tabEventSink) observeWorkMonitor(e event.Event) {
 		})
 	case event.ToolDispatch, event.ToolResult, event.ToolProgress:
 		m.Record(e.TurnID, e.RequestID, "tool", "", func() (json.RawMessage, bool) {
-			args, ap := monitor.Text(e.Tool.Args)
-			output, op := monitor.Text(e.Tool.Output)
+			// Drop before truncation or storage, including echoed input in results.
+			args, output := e.Tool.Args, e.Tool.Output
+			stdin := strings.EqualFold(e.Tool.Name, "write_stdin")
+			if stdin {
+				args, output = "[withheld]", "[withheld]"
+			}
+			args, ap := monitor.Text(args)
+			output, op := monitor.Text(output)
 			d, _ := json.Marshal(map[string]any{"id": e.Tool.ID, "name": e.Tool.Name, "args": args, "output": output, "failed": e.Tool.Err != "", "partial": e.Tool.Partial, "kind": kindNames[e.Kind]})
 			clean, p := monitor.SanitizeJSON(d)
-			return clean, p || ap || op
+			return clean, stdin || p || ap || op
 		})
 	}
 }

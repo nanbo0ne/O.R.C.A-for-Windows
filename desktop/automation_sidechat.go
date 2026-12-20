@@ -43,10 +43,7 @@ func (a *App) ResumeAutomation(id string) error {
 		return err
 	}
 	defer done()
-	if hosttools.ResumeAutomation(id) {
-		return nil
-	}
-	return fmt.Errorf("automation %q is not paused or does not exist", id)
+	return hosttools.ResumeAutomationChecked(id)
 }
 
 func (a *App) CancelAutomation(id string) error {

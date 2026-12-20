@@ -51,6 +51,7 @@ type uploadChild struct {
 }
 
 type nativeUpload struct {
+	source   Event
 	data     Upload
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -80,11 +81,11 @@ func (h *Host) configureUploads(t *nativeTab, ready func(error)) error {
 		return fmt.Errorf("file chooser interception unavailable: %v", err)
 	}
 	s := &tabUploads{receiver: receiver, children: make(map[string]*uploadChild), childCalls: make(map[uint64]func(error))}
-	handler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
-		if arg == 0 || t.closed {
+	handler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		if arg == nil || t.closed {
 			return 0
 		}
-		a := (*wv.ICoreWebView2DevToolsProtocolEventReceivedEventArgs)(unsafe.Pointer(arg))
+		a := (*wv.ICoreWebView2DevToolsProtocolEventReceivedEventArgs)(arg)
 		h.fileChooserOpened(t, s, readString(unsafe.Pointer(a), a.Vtbl.GetParameterObjectAsJson))
 		return 0
 	})
@@ -134,6 +135,15 @@ func (h *Host) configureUploads(t *nativeTab, ready func(error)) error {
 }
 
 func (h *Host) uploadCDPAsync(t *nativeTab, method string, params any, complete func(json.RawMessage, error)) error {
+	return h.cdpAsync(t, method, params, func(body json.RawMessage, err error) {
+		if err != nil {
+			err = fmt.Errorf("upload setup %w", err)
+		}
+		complete(body, err)
+	})
+}
+
+func (h *Host) cdpAsync(t *nativeTab, method string, params any, complete func(json.RawMessage, error)) error {
 	encoded, err := json.Marshal(params)
 	if err != nil {
 		return err
@@ -141,14 +151,14 @@ func (h *Host) uploadCDPAsync(t *nativeTab, method string, params any, complete 
 	if t.closed {
 		return errors.New("browser tab closed")
 	}
-	handler := newCOMCallback(true, func(hr, result uintptr) uintptr {
+	handler := newCOMCallback(true, func(hr uintptr, result unsafe.Pointer) uintptr {
 		if int32(hr) < 0 {
-			complete(nil, fmt.Errorf("upload setup %s failed: 0x%x", method, hr))
+			complete(nil, fmt.Errorf("%s failed: 0x%x", method, hr))
 			return 0
 		}
 		var data json.RawMessage
-		if result != 0 {
-			data = json.RawMessage(windows.UTF16PtrToString((*uint16)(unsafe.Pointer(result))))
+		if result != nil {
+			data = json.RawMessage(windows.UTF16PtrToString((*uint16)(result)))
 		}
 		complete(data, nil)
 		return 0
@@ -178,12 +188,14 @@ func (h *Host) fileChooserOpened(t *nativeTab, s *tabUploads, body string) {
 	}
 	h.uploads.next++
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &nativeUpload{ctx: ctx, cancel: cancel, deadline: time.Now().Add(2 * time.Minute), data: Upload{
+	p := &nativeUpload{source: t.event("upload"), ctx: ctx, cancel: cancel, deadline: time.Now().Add(2 * time.Minute), data: Upload{
 		ID: "upload-" + strconv.FormatUint(h.uploads.next, 10), TabID: t.id, DocumentID: t.document, Generation: t.generation,
 		FrameID: event.FrameID, BackendNodeID: event.BackendNodeID, Status: "preparing",
 	}}
 	s.requests = append(s.requests, p)
-	if h.emit == nil {
+	// Report the task's chooser before asynchronous capture. This snapshot
+	// cannot be approved; only the validated pending event enables selection.
+	if h.emit == nil || (p.source.TaskID != "" && !h.publishUpload(p)) {
 		h.finishUpload(t, p, "denied", errors.New("upload approval UI unavailable"))
 		return
 	}
@@ -294,13 +306,21 @@ func uploadRuntimeValue(body json.RawMessage) (json.RawMessage, error) {
 	return result.Result.Value, nil
 }
 
+func (p *nativeUpload) snapshot() Upload {
+	d := p.data
+	d.TaskID = p.source.TaskID
+	return d
+}
+
 func (h *Host) publishUpload(p *nativeUpload) bool {
 	if h.emit == nil {
 		return false
 	}
-	d := p.data
+	d := p.snapshot()
+	e := p.source
+	e.URL, e.Error, e.Upload = d.URL, d.Error, &d
 	select {
-	case h.events <- Event{TabID: d.TabID, Kind: "upload", URL: d.URL, Error: d.Error, Upload: &d}:
+	case h.events <- e:
 		return true
 	default:
 		return false
@@ -367,9 +387,9 @@ func (h *Host) registerUploadChildEvent(t *nativeTab, s *tabUploads, name string
 		return fmt.Errorf("child file chooser guard unavailable: %v", err)
 	}
 	registration := uploadEventRegistration{receiver: receiver}
-	handler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
-		if arg != 0 && !t.closed {
-			a := (*wv.ICoreWebView2DevToolsProtocolEventReceivedEventArgs)(unsafe.Pointer(arg))
+	handler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		if arg != nil && !t.closed {
+			a := (*wv.ICoreWebView2DevToolsProtocolEventReceivedEventArgs)(arg)
 			h.uploadChildEvent(t, s, nil, name, json.RawMessage(readString(unsafe.Pointer(a), a.Vtbl.GetParameterObjectAsJson)))
 		}
 		return 0
@@ -511,6 +531,7 @@ func (h *Host) uploadChildEvent(t *nativeTab, s *tabUploads, parent []string, me
 		}
 		h.uploads.next++
 		p := &nativeUpload{data: Upload{ID: "upload-" + strconv.FormatUint(h.uploads.next, 10), TabID: t.id, URL: child.url, DocumentID: t.document, Generation: t.generation, FrameID: event.FrameID, BackendNodeID: event.BackendNodeID, Status: "denied", Error: "Uploads from cross-process frames are not supported; open the frame as an approved tab."}, finished: true}
+		p.source = t.event("upload")
 		h.publishUpload(p)
 	}
 }
@@ -542,10 +563,9 @@ func (h *Host) failUploadChild(t *nativeTab, cause error) {
 	if t.closed {
 		return
 	}
-	select {
-	case h.events <- Event{TabID: t.id, Kind: "error", Error: "Browser closed because child file chooser isolation failed: " + cause.Error()}:
-	default:
-	}
+	e := t.event("error")
+	e.Error = "Browser closed because child file chooser isolation failed: " + cause.Error()
+	h.event(t, e)
 	h.closeTab(t)
 }
 
@@ -587,13 +607,18 @@ func (h *Host) uploadCommand(ctx context.Context, id, command, value string) (st
 		if command == "upload-list" || command == "upload-cancel-pending" {
 			items := make([]Upload, 0, len(s.requests))
 			for _, p := range s.requests {
+				// Filter before stale detection: even that cancels the request.
+				// An empty value retains the legacy tab-wide cleanup.
+				if command == "upload-cancel-pending" && value != "" && p.source.TaskID != value {
+					continue
+				}
 				if !p.finished && (p.data.DocumentID != t.document || p.data.Generation != t.generation) {
 					h.finishUpload(t, p, "stale", ErrStaleObservation)
 				}
 				if command == "upload-cancel-pending" && !p.finished {
 					h.finishUpload(t, p, "cancelled", nil)
 				}
-				items = append(items, p.data)
+				items = append(items, p.snapshot())
 			}
 			body, err := json.Marshal(items)
 			result = string(body)
@@ -614,7 +639,7 @@ func (h *Host) uploadCommand(ctx context.Context, id, command, value string) (st
 		}
 		if command == "upload-deny" {
 			h.finishUpload(t, p, "denied", nil)
-			body, err := json.Marshal(p.data)
+			body, err := json.Marshal(p.snapshot())
 			result = string(body)
 			return err
 		}
@@ -705,7 +730,7 @@ func (h *Host) uploadCommand(ctx context.Context, id, command, value string) (st
 			}
 			h.finishUpload(tab, request, status, err)
 		}
-		body, marshalErr := json.Marshal(request.data)
+		body, marshalErr := json.Marshal(request.snapshot())
 		result = string(body)
 		return marshalErr
 	})

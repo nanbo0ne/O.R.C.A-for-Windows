@@ -1,4 +1,4 @@
-import { memo, useDeferredValue, useState } from "react";
+import { memo, useContext, useDeferredValue, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -9,16 +9,17 @@ import { CodeViewer } from "./CodeViewer";
 import { ContextMenu, type ContextMenuItem, type ContextMenuPoint } from "./ContextMenu";
 import { normalizeMath } from "./mathNormalize";
 import { openExternal } from "../lib/bridge";
-import { localPathFromHref, pathHandlers } from "../lib/pathActions";
+import { localPathFromHref, PathActions } from "../lib/pathActions";
+import { useT } from "../lib/i18n";
 
-// A link that points at a workspace file gets file actions instead of a browser
-// open: left click opens it, right click offers where and how.
 function MarkdownLink({ href, children }: { href?: string; children?: React.ReactNode }) {
   const [menu, setMenu] = useState<ContextMenuPoint | null>(null);
   const path = localPathFromHref(href);
-  const handlers = path ? pathHandlers() : null;
+  const handlers = useContext(PathActions);
+  const t = useT();
 
-  if (!path || !handlers) {
+  if (!path) {
+    if (!href || !/^(?:https?:\/\/[^/\\]|mailto:)/i.test(href)) return <>{children}</>;
     return (
       <a
         href={href}
@@ -38,13 +39,13 @@ function MarkdownLink({ href, children }: { href?: string; children?: React.Reac
       </a>
     );
   }
+  if (!handlers) return <>{children}</>;
 
   const items: ContextMenuItem[] = [
-    { key: "open", label: "打开文件", onSelect: () => handlers.open(path) },
-    { key: "reveal", label: "在文件夹中显示", onSelect: () => handlers.reveal(path) },
-    { key: "with", label: "选择打开方式", onSelect: () => handlers.openWith(path) },
+    { key: "open", label: t("delivery.open"), onSelect: () => handlers.open(path) },
+    { key: "reveal", label: t("delivery.reveal"), onSelect: () => handlers.reveal(path) },
     { type: "separator", key: "sep" },
-    { key: "chat", label: "添加到对话", onSelect: () => handlers.addToChat(path) },
+    { key: "chat", label: t("delivery.add"), onSelect: () => handlers.addToChat(path) },
   ];
 
   return (
@@ -57,6 +58,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: React.Reac
           e.preventDefault();
           handlers.open(path);
         }}
+        onAuxClick={e => e.preventDefault()}
         onContextMenu={(e) => {
           e.preventDefault();
           setMenu({ left: e.clientX, top: e.clientY });
@@ -64,7 +66,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: React.Reac
       >
         {children}
       </a>
-      <ContextMenu open={menu !== null} point={menu} items={items} onClose={() => setMenu(null)} ariaLabel="文件操作" />
+      <ContextMenu open={menu !== null} point={menu} items={items} onClose={() => setMenu(null)} ariaLabel={t("delivery.actions")} />
     </>
   );
 }

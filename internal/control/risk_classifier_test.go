@@ -157,7 +157,12 @@ func TestAutoRiskReviewLowMediumHighAndFailure(t *testing.T) {
 			}
 			done := make(chan result, 1)
 			go func() {
-				allow, _, err := gate.Check(context.Background(), "write_file", json.RawMessage(`{"path":"README.md"}`), false)
+				tool, args := "write_file", `{"path":"README.md","content":"example"}`
+				if tc.err != nil {
+					// File writes no longer use the legacy classifier error fallback.
+					tool, args = "exec_command", `{"command":"synthetic"}`
+				}
+				allow, _, err := gate.Check(context.Background(), tool, json.RawMessage(args), false)
 				done <- result{allow: allow, err: err}
 			}()
 

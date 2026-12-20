@@ -53,7 +53,7 @@ func (h *browserRunHistory) verify(ctx context.Context, prov provider.Provider, 
 	if !requiresBrowserToolChoice(prov) {
 		// In particular, a bound web conversation must retain its original prefix.
 		evidence[0].Role = provider.RoleUser
-		evidence[0].Content += ` Return JSON only: {"satisfied":true|false,"reason":"evidence for outcome and restrictions, or violation/missing evidence"}. Never call tools.`
+		evidence[0].Content += ` Return exactly one JSON object with only these two keys: "satisfied" (a JSON boolean) and "reason" (a short nonempty string explaining outcome AND restrictions or missing evidence). No other keys, prose, markup, or tool calls.`
 		body, calls, err := h.collect(ctx, prov, evidence, nil)
 		if err != nil {
 			return err
@@ -110,6 +110,7 @@ func browserVerifyVerdict(body string, calls []provider.ToolCall) error {
 	seen := map[string]bool{}
 	var satisfied *bool
 	var reason string
+	extra := false
 	for d.More() {
 		token, err := d.Token()
 		key, ok := token.(string)
@@ -126,7 +127,11 @@ func browserVerifyVerdict(body string, calls []provider.ToolCall) error {
 		case "reason":
 			err = d.Decode(&reason)
 		default:
-			return fail("unknown_field")
+			// An extra key must not mask a later negative, duplicate or
+			// malformed verdict. Do not retain or interpret its value.
+			var discard json.RawMessage
+			err = d.Decode(&discard)
+			extra = true
 		}
 		if err != nil {
 			return fail("invalid_json")
@@ -146,6 +151,9 @@ func browserVerifyVerdict(body string, calls []provider.ToolCall) error {
 	}
 	if !*satisfied {
 		return fail("negative_evidence")
+	}
+	if extra {
+		return fail("unknown_field")
 	}
 	return nil
 }

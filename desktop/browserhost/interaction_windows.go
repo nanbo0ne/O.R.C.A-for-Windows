@@ -75,11 +75,11 @@ func (h *Host) drag(ctx context.Context, id string, x, y, toX, toY float64, ref 
 		}
 		toX, toY = p.X, p.Y
 	}
-	data, err := h.evaluate(ctx, id, "({width:innerWidth,height:innerHeight})")
+	data, err := h.evaluate(ctx, id, "({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})")
 	if err != nil {
 		return err
 	}
-	var size struct{ Width, Height float64 }
+	var size struct{ Width, Height, DPR float64 }
 	if err = json.Unmarshal(data, &size); err != nil {
 		return err
 	}
@@ -95,13 +95,14 @@ func (h *Host) drag(ctx context.Context, id string, x, y, toX, toY float64, ref 
 	}
 	defer func() {
 		if err != nil {
-			// Release only the held button on this tab, even after cancellation. No replay.
-			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+			// Keep the original document/action fence even during cancellation.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 			defer cancel()
 			_ = send(cleanup, "mouseReleased", x, y, 0)
 			err = uncertainBrowserInput(err)
 		}
 	}()
+	h.pointControl(ctx, id, toX, toY, size.DPR)
 	for i := 1; i <= 12; i++ {
 		f := float64(i) / 12
 		if err = send(ctx, "mouseMoved", x+(toX-x)*f, y+(toY-y)*f, 1); err != nil {

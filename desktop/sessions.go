@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
@@ -30,6 +33,9 @@ const sessionTitlesFile = ".titles.json"
 const sessionDisplayFile = ".display.json"
 const sessionTrashDir = ".trash"
 const sessionTrashMetaFile = ".trash-meta.json"
+
+// Serialize moves, restores and final-reference checks across desktop calls.
+var sessionTrashMu sync.Mutex
 
 func sessionTitlesPath(dir string) string  { return filepath.Join(dir, sessionTitlesFile) }
 func sessionDisplayPath(dir string) string { return filepath.Join(dir, sessionDisplayFile) }
@@ -121,23 +127,25 @@ func deleteSessionFile(dir, sessionPath string) error {
 }
 
 type trashedSessionMeta struct {
-	Key       string `json:"key"`
-	DeletedAt int64  `json:"deletedAt"`
+	Key           string `json:"key"`
+	DeletedAt     int64  `json:"deletedAt"`
+	BrowserDigest string `json:"browserDigest,omitempty"`
 }
 
 func trashSessionArtifacts(dir, sessionPath, key string) error {
+	sessionTrashMu.Lock()
+	defer sessionTrashMu.Unlock()
+	return moveSessionToTrash(dir, sessionPath, key, "")
+}
+
+func moveSessionToTrash(dir, sessionPath, key, browserDigest string) error {
 	if _, err := os.Stat(sessionPath); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	itemDir := filepath.Join(sessionTrashPath(dir), key)
-	if _, err := os.Stat(itemDir); err == nil {
-		return fmt.Errorf("session already exists in trash: %s", key)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.MkdirAll(itemDir, 0o755); err != nil {
+	itemDir, err := newTrashItem(dir, key)
+	if err != nil {
 		return err
 	}
 	if err := movePathIfExists(sessionPath, filepath.Join(itemDir, key)); err != nil {
@@ -153,15 +161,82 @@ func trashSessionArtifacts(dir, sessionPath, key string) error {
 	if err := trashSubagentArtifacts(dir, sessionPath, itemDir); err != nil {
 		return err
 	}
-	meta := trashedSessionMeta{Key: key, DeletedAt: time.Now().UnixMilli()}
+	return saveTrashMeta(itemDir, key, browserDigest)
+}
+
+func newTrashItem(dir, key string) (string, error) {
+	root := sessionTrashPath(dir)
+	if !historyFileName(key) || config.ValidateProfileDataPath(root) != nil {
+		return "", fmt.Errorf("invalid trash destination")
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", err
+	}
+	if info, err := os.Lstat(root); err != nil || !info.IsDir() || historyLink(info) {
+		return "", fmt.Errorf("invalid trash directory")
+	}
+	itemDir := filepath.Join(root, key)
+	return itemDir, os.Mkdir(itemDir, 0700)
+}
+
+func saveTrashMeta(itemDir, key, digest string) error {
+	meta := trashedSessionMeta{Key: key, DeletedAt: time.Now().UnixMilli(), BrowserDigest: digest}
 	b, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(itemDir, sessionTrashMetaFile), b, 0o644); err != nil {
-		return err
+	return os.WriteFile(filepath.Join(itemDir, sessionTrashMetaFile), b, 0600)
+}
+
+func independentSessionPrefix() string {
+	return config.WorkspaceSlug(filepath.Join(desktopConfigDir(), "independent-workspaces")) + "-"
+}
+
+// Independent tabs and their GlobalTopics entry disappear on trash. Discover
+// only their deterministic session directories, never extending the ordinary
+// history (or background cleanup) allowlist.
+func (a *App) trashSessionDirs() []string {
+	dirs := a.knownSessionDirs()
+	base := config.MemoryUserDir()
+	if base == "" {
+		return dirs
 	}
-	return nil
+	projects := filepath.Join(base, "projects")
+	root, err := openHistoryDirectory(projects)
+	if err != nil {
+		return dirs
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return dirs
+	}
+	prefix := independentSessionPrefix()
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		seen[dir] = true
+	}
+	for _, e := range entries {
+		name, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || !e.IsDir() {
+			continue
+		}
+		name, ok = strings.CutSuffix(name, "-workspace")
+		if !ok || name == "" || sanitizeSessionComponent(name) != name {
+			continue
+		}
+		dir := desktopSessionDir(independentWorkspaceRoot(name))
+		if !sameHistoryPath(dir, filepath.Join(projects, e.Name(), "sessions")) || seen[dir] {
+			continue
+		}
+		trash, err := openHistoryDirectory(sessionTrashPath(dir))
+		if err == nil {
+			trash.Close()
+			dirs = append(dirs, dir)
+			seen[dir] = true
+		}
+	}
+	return dirs
 }
 
 func listTrashedSessionFiles(dir string) ([]string, error) {
@@ -197,21 +272,50 @@ func listTrashedSessionFiles(dir string) ([]string, error) {
 	return paths, nil
 }
 
-func trashedSessionDeletedAt(path string) int64 {
+func readTrashMeta(path string) (trashedSessionMeta, error) {
 	b, err := os.ReadFile(filepath.Join(filepath.Dir(path), sessionTrashMetaFile))
 	if err != nil {
-		return 0
+		return trashedSessionMeta{}, err
 	}
 	var meta trashedSessionMeta
-	if err := json.Unmarshal(b, &meta); err != nil {
-		return 0
+	if err := json.Unmarshal(b, &meta); err != nil || meta.Key != filepath.Base(path) || meta.DeletedAt <= 0 {
+		return trashedSessionMeta{}, fmt.Errorf("invalid trash item metadata")
 	}
-	return meta.DeletedAt
+	return meta, nil
+}
+
+func trashedSessionInfo(path, title string) (SessionMeta, bool) {
+	item, err := readTrashMeta(path)
+	if err != nil {
+		return SessionMeta{}, false
+	}
+	infos, err := agent.ListSessions(filepath.Dir(path))
+	if err != nil {
+		return SessionMeta{}, false
+	}
+	for _, info := range infos {
+		if sameHistoryPath(info.Path, path) {
+			return sessionMetaFromInfo(info, title, false, false, item.DeletedAt), true
+		}
+	}
+	// The normal session picker deliberately hides zero-turn conversations.
+	meta, ok, err := agent.LoadBranchMeta(path)
+	if err != nil || !ok || meta.TopicID == "" {
+		return SessionMeta{}, false
+	}
+	return sessionMetaFromInfo(agent.SessionInfo{
+		Path: path, Scope: meta.Scope, WorkspaceRoot: meta.WorkspaceRoot,
+		TopicID: meta.TopicID, TopicTitle: meta.TopicTitle,
+		CreatedAt: meta.CreatedAt, LastActivityAt: meta.UpdatedAt,
+	}, meta.TopicTitle, false, false, item.DeletedAt), true
 }
 
 func restoreTrashedSessionFile(dir, path string) error {
 	trashPath, key, itemDir, err := validateTrashedSessionPath(dir, path)
 	if err != nil {
+		return err
+	}
+	if _, err := trashArtifacts(itemDir, key); err != nil {
 		return err
 	}
 	target := filepath.Join(dir, key)
@@ -239,7 +343,67 @@ func restoreTrashedSessionFile(dir, path string) error {
 	if err := restoreSubagentArtifacts(dir, itemDir); err != nil {
 		return err
 	}
-	return os.RemoveAll(itemDir)
+	if err := os.Remove(filepath.Join(itemDir, "subagents")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(filepath.Join(itemDir, sessionTrashMetaFile)); err != nil {
+		return err
+	}
+	return os.Remove(itemDir)
+}
+
+// Never recursively remove a directory supplied by a caller. Only enumerate
+// the files that moveSessionToTrash can put in this particular item.
+func trashArtifacts(itemDir, key string) ([]string, error) {
+	entries, err := os.ReadDir(itemDir)
+	if err != nil {
+		return nil, err
+	}
+	checkpoints := agent.BranchID(key) + ".ckpt"
+	var files []string
+	for _, entry := range entries {
+		name := entry.Name()
+		switch name {
+		case key, key + ".meta", sessionTrashMetaFile:
+			continue // Already validated; remove these last.
+		case "subagents", checkpoints:
+		default:
+			return nil, fmt.Errorf("unrecognized trash artifact: %s", name)
+		}
+		if info, err := entry.Info(); err != nil || !info.IsDir() || historyLink(info) {
+			return nil, fmt.Errorf("invalid trash artifact directory")
+		}
+		owned := map[string]bool{}
+		if name == "subagents" {
+			agents, err := agent.ListSubagentsByParent(itemDir, agent.BranchID(key))
+			if err != nil {
+				return nil, err
+			}
+			for _, a := range agents {
+				owned[filepath.Base(a.SessionPath)] = true
+				owned[filepath.Base(a.MetaPath)] = true
+			}
+		}
+		children, err := os.ReadDir(filepath.Join(itemDir, name))
+		if err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			info, err := child.Info()
+			valid := owned[child.Name()]
+			if name == checkpoints {
+				turn, jsonFile := strings.CutSuffix(child.Name(), ".json")
+				_, parseErr := strconv.ParseUint(strings.TrimPrefix(turn, "turn-"), 10, 64)
+				valid = jsonFile && parseErr == nil
+			}
+			if err != nil || !info.Mode().IsRegular() || historyLink(info) || !valid {
+				return nil, fmt.Errorf("invalid trash attachment")
+			}
+			files = append(files, filepath.Join(name, child.Name()))
+		}
+		files = append(files, name)
+	}
+	return append(files, key+".meta", key, sessionTrashMetaFile), nil
 }
 
 func purgeTrashedSessionFile(dir, path string) error {
@@ -247,8 +411,26 @@ func purgeTrashedSessionFile(dir, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(itemDir); err != nil {
+	files, err := trashArtifacts(itemDir, key)
+	if err != nil {
 		return err
+	}
+	root, err := os.OpenRoot(itemDir)
+	if err != nil {
+		return err
+	}
+	for _, name := range files {
+		if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+			root.Close()
+			return err
+		}
+	}
+	root.Close()
+	if err := os.Remove(itemDir); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, key)); !os.IsNotExist(err) {
+		return nil // A newer live session owns the basename now.
 	}
 	m := loadSessionTitles(dir)
 	if _, ok := m[key]; ok {
@@ -426,28 +608,40 @@ func validateTrashedSessionPath(dir, sessionPath string) (string, string, string
 	if len(parts) != 2 || parts[0] != parts[1] {
 		return "", "", "", fmt.Errorf("invalid trash session path: %s", sessionPath)
 	}
-	if info, err := os.Lstat(absPath); err == nil {
-		if info.IsDir() {
-			return "", "", "", fmt.Errorf("not a session file: %s", sessionPath)
+	if !historyFileName(parts[1]) {
+		return "", "", "", fmt.Errorf("invalid trash item name")
+	}
+	for _, parent := range []string{dir, root, filepath.Dir(absPath)} {
+		info, err := os.Lstat(parent)
+		if err != nil || !info.IsDir() || historyLink(info) {
+			return "", "", "", fmt.Errorf("invalid trash directory")
 		}
-		realRoot, dirErr := filepath.EvalSymlinks(root)
-		if dirErr != nil {
-			realRoot = root
+	}
+	for _, file := range []string{absPath, filepath.Join(filepath.Dir(absPath), sessionTrashMetaFile), agent.BranchMetaPath(absPath)} {
+		info, err := os.Lstat(file)
+		if os.IsNotExist(err) && file == agent.BranchMetaPath(absPath) {
+			continue // Legacy transcripts can have no branch sidecar.
 		}
-		realPath, err := filepath.EvalSymlinks(absPath)
-		if err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				realPath = absPath
-			} else {
-				return "", "", "", err
-			}
+		if err != nil || !info.Mode().IsRegular() || historyLink(info) {
+			return "", "", "", fmt.Errorf("invalid trash artifact")
 		}
-		rel, err := filepath.Rel(realRoot, realPath)
-		if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." || filepath.IsAbs(rel) {
-			return "", "", "", fmt.Errorf("session path escapes trash dir: %s", sessionPath)
-		}
-	} else if !os.IsNotExist(err) {
+	}
+	if _, err := readTrashMeta(absPath); err != nil {
 		return "", "", "", err
+	}
+	meta, ok, err := agent.LoadBranchMeta(absPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	if strings.HasPrefix(filepath.Base(filepath.Dir(dir)), independentSessionPrefix()) &&
+		(!ok || meta.Scope != "global" || meta.TopicID == "" || !sameHistoryPath(dir, desktopSessionDir(independentWorkspaceRoot(meta.TopicID)))) {
+		return "", "", "", fmt.Errorf("independent trash item lacks a matching global topic")
+	}
+	if ok && meta.TopicID != "" {
+		owner, valid := branchTopicLocation(meta)
+		if !valid || !owner.acceptsDir(dir, meta.TopicID) {
+			return "", "", "", fmt.Errorf("trash item does not belong to its session directory")
+		}
 	}
 	return absPath, filepath.Base(absPath), filepath.Dir(absPath), nil
 }

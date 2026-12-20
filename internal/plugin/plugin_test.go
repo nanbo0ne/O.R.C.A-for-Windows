@@ -588,6 +588,9 @@ func TestHelperProcess(t *testing.T) {
 		switch req.Method {
 		case "initialize":
 			if initDelay > 0 {
+				if os.Getenv("GO_WANT_HELPER_INIT_SIGNAL") == "1" {
+					os.Stderr.WriteString("!")
+				}
 				time.Sleep(initDelay)
 			}
 			caps := map[string]any{}

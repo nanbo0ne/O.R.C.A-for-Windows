@@ -42,7 +42,7 @@ type Host struct {
 	envs        map[string]*wv.ICoreWebView2Environment
 	emit        func(Event)
 	policyMu    sync.RWMutex
-	guard       func(string, string) bool
+	guard       func(Event) bool
 	closing     atomic.Bool
 	parent      uintptr
 	windowClass string
@@ -67,6 +67,9 @@ type nativeTab struct {
 	closed        bool
 	closeErr      error
 	width, height float64
+	pointer       controlPointer
+	source        eventSource
+	gate          *documentGate
 	world         int64
 }
 
@@ -80,27 +83,35 @@ func NewWithWindowClass(windowClass string, emit func(Event)) *Host {
 }
 
 func (h *Host) SetNavigationGuard(guard func(string, string) bool) {
+	if guard == nil {
+		h.SetNavigationEventGuard(nil)
+		return
+	}
+	h.SetNavigationEventGuard(func(e Event) bool { return guard(e.TabID, e.URL) })
+}
+
+func (h *Host) SetNavigationEventGuard(guard func(Event) bool) {
 	h.policyMu.Lock()
 	h.guard = guard
 	h.policyMu.Unlock()
 }
 
-func (h *Host) allowed(id, address string) bool {
-	if h.eventSafety.check(h.tabs[id]) != nil {
+func (h *Host) allowed(e Event) bool {
+	if h.eventSafety.check(h.tabs[e.TabID]) != nil {
 		return false
 	}
-	if address == "about:blank" {
+	if e.URL == "about:blank" {
 		return true
 	}
 	h.policyMu.RLock()
 	guard := h.guard
 	h.policyMu.RUnlock()
-	return guard != nil && guard(id, address)
+	return guard != nil && guard(e)
 }
 
-func (h *Host) event(e Event) {
-	if h.emit != nil {
-		h.eventSafety.enqueue(h.events, h.tabs[e.TabID], e)
+func (h *Host) event(t *nativeTab, e Event) {
+	if h.emit != nil && !t.closed && h.tabs[t.id] == t {
+		h.eventSafety.enqueue(h.events, t, e)
 	}
 }
 
@@ -125,6 +136,7 @@ func (h *Host) loop() {
 		if ret <= 0 {
 			break
 		}
+		h.notePhysicalInput(&msg)
 		if msg.Message == win.WM_APP+49 {
 			for {
 				select {
@@ -221,8 +233,7 @@ func readString(object unsafe.Pointer, method wv.ComProc) string {
 }
 func readBool(object unsafe.Pointer, method wv.ComProc) bool {
 	var v int32
-	_ = raw(object, method, uintptr(unsafe.Pointer(&v)))
-	return v != 0
+	return raw(object, method, uintptr(unsafe.Pointer(&v))) == nil && v != 0
 }
 func ptr(s string) *uint16 { return windows.StringToUTF16Ptr(s) }
 
@@ -306,13 +317,14 @@ func (h *Host) Create(ctx context.Context, profile, id, address string) error {
 				return
 			}
 			tab := &nativeTab{id: id, hwnd: hwnd, zoom: 1, generation: 1, document: id + "-1"}
-			handler := newCOMCallback(true, func(hr, controller uintptr) uintptr {
-				if int32(hr) < 0 || controller == 0 {
+			tab.source.page = ownerFromContext(ctx)
+			handler := newCOMCallback(true, func(hr uintptr, controller unsafe.Pointer) uintptr {
+				if int32(hr) < 0 || controller == nil {
 					win.DestroyWindow(hwnd)
 					result <- fmt.Errorf("create browser controller: 0x%x", hr)
 					return 0
 				}
-				tab.controller = (*wv.ICoreWebView2Controller)(unsafe.Pointer(controller))
+				tab.controller = (*wv.ICoreWebView2Controller)(controller)
 				tab.controller.AddRef()
 				view, e := tab.controller.GetCoreWebView2()
 				tab.view = view
@@ -331,20 +343,30 @@ func (h *Host) Create(ctx context.Context, profile, id, address string) error {
 					if e == nil {
 						e = ctx.Err()
 					}
+					if e == nil {
+						e = tab.controller.PutBounds(wv.RECT{Right: 640, Bottom: 480})
+					}
+					if e == nil {
+						e = raw(unsafe.Pointer(tab.controller), tab.controller.Vtbl.PutIsVisible, 0)
+					}
 					if e != nil {
 						h.closeTab(tab)
 						result <- e
 						return
 					}
 					h.tabs[id] = tab
-					_ = tab.controller.PutBounds(wv.RECT{Right: 640, Bottom: 480})
-					_ = raw(unsafe.Pointer(tab.controller), tab.controller.Vtbl.PutIsVisible, 0)
 					if address != "" {
-						e = tab.view.Navigate(address)
+						e = tab.requestNavigation(ctx, address, func() error { return tab.view.Navigate(address) })
 					}
 					result <- e
 				}
-				if e = h.configureUploads(tab, finish); e != nil {
+				if e = h.configureUploads(tab, func(err error) {
+					if err == nil && ctx.Err() == nil && tab.source.page.taskID != "" {
+						h.startDocumentGate(tab, finish)
+						return
+					}
+					finish(err)
+				}); e != nil {
 					finish(e)
 				}
 				return 0
@@ -390,7 +412,11 @@ func (h *Host) closeTab(t *nativeTab) error {
 		return nil
 	}
 	t.closed = true
+	if t.gate != nil && t.view != nil {
+		_ = t.view.Stop()
+	}
 	h.closeUploads(t)
+	t.pointer.hide()
 	h.closeTransfers(t)
 	if t.controller != nil {
 		_ = raw(unsafe.Pointer(t.controller), t.controller.Vtbl.PutIsVisible, 0)
@@ -402,6 +428,7 @@ func (h *Host) closeTab(t *nativeTab) error {
 		_ = raw(unsafe.Pointer(t.controller), t.controller.Vtbl.Release)
 		t.controller = nil
 	}
+	t.gate.close()
 	if t.view != nil {
 		_ = raw(unsafe.Pointer(t.view), t.view.Vtbl.Release)
 		t.view = nil
@@ -423,6 +450,9 @@ func (h *Host) Close(ctx context.Context, id string) error {
 	})
 }
 func (h *Host) Navigate(ctx context.Context, id, address string) error {
+	if err := h.ensureDocumentGate(ctx, id); err != nil {
+		return err
+	}
 	return h.call(ctx, func() error {
 		t, e := h.tab(id)
 		if e != nil {
@@ -431,18 +461,15 @@ func (h *Host) Navigate(ctx context.Context, id, address string) error {
 		if fence, ok := ctx.Value(actionFenceKey{}).(actionFence); ok && (fence.document != t.document || fence.generation != t.generation) {
 			return ErrStaleObservation
 		}
-		if !h.allowed(id, address) {
+		request := t.event("navigation")
+		request.TaskID, request.URL = TaskIDFromContext(ctx), address
+		if !h.allowed(request) {
 			return errors.New("browser origin approval required")
 		}
 		// Close the pre-NavigationStarting observation window as well.
 		t.world = 0
 		t.generation++
-		t.loading = true
-		if err := t.view.Navigate(address); err != nil {
-			t.loading = false
-			return err
-		}
-		return nil
+		return t.requestNavigation(ctx, address, func() error { return t.view.Navigate(address) })
 	})
 }
 func (h *Host) tab(id string) (*nativeTab, error) {
@@ -456,42 +483,75 @@ func (h *Host) tab(id string) (*nativeTab, error) {
 	return t, nil
 }
 
+func (t *nativeTab) hideSurface() {
+	t.source.gesture = nil
+	t.pointer.shown = false
+	t.pointer.hide()
+	win.ShowWindow(t.hwnd, win.SW_HIDE)
+	if t.controller != nil {
+		// The native child is already hidden even if the renderer is gone.
+		_ = raw(unsafe.Pointer(t.controller), t.controller.Vtbl.PutIsVisible, 0)
+	}
+}
+
 func (h *Host) Present(ctx context.Context, v Viewport) error {
 	return h.call(ctx, func() error {
+		// Always hide the outgoing page first, even if the next tab closed
+		// or failed validation while this request was waiting for the STA.
 		for id, t := range h.tabs {
-			if t.closed || t.controller == nil {
+			if t.closed {
 				continue
 			}
 			t.presentation++
-			show := v.Visible && id == v.TabID && v.Width > 0 && v.Height > 0
-			if show {
-				if err := h.eventSafety.check(t); err != nil {
-					return err
-				}
+			if !v.Visible || id != v.TabID {
+				t.hideSurface()
 			}
-			var visible uintptr
-			if show {
-				visible = 1
-			}
-			_ = raw(unsafe.Pointer(t.controller), t.controller.Vtbl.PutIsVisible, visible)
-			if !show {
-				win.ShowWindow(t.hwnd, win.SW_HIDE)
-				continue
-			}
-			s := v.Scale
-			if s <= 0 || s > 8 {
-				return errors.New("invalid browser scale")
-			}
-			win.SetWindowPos(t.hwnd, win.HWND_TOP, int32(math.Round(v.X*s)), int32(math.Round(v.Y*s)), int32(math.Round(v.Width*s)), int32(math.Round(v.Height*s)), win.SWP_NOACTIVATE|win.SWP_SHOWWINDOW)
-			if t.width != v.Width || t.height != v.Height {
-				t.generation++
-			}
-			t.width = v.Width
-			t.height = v.Height
-			_ = t.controller.PutBounds(wv.RECT{Right: int32(math.Round(v.Width * s)), Bottom: int32(math.Round(v.Height * s))})
 		}
-		return nil
+		if !v.Visible {
+			return nil
+		}
+		t, err := h.tab(v.TabID)
+		if err == nil {
+			err = t.showSurface(v)
+		}
+		if err != nil {
+			if failed := h.tabs[v.TabID]; failed != nil && !failed.closed {
+				failed.hideSurface()
+			}
+		}
+		return err
 	})
+}
+
+func (t *nativeTab) showSurface(v Viewport) error {
+	if t.controller == nil || t.hwnd == 0 {
+		return errors.New("browser controller unavailable")
+	}
+	s := v.Scale
+	x, y := math.Round(v.X*s), math.Round(v.Y*s)
+	w, h := math.Round(v.Width*s), math.Round(v.Height*s)
+	if !(s > 0 && s <= 8 && x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= math.MaxInt32 && y+h <= math.MaxInt32) {
+		return errors.New("invalid physical browser viewport")
+	}
+	if err := t.controller.PutBounds(wv.RECT{Right: int32(w), Bottom: int32(h)}); err != nil {
+		return fmt.Errorf("resize browser surface: %w", err)
+	}
+	if t.width != v.Width || t.height != v.Height || t.pointer.scale != s {
+		t.generation++
+	}
+	t.width, t.height = v.Width, v.Height
+	if err := raw(unsafe.Pointer(t.controller), t.controller.Vtbl.PutIsVisible, 1); err != nil {
+		return fmt.Errorf("show browser surface: %w", err)
+	}
+	if !win.SetWindowPos(t.hwnd, win.HWND_TOP, int32(x), int32(y), int32(w), int32(h), win.SWP_NOACTIVATE|win.SWP_SHOWWINDOW) {
+		return errors.New("position browser surface failed")
+	}
+	t.pointer.shown, t.pointer.scale = true, s
+	if t.pointer.targeted {
+		t.pointer.x, t.pointer.y = t.pointer.targetX, t.pointer.targetY
+	}
+	t.pointer.refresh(t)
+	return nil
 }
 
 func (h *Host) configure(t *nativeTab) error {
@@ -505,9 +565,9 @@ func (h *Host) configure(t *nativeTab) error {
 			return err
 		}
 	}
-	register := func(method wv.ComProc, fn func(uintptr, uintptr) uintptr) error {
+	register := func(method wv.ComProc, fn func(uintptr, unsafe.Pointer) uintptr) error {
 		var token int64
-		handler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
+		handler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
 			if t.closed {
 				return 0
 			}
@@ -516,26 +576,52 @@ func (h *Host) configure(t *nativeTab) error {
 		defer handler.release()
 		return raw(unsafe.Pointer(t.view), method, handler.pointer(), uintptr(unsafe.Pointer(&token)))
 	}
-	if err := register(t.view.Vtbl.AddNavigationStarting, func(sender, arg uintptr) uintptr {
-		a := (*wv.ICoreWebView2NavigationStartingEventArgs)(unsafe.Pointer(arg))
+	if err := register(t.view.Vtbl.AddNavigationStarting, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2NavigationStartingEventArgs)(arg)
 		address := readString(unsafe.Pointer(a), a.Vtbl.GetUri)
-		if !h.allowed(t.id, address) {
+		var navigationID uint64
+		var redirected int32
+		if raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&navigationID))) != nil ||
+			raw(unsafe.Pointer(a), a.Vtbl.GetIsRedirected, uintptr(unsafe.Pointer(&redirected))) != nil {
 			_ = raw(unsafe.Pointer(a), a.Vtbl.PutCancel, 1)
-			h.event(Event{TabID: t.id, Kind: "blocked", URL: address})
+			return 0
+		}
+		userInitiated := readBool(unsafe.Pointer(a), a.Vtbl.GetIsUserInitiated)
+		owner, current := t.navigationOwner(navigationID, address, redirected != 0, userInitiated)
+		if !current {
+			_ = raw(unsafe.Pointer(a), a.Vtbl.PutCancel, 1)
+			return 0
+		}
+		e := t.event("navigation")
+		e.URL, e.TaskID = address, owner.taskID
+		e.UserInitiated = userInitiated
+		allowed := h.allowed(e)
+		if owner.taskID != "" && (t.gate == nil || !t.gate.ready) {
+			allowed = false
+		}
+		t.gate.navigation(navigationID, owner, address, redirected != 0, allowed)
+		if !allowed {
+			_ = raw(unsafe.Pointer(a), a.Vtbl.PutCancel, 1)
+			e.Kind = "blocked"
+			h.event(t, e)
 			return 0
 		}
 		t.generation++
-		_ = raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&t.navigationID)))
+		if t.source.previousDocument == "" {
+			t.source.previousDocument = t.document
+		}
+		t.navigationID, t.source.navigation = navigationID, owner
 		t.document = t.id + "-" + strconv.FormatUint(t.generation, 10)
 		t.world = 0
 		t.loading = true
-		h.event(Event{TabID: t.id, Kind: "navigation", URL: address})
+		e.DocumentID, e.Generation = t.document, t.generation
+		h.event(t, e)
 		return 0
 	}); err != nil {
 		return err
 	}
-	if err := register(t.view.Vtbl.AddNavigationCompleted, func(sender, arg uintptr) uintptr {
-		a := (*wv.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(arg))
+	if err := register(t.view.Vtbl.AddNavigationCompleted, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2NavigationCompletedEventArgs)(arg)
 		var navigationID uint64
 		if a != nil {
 			_ = raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&navigationID)))
@@ -546,6 +632,7 @@ func (h *Host) configure(t *nativeTab) error {
 		t.world = 0
 		t.generation++
 		t.loading = false
+		t.source.previousDocument = ""
 		e := h.tabEvent(t, "loaded")
 		if a != nil && !readBool(unsafe.Pointer(a), a.Vtbl.GetIsSuccess) {
 			var status int32
@@ -556,12 +643,18 @@ func (h *Host) configure(t *nativeTab) error {
 				e.Error = fmt.Sprintf("Page did not load (WebView2 error %d). Check the address or connection and reload.", status)
 			}
 		}
-		h.event(e)
+		e.TaskID = t.source.navigation.taskID
+		h.event(t, e)
 		return 0
 	}); err != nil {
 		return err
 	}
-	if err := register(t.view.Vtbl.AddContentLoading, func(sender, arg uintptr) uintptr {
+	if err := register(t.view.Vtbl.AddContentLoading, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2ContentLoadingEventArgs)(arg)
+		var navigationID uint64
+		if a != nil && raw(unsafe.Pointer(a), a.Vtbl.GetNavigationId, uintptr(unsafe.Pointer(&navigationID))) == nil {
+			t.commitNavigation(navigationID)
+		}
 		// A world made between NavigationStarting and commit belongs to the old document.
 		t.world = 0
 		t.generation++
@@ -574,73 +667,74 @@ func (h *Host) configure(t *nativeTab) error {
 		kind   string
 	}{{t.view.Vtbl.AddHistoryChanged, "history"}, {t.view.Vtbl.AddDocumentTitleChanged, "title"}, {t.view.Vtbl.AddSourceChanged, "source"}} {
 		kind := entry.kind
-		if err := register(entry.method, func(sender, arg uintptr) uintptr {
+		if err := register(entry.method, func(sender uintptr, arg unsafe.Pointer) uintptr {
 			if kind == "source" {
 				t.generation++
 			}
-			h.event(h.tabEvent(t, kind))
+			h.event(t, h.tabEvent(t, kind))
 			return 0
 		}); err != nil {
 			return err
 		}
 	}
-	if err := register(t.view.Vtbl.AddPermissionRequested, func(sender, arg uintptr) uintptr {
-		a := (*wv.ICoreWebView2PermissionRequestedEventArgs)(unsafe.Pointer(arg))
+	if err := register(t.view.Vtbl.AddPermissionRequested, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2PermissionRequestedEventArgs)(arg)
 		_ = raw(unsafe.Pointer(a), a.Vtbl.PutState, 2)
 		return 0
 	}); err != nil {
 		return err
 	}
-	if err := register(t.view.Vtbl.AddNewWindowRequested, func(sender, arg uintptr) uintptr {
-		a := (*wv.ICoreWebView2NewWindowRequestedEventArgs)(unsafe.Pointer(arg))
+	if err := register(t.view.Vtbl.AddNewWindowRequested, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2NewWindowRequestedEventArgs)(arg)
+		if raw(unsafe.Pointer(a), a.Vtbl.PutHandled, 1) != nil {
+			return 0
+		}
 		address := readString(unsafe.Pointer(a), a.Vtbl.GetUri)
-		_ = raw(unsafe.Pointer(a), a.Vtbl.PutHandled, 1)
-		h.event(Event{TabID: t.id, Kind: "popup", URL: address})
+		if e, ok := t.popup(address, readBool(unsafe.Pointer(a), a.Vtbl.GetIsUserInitiated)); ok {
+			h.event(t, e)
+		}
 		return 0
 	}); err != nil {
 		return err
 	}
-	// JavaScript dialogs must never block the page. The agent cannot see or
-	// answer a native modal, so accept it and record it as an event the task
-	// log can show. Default dialogs are already disabled, which without a
-	// handler leaves the renderer waiting.
-	if err := register(t.view.Vtbl.AddScriptDialogOpening, func(sender, arg uintptr) uintptr {
-		a := (*wv.ICoreWebView2ScriptDialogOpeningEventArgs)(unsafe.Pointer(arg))
-		// get_Kind returns a COREWEBVIEW2_SCRIPT_DIALOG_KIND enum, not a string.
+	// No deferral or native modal. Returning without Accept rejects requests
+	// for consent, text and beforeunload, including unknown dialog kinds.
+	if err := register(t.view.Vtbl.AddScriptDialogOpening, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		a := (*wv.ICoreWebView2ScriptDialogOpeningEventArgs)(arg)
 		var code int32
-		_ = raw(unsafe.Pointer(a), a.Vtbl.GetKind, uintptr(unsafe.Pointer(&code)))
-		kind := map[int32]string{0: "alert", 1: "confirm", 2: "prompt"}[code]
-		if kind == "" {
-			kind = "dialog"
+		err := raw(unsafe.Pointer(a), a.Vtbl.GetKind, uintptr(unsafe.Pointer(&code)))
+		e := t.event("dialog")
+		e.DialogKind = scriptDialogKind(code, err)
+		if e.DialogKind == "alert" {
+			_ = raw(unsafe.Pointer(a), a.Vtbl.Accept)
 		}
-		message := readString(unsafe.Pointer(a), a.Vtbl.GetMessage)
-		// prompt(): the answer the page receives is its own default text, so an
-		// empty wide string is what a person dismissing the box would leave.
-		if kind == "prompt" {
-			empty := windows.StringToUTF16Ptr("")
-			_ = raw(unsafe.Pointer(a), a.Vtbl.PutDefaultText, uintptr(unsafe.Pointer(empty)))
-			runtime.KeepAlive(empty)
-		}
-		_ = raw(unsafe.Pointer(a), a.Vtbl.Accept)
-		h.event(Event{TabID: t.id, Kind: "dialog", URL: readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource), Error: kind + ": " + message})
+		h.event(t, e)
 		return 0
 	}); err != nil {
 		return err
 	}
-	if err := register(t.view.Vtbl.AddProcessFailed, func(sender, arg uintptr) uintptr {
+	if err := register(t.view.Vtbl.AddProcessFailed, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		if t.gate != nil {
+			t.gate.ready = false
+		}
 		t.generation++
-		h.event(Event{TabID: t.id, Kind: "error", Error: "Browser renderer stopped. Close this tab and open it again."})
+		e := t.event("error")
+		e.Error = "Browser renderer stopped. Close this tab and open it again."
+		h.event(t, e)
 		return 0
 	}); err != nil {
 		return err
 	}
 	var focusToken int64
-	focusHandler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
+	focusHandler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
 		if t.closed {
 			return 0
 		}
 		t.generation++
-		h.event(Event{TabID: t.id, Kind: "user-input"})
+		e := t.inputEvent("")
+		t.pointer.lease = ""
+		t.pointer.hide()
+		h.event(t, e)
 		return 0
 	})
 	defer focusHandler.release()
@@ -651,7 +745,12 @@ func (h *Host) configure(t *nativeTab) error {
 }
 
 func (h *Host) tabEvent(t *nativeTab, kind string) Event {
-	return Event{TabID: t.id, Kind: kind, URL: readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource), Title: readString(unsafe.Pointer(t.view), t.view.Vtbl.GetDocumentTitle), CanGoBack: readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoBack), CanGoForward: readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoForward)}
+	e := t.event(kind)
+	e.URL = readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource)
+	e.Title = readString(unsafe.Pointer(t.view), t.view.Vtbl.GetDocumentTitle)
+	e.CanGoBack = readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoBack)
+	e.CanGoForward = readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoForward)
+	return e
 }
 
 func (h *Host) cdp(ctx context.Context, id, method string, params any) (json.RawMessage, error) {
@@ -674,14 +773,14 @@ func (h *Host) cdp(ctx context.Context, id, method string, params any) (json.Raw
 			done <- reply{err: ErrStaleObservation}
 			return
 		}
-		handler := newCOMCallback(true, func(hr, result uintptr) uintptr {
+		handler := newCOMCallback(true, func(hr uintptr, result unsafe.Pointer) uintptr {
 			if ctx.Err() != nil {
 				return 0
 			}
 			if int32(hr) < 0 {
 				done <- reply{err: fmt.Errorf("browser operation %s failed: 0x%08x", method, uint32(hr))}
 			} else {
-				done <- reply{body: json.RawMessage(windows.UTF16PtrToString((*uint16)(unsafe.Pointer(result))))}
+				done <- reply{body: json.RawMessage(windows.UTF16PtrToString((*uint16)(result)))}
 			}
 			return 0
 		})
@@ -728,6 +827,11 @@ func (h *Host) evaluate(ctx context.Context, id, expression string) (json.RawMes
 }
 
 func (h *Host) Command(ctx context.Context, id, op, value string) (string, error) {
+	if op == "back" || op == "forward" || op == "reload" {
+		if err := h.ensureDocumentGate(ctx, id); err != nil {
+			return "", err
+		}
+	}
 	if op == "viewport-restore" {
 		return "", h.setPageViewport(ctx, id, 0, 0)
 	}
@@ -757,11 +861,17 @@ func (h *Host) Command(ctx context.Context, id, op, value string) (string, error
 		}
 		switch op {
 		case "back":
-			return t.view.GoBack()
+			if !readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoBack) {
+				return t.view.GoBack()
+			}
+			return t.requestNavigation(ctx, "", t.view.GoBack)
 		case "forward":
-			return t.view.GoForward()
+			if !readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoForward) {
+				return t.view.GoForward()
+			}
+			return t.requestNavigation(ctx, "", t.view.GoForward)
 		case "reload":
-			return t.view.Reload()
+			return t.requestNavigation(ctx, readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource), t.view.Reload)
 		case "stop":
 			return t.view.Stop()
 		case "zoom":
@@ -772,7 +882,7 @@ func (h *Host) Command(ctx context.Context, id, op, value string) (string, error
 			t.zoom = z
 			return raw(unsafe.Pointer(t.controller), t.controller.Vtbl.PutZoomFactor, uintptr(math.Float64bits(z)))
 		case "state":
-			b, _ := json.Marshal(map[string]any{"id": id, "title": readString(unsafe.Pointer(t.view), t.view.Vtbl.GetDocumentTitle), "url": readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource), "canGoBack": readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoBack), "canGoForward": readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoForward), "zoom": t.zoom, "loading": t.loading})
+			b, _ := json.Marshal(map[string]any{"id": id, "title": readString(unsafe.Pointer(t.view), t.view.Vtbl.GetDocumentTitle), "url": readString(unsafe.Pointer(t.view), t.view.Vtbl.GetSource), "canGoBack": readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoBack), "canGoForward": readBool(unsafe.Pointer(t.view), t.view.Vtbl.GetCanGoForward), "zoom": t.zoom, "loading": t.isLoading()})
 			result = string(b)
 			return nil
 		default:
@@ -784,12 +894,15 @@ func (h *Host) Command(ctx context.Context, id, op, value string) (string, error
 
 func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 	var o Observation
+	if err := h.ensureDocumentGate(ctx, id); err != nil {
+		return o, err
+	}
 	err := h.call(ctx, func() error {
 		t, e := h.tab(id)
 		if e != nil {
 			return e
 		}
-		if t.loading {
+		if t.isLoading() {
 			return ErrStaleObservation
 		}
 		t.generation++
@@ -813,7 +926,7 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 	if err != nil {
 		// Read-only observation can be retried, never an uncertain dispatched input.
 		_ = h.call(ctx, func() error {
-			if t, e := h.tab(id); e == nil && (t.loading || t.document != o.DocumentID || t.generation != o.Generation) {
+			if t, e := h.tab(id); e == nil && (t.isLoading() || t.document != o.DocumentID || t.generation != o.Generation) {
 				err = ErrStaleObservation
 			}
 			return nil
@@ -881,6 +994,9 @@ func (h *Host) Observe(ctx context.Context, id string) (Observation, error) {
 }
 
 func (h *Host) Execute(ctx context.Context, id string, a Action) error {
+	if err := h.ensureDocumentGate(ctx, id); err != nil {
+		return err
+	}
 	restore, err := h.wakeRenderer(ctx, id)
 	defer restore()
 	if err != nil {
@@ -896,8 +1012,11 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 		}
 		focus := win.GetFocus()
 		if focus != 0 && (focus == t.hwnd || win.IsChild(t.hwnd, focus)) {
-			h.event(Event{TabID: id, Kind: "user-input"})
+			h.event(t, t.inputEvent(TaskIDFromContext(ctx)))
 			return errors.New("browser is under manual control")
+		}
+		if a.Kind != "wait" && a.Kind != "waitfor" {
+			t.bindAction(ctx)
 		}
 		t.generation++
 		return nil
@@ -939,11 +1058,11 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 		return errors.New("invalid browser coordinates")
 	}
 	if a.Kind == "click" || a.Kind == "dblclick" || a.Kind == "hover" || a.Kind == "clear" || a.Kind == "type" || a.Kind == "search" || a.Kind == "select" || a.Kind == "scroll" || a.Kind == "drag" {
-		data, e := h.evaluate(ctx, id, "({width:innerWidth,height:innerHeight})")
+		data, e := h.evaluate(ctx, id, "({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})")
 		if e != nil {
 			return e
 		}
-		var size struct{ Width, Height float64 }
+		var size struct{ Width, Height, DPR float64 }
 		if e = json.Unmarshal(data, &size); e != nil {
 			return e
 		}
@@ -955,6 +1074,7 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 				return errors.New("browser target is covered, protected or outside the approved document; observe again or take over")
 			}
 		}
+		h.pointControl(ctx, id, x, y, size.DPR)
 	}
 	switch a.Kind {
 	case "search":
@@ -1208,7 +1328,7 @@ func (h *Host) inputPair(ctx context.Context, id, method string, params map[stri
 	if err != nil {
 		// Release only this embedded target's pressed key/button after cancel;
 		// never continue typing, click again or inject into the system desktop.
-		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		_, _ = h.cdp(cleanup, id, method, params)
 		return uncertainBrowserInput(err)

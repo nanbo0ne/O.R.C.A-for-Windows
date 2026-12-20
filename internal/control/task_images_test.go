@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -70,12 +71,16 @@ func TestTaskImagesGeneratedSnapshotAndSendTOCTOU(t *testing.T) {
 		if name == "image_send" {
 			var manifest struct {
 				Path   string `json:"path"`
+				Model  string `json:"destination_model"`
 				Images []struct {
+					Path   string `json:"path"`
 					Bytes  int64  `json:"bytes"`
 					SHA256 string `json:"sha256"`
 				} `json:"images"`
 			}
-			if err := json.Unmarshal(args, &manifest); err != nil || manifest.Path != "selected/vision" || len(manifest.Images) != 1 || manifest.Images[0].Bytes != int64(len(raw)) || len(manifest.Images[0].SHA256) != 64 {
+			if err := json.Unmarshal(args, &manifest); err != nil || manifest.Path != "selected/vision" || manifest.Model != manifest.Path ||
+				len(manifest.Images) != 1 || manifest.Images[0].Path != "frames/one.png" ||
+				manifest.Images[0].Bytes != int64(len(raw)) || manifest.Images[0].SHA256 != fmt.Sprintf("%x", sha256.Sum256(raw)) {
 				t.Fatalf("incorrect destination/content approval: %s (%v)", args, err)
 			}
 			// Simulate replacement while the user reviews the send approval.
@@ -232,17 +237,17 @@ func controllerImageTask(t *testing.T, root string, p provider.Provider) *agent.
 
 func TestControllerTaskImagesApprovalModesAndScope(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, deny string
-		reject, wantErr  bool
-		prompts          int
+		name, mode, deny, reject, prompts string
 	}{
-		{"manual approve", ToolApprovalAsk, "", false, false, 2},
-		{"manual refuse", ToolApprovalAsk, "", true, true, 1},
-		{"auto", ToolApprovalAuto, "", false, false, 0},
-		{"auto explicit ask", ToolApprovalAuto, "", false, false, 1},
-		{"auto deny read", ToolApprovalAuto, "read_file", false, true, 0},
-		{"auto deny relative read", ToolApprovalAuto, "read_file(frame.png)", false, true, 0},
-		{"auto deny send", ToolApprovalAuto, "image_send", false, true, 0},
+		{"manual approve", ToolApprovalAsk, "", "", "read_file,image_send"},
+		{"manual refuse read", ToolApprovalAsk, "", "read_file", "read_file"},
+		{"manual refuse send", ToolApprovalAsk, "", "image_send", "read_file,image_send"},
+		{"auto", ToolApprovalAuto, "", "", ""},
+		{"auto explicit ask", ToolApprovalAuto, "", "", "image_send"},
+		{"auto deny read", ToolApprovalAuto, "read_file", "", ""},
+		{"auto deny relative read", ToolApprovalAuto, "read_file(frame.png)", "", ""},
+		{"auto deny send", ToolApprovalAuto, "image_send", "", ""},
+		{"yolo deny send", ToolApprovalYolo, "image_send(selected/vision)", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -257,11 +262,15 @@ func TestControllerTaskImagesApprovalModesAndScope(t *testing.T) {
 			}
 			c := New(Options{WorkspaceRoot: root, Policy: permission.New("ask", nil, ask, deny), VisionMode: "auto"})
 			c.SetToolApprovalMode(tc.mode)
-			prompts := 0
+			var prompts []string
 			c.sink = event.FuncSink(func(e event.Event) {
 				if e.Kind == event.ApprovalRequest {
-					prompts++
-					c.Approve(e.Approval.ID, !tc.reject, false, false)
+					a := e.Approval
+					prompts = append(prompts, a.Tool)
+					if a.ID == "" || (a.Tool == "image_send" && a.Subject != "selected/vision") {
+						t.Errorf("invalid image approval: %+v", a)
+					}
+					c.Approve(a.ID, a.Tool != tc.reject, false, false)
 				}
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -273,8 +282,9 @@ func TestControllerTaskImagesApprovalModesAndScope(t *testing.T) {
 			task := controllerImageTask(t, root, p)
 			args := []byte(`{"prompt":"inspect","images":["frame.png"]}`)
 			_, err := task.Execute(ctx, args)
-			if (err != nil) != tc.wantErr || prompts != tc.prompts || (tc.wantErr && len(p.requests) != 0) {
-				t.Fatalf("err=%v prompts=%d requests=%d", err, prompts, len(p.requests))
+			wantErr := tc.deny != "" || tc.reject != ""
+			if (err != nil) != wantErr || strings.Join(prompts, ",") != tc.prompts || (wantErr && len(p.requests) != 0) || (!wantErr && len(p.requests) != 1) {
+				t.Fatalf("err=%v prompts=%v requests=%d", err, prompts, len(p.requests))
 			}
 			if _, err := task.Execute(agent.WithParentSession(ctx, "other-owner"), args); err == nil {
 				t.Fatal("resolver reused across sessions")
@@ -310,24 +320,129 @@ func TestControllerRootProducesFrameThenVisionTaskWithoutAttachment(t *testing.T
 			parent := &scriptedTurns{turns: [][]provider.Chunk{
 				{{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: "produce", Name: "produce_frame", Arguments: `{}`}}, {Type: provider.ChunkDone}},
 				{{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: "inspect", Name: "task", Arguments: `{"prompt":"inspect the frame","images":["frame.png"]}`}}, {Type: provider.ChunkDone}},
+				{{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: "verify", Name: "task", Arguments: `{"prompt":"verify the frame color","images":["frame.png"]}`}}, {Type: provider.ChunkDone}},
 				textTurn("done"),
 			}}
 			ag := agent.New(parent, reg, agent.NewSession("sys"), agent.Options{MaxSteps: 5}, event.Discard)
 			c := New(Options{Runner: ag, Executor: ag, WorkspaceRoot: root, VisionMode: "auto", Policy: permission.New("allow", []string{"read_file", "image_send"}, nil, nil)})
+			defer c.Close()
+			// A legacy image_send allow rule must not answer an interactive
+			// request, even when the same destination and bytes are reused.
+			approved := map[string]bool{}
+			c.sink = event.FuncSink(func(e event.Event) {
+				if e.Kind != event.ApprovalRequest {
+					return
+				}
+				a := e.Approval
+				ok := !headless && a.Tool == "image_send" && a.Subject == "selected/vision" &&
+					a.ID != "" && !approved[a.ID] && len(approved) == len(vision.requests)
+				if !ok {
+					t.Errorf("unexpected approval: %+v, prior approvals=%d sends=%d", a, len(approved), len(vision.requests))
+				}
+				approved[a.ID] = ok
+				c.Approve(a.ID, ok, false, false)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			var err error
+			wantApprovals := 2
 			if headless {
-				err = c.Run(context.Background(), "produce and inspect a frame")
+				wantApprovals = 0 // explicit headless allow policy, no interactive consumer
+				err = c.Run(ctx, "produce and inspect a frame")
 			} else {
-				err = c.RunTurn(context.Background(), "produce and inspect a frame")
+				err = c.RunTurn(ctx, "produce and inspect a frame")
 			}
-			if err != nil || len(vision.requests) != 1 {
-				t.Fatalf("err=%v vision requests=%d parent calls=%d", err, len(vision.requests), parent.call)
+			if err != nil || len(vision.requests) != 2 || len(approved) != wantApprovals {
+				t.Fatalf("err=%v vision requests=%d approvals=%d parent calls=%d", err, len(vision.requests), len(approved), parent.call)
 			}
-			last := vision.requests[0].Messages[len(vision.requests[0].Messages)-1]
-			if len(last.Images) != 1 || last.Images[0].Data != base64.StdEncoding.EncodeToString(raw) {
-				t.Fatalf("generated frame absent from subagent: %+v", last.Images)
+			for i, request := range vision.requests {
+				last := request.Messages[len(request.Messages)-1]
+				if len(last.Images) != 1 || last.Images[0].Data != base64.StdEncoding.EncodeToString(raw) {
+					t.Fatalf("generated frame absent from subagent call %d", i)
+				}
 			}
 		})
+	}
+}
+
+func TestControllerTaskImagesMediaDestinationIsOneShot(t *testing.T) {
+	root := t.TempDir()
+	raw := taskImagePNG(t, 42)
+	putTaskImage(t, root, "frame.png", raw)
+	const endpoint = "https://synthetic.invalid/v1?token=test-only"
+	const model, base = "vision/selected", "vision/text"
+	vision := &taskImageCaptureProvider{}
+	task := agent.NewTaskTool(vision, nil, tool.NewRegistry(), 5, 0, 0, 0, 0, 0, "", "sys", nil, "", "",
+		func(ref, _ string) (provider.Provider, *provider.Pricing, int, error) {
+			if ref != model {
+				t.Fatalf("unexpected vision target %q", ref)
+			}
+			return vision, nil, 0, nil
+		}).WithTranscripts(nil, root, base, "").WithProviderEndpoint(endpoint).WithVision("on", nil, nil)
+	view := agent.NewViewImageTool(task).WithMediaRoute(func(current string) (agent.MediaRoute, error) {
+		return agent.MediaRoute{Model: model, Endpoint: endpoint, Capability: "supported", FallbackFrom: current}, nil
+	})
+	c := New(Options{
+		WorkspaceRoot: root, VisionMode: "on",
+		Policy: permission.New("ask", []string{"read_file", "image_send", "image_send(" + model + ")"}, nil, nil),
+		OnRemember: func(string) RememberResult {
+			t.Error("attempted to persist an image_send approval")
+			return RememberResult{}
+		},
+	})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, end := agent.WithParentTurn(agent.WithParentSession(ctx, "synthetic"))
+	defer end()
+	ctx = c.withTaskImages(ctx, true)
+	seen := map[string]bool{}
+	for i, tc := range []struct {
+		name               string
+		pdf, allow, cancel bool
+	}{
+		{name: "allow image", allow: true},
+		{name: "allow PDF", pdf: true, allow: true},
+		{name: "refuse image"},
+		{name: "cancel PDF", pdf: true, cancel: true},
+	} {
+		before := len(vision.requests)
+		c.sink = event.FuncSink(func(e event.Event) {
+			if e.Kind != event.ApprovalRequest {
+				return
+			}
+			a := e.Approval
+			var dest map[string]string
+			if a.Tool != "image_send" || a.ID == "" || seen[a.ID] || len(vision.requests) != before ||
+				json.Unmarshal([]byte(a.Subject), &dest) != nil || len(dest) != 3 || dest["destination_model"] != model ||
+				dest["destination_endpoint_id"] != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(endpoint))) || dest["fallback_from"] != base {
+				t.Errorf("%s: unexpected approval subject or order", tc.name)
+				c.Approve(a.ID, false, false, false)
+				return
+			}
+			seen[a.ID] = true
+			if tc.cancel {
+				cancel()
+				return
+			}
+			// Even a client requesting session and persistent grants must
+			// authorize each subsequent image independently.
+			c.Approve(a.ID, tc.allow, tc.allow, tc.allow)
+		})
+		var err error
+		if tc.pdf {
+			_, err = view.InspectPDFPages(ctx, "synthetic.pdf", []int{2}, [][]byte{raw}, "")
+		} else {
+			_, err = view.Execute(ctx, []byte(`{"path":"frame.png"}`))
+		}
+		want := before
+		if tc.allow {
+			want++
+		}
+		if (err == nil) != tc.allow || len(seen) != i+1 || len(vision.requests) != want ||
+			len(c.granted) != 0 || len(c.approvals) != 0 {
+			t.Fatalf("%s: err=%v approvals=%d sends=%d grants=%d pending=%d", tc.name, err, len(seen), len(vision.requests), len(c.granted), len(c.approvals))
+		}
 	}
 }
 
@@ -336,8 +451,12 @@ func TestControllerTaskImagesCumulativeBudgetAndHeadlessAsk(t *testing.T) {
 	putTaskImage(t, root, "frame.png", taskImagePNG(t, 10))
 	for _, mode := range []string{"allow", "ask"} {
 		t.Run(mode, func(t *testing.T) {
-			c := New(Options{WorkspaceRoot: root, VisionMode: "auto", Policy: permission.New(mode, nil, nil, nil)})
-			ctx, end := agent.WithParentTurn(context.Background())
+			// Permit the read so the headless Ask is exercised specifically
+			// at image_send, even in the presence of a legacy allow rule.
+			c := New(Options{WorkspaceRoot: root, VisionMode: "auto", Policy: permission.New(mode, []string{"read_file", "image_send"}, nil, nil)})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx, end := agent.WithParentTurn(ctx)
 			defer end()
 			ctx = c.withTaskImages(ctx, false)
 			p := &taskImageCaptureProvider{}
@@ -349,6 +468,12 @@ func TestControllerTaskImagesCumulativeBudgetAndHeadlessAsk(t *testing.T) {
 				wantErr := mode == "ask" || i == 8
 				if (err != nil) != wantErr {
 					t.Fatalf("call=%d err=%v wantErr=%v", i, err, wantErr)
+				}
+				if mode == "ask" && (!strings.Contains(err.Error(), "interactive user") || len(p.requests) != 0) {
+					t.Fatalf("headless send was not refused at approval: err=%v sends=%d", err, len(p.requests))
+				}
+				if mode == "allow" && len(p.requests) != min(i+1, 8) {
+					t.Fatalf("call=%d sends=%d", i, len(p.requests))
 				}
 			}
 		})

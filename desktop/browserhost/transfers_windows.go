@@ -46,6 +46,7 @@ type tabTransfers struct {
 }
 
 type nativeTransfer struct {
+	source                           Event
 	data                             Download
 	args                             *wv.ICoreWebView2DownloadStartingEventArgs
 	deferral                         *wv.ICoreWebView2Deferral
@@ -79,15 +80,15 @@ func (h *Host) configureTransfers(t *nativeTab) error {
 		return fmt.Errorf("safe browser downloads unavailable (ICoreWebView2_4): %v", err)
 	}
 	s := &tabTransfers{view: view, operations: make(map[uintptr]*nativeTransfer)}
-	s.changed = newCOMCallback(false, func(sender, unused uintptr) uintptr {
+	s.changed = newCOMCallback(false, func(sender uintptr, unused unsafe.Pointer) uintptr {
 		if p := s.operations[sender]; p != nil && !p.finished {
 			h.refreshTransfer(s, p)
 		}
 		return 0
 	})
-	handler := newCOMCallback(false, func(sender, arg uintptr) uintptr {
-		if arg != 0 {
-			h.startTransfer(t, s, (*wv.ICoreWebView2DownloadStartingEventArgs)(unsafe.Pointer(arg)))
+	handler := newCOMCallback(false, func(sender uintptr, arg unsafe.Pointer) uintptr {
+		if arg != nil {
+			h.startTransfer(t, s, (*wv.ICoreWebView2DownloadStartingEventArgs)(arg))
 		}
 		return 0
 	})
@@ -145,7 +146,7 @@ func (h *Host) startTransfer(t *nativeTab, s *tabTransfers, a *wv.ICoreWebView2D
 		}
 	}
 	h.transfers.next++
-	p := &nativeTransfer{operation: operation, data: Download{
+	p := &nativeTransfer{source: t.event("download"), operation: operation, data: Download{
 		ID: "download-" + strconv.FormatUint(h.transfers.next, 10), TabID: t.id,
 		URL:      readString(unsafe.Pointer(operation), operation.Vtbl.GetUri),
 		Filename: filepath.Base(readString(unsafe.Pointer(a), a.Vtbl.GetResultFilePath)),
@@ -193,18 +194,26 @@ func (h *Host) startTransfer(t *nativeTab, s *tabTransfers, a *wv.ICoreWebView2D
 	}
 }
 
+func (p *nativeTransfer) snapshot() Download {
+	d := p.data
+	d.TaskID = p.source.TaskID
+	return d
+}
+
 // Never block the COM thread on a slow UI. State remains available via list;
 // losing the initial approval notification denies that transfer immediately.
 func (h *Host) publishTransfer(p *nativeTransfer) bool {
 	if h.emit == nil {
 		return false
 	}
-	d := p.data
+	d := p.snapshot()
 	if d == p.lastPublished {
 		return true
 	}
+	e := p.source
+	e.URL, e.Error, e.Download = d.URL, d.Error, &d
 	select {
-	case h.events <- Event{TabID: d.TabID, Kind: "download", URL: d.URL, Error: d.Error, Download: &d}:
+	case h.events <- e:
 		p.lastPublished = d
 		return true
 	default:
@@ -396,10 +405,14 @@ func (h *Host) transferCommand(ctx context.Context, id, command, value string) (
 		if command == "download-list" || command == "download-cancel-pending" {
 			items := make([]Download, 0, len(s.items))
 			for _, p := range s.items {
+				// Only an empty value requests legacy tab-wide cleanup.
+				if command == "download-cancel-pending" && value != "" && p.source.TaskID != value {
+					continue
+				}
 				if command == "download-cancel-pending" && p.data.RequiresApproval {
 					h.finishTransfer(s, p, "cancelled", nil)
 				}
-				items = append(items, p.data)
+				items = append(items, p.snapshot())
 			}
 			data, err := json.Marshal(items)
 			result = string(data)
@@ -451,7 +464,7 @@ func (h *Host) transferCommand(ctx context.Context, id, command, value string) (
 		default:
 			return errors.New("unsupported download command")
 		}
-		data, err := json.Marshal(p.data)
+		data, err := json.Marshal(p.snapshot())
 		result = string(data)
 		return err
 	})

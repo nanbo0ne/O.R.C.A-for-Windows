@@ -292,6 +292,15 @@ async function scenario(browser, url, report, output, style, language, width) {
     qa.check(report, !await panel.locator('.session-distribution').count() && !await panel.getByText(zh?'累计用量':'Cumulative session usage',{exact:true}).count(),name+' no duplicate heading or distribution');
     const colors = await panel.locator('.context-panel__legend-dot').evaluateAll(els => els.map(s=>getComputedStyle(s).backgroundColor));
     qa.check(report, new Set(colors).size === 3 && !colors.includes('rgba(0, 0, 0, 0)'), name + ' accounting colors', {colors});
+    const gauge = await panel.locator('.context-panel__usage-fill').evaluate(fill => ({
+      length: fill.offsetWidth / fill.parentElement.offsetWidth,
+      colors: [...fill.children].map(el => getComputedStyle(el).backgroundColor),
+      visible: [...fill.children].every(el => el.getBoundingClientRect().width > 0),
+      weights: [...fill.children].map(el => +getComputedStyle(el).flexGrow),
+    }));
+    qa.check(report, Math.abs(gauge.length - 15474 / 1048576) < .005 && gauge.visible &&
+      gauge.colors.join() === colors.join() && gauge.weights.join() === '180000,5880,3120',
+      name + ' window length, visible nonzero shares and no double-counted reasoning', gauge);
     qa.check(report, !await panel.getByRole('tab').count(), name + ' standalone overview');
     if (zh || width === 1024) await capture('overview');
     await page.evaluate(() => {
@@ -331,8 +340,12 @@ async function scenario(browser, url, report, output, style, language, width) {
         await fits(report, name+' browser task controls', nav);
         qa.check(report, (await nav.boundingBox()).height<=46 && await nav.locator('.browser-panel__task button').count()===2,
           name+' stop and takeover stay inline');
-        await page.evaluate(()=>Object.assign(window.__sessionFixture.page,{taskState:'idle', controlledTabId:''}));
+        await page.evaluate(()=>Object.assign(window.__sessionFixture.page,{taskState:'failed', controlledTabId:'', staleTabId:'user'}));
         await page.locator('.browser-panel__task').waitFor({state:'detached'});
+        await page.locator('.browser-panel__notice').waitFor();
+        qa.check(report, await page.locator('.browser-panel[data-native-visible=true]').count() === 1,
+          name+' expired observation stops automation without blanking the page');
+        await page.evaluate(()=>Object.assign(window.__sessionFixture.page,{taskState:'idle', staleTabId:''}));
       }
     }
     await closePanel();

@@ -212,7 +212,7 @@ func (s *browserService) prepareUpload(owner, requestID, path string) error {
 		snapshot.remove()
 		return errors.New("upload request changed during file selection")
 	}
-	o.uploadApproval = &browserUploadConsent{request: u, snapshot: snapshot, approval: BrowserApproval{ID: browserID(), Origin: u.Origin, Reason: fmt.Sprintf("Provide file %q (%d bytes, SHA-256 %s) to the file input on %s? This sends the selected private snapshot to the page; it does not itself confirm a completed network upload.", snapshot.name, snapshot.size, snapshot.hash, u.URL)}}
+	o.uploadApproval = &browserUploadConsent{request: u, snapshot: snapshot, approval: BrowserApproval{ID: browserID(), Kind: "file", URL: u.URL, FileName: snapshot.name, FileBytes: int64(snapshot.size), SHA256: snapshot.hash, Origin: u.Origin, Reason: fmt.Sprintf("Provide file %q (%d bytes, SHA-256 %s) to the file input on %s? This sends the selected private snapshot to the page; it does not itself confirm a completed network upload.", snapshot.name, snapshot.size, snapshot.hash, u.URL)}}
 	s.snapshots[u.TabID] = append(s.snapshots[u.TabID], snapshot)
 	return nil
 }

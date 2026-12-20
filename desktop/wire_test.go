@@ -224,6 +224,12 @@ func TestToWireApprovalRequest(t *testing.T) {
 	}
 }
 
+func TestOptionalQuestionWireFlag(t *testing.T) {
+	if !toWireAsk(event.Ask{Async: true}).Async || toWireAsk(event.Ask{}).Async {
+		t.Fatal("question blocking state changed on the wire")
+	}
+}
+
 func TestToWireAskRequest(t *testing.T) {
 	e := event.Event{Kind: event.AskRequest, Ask: event.Ask{
 		ID:        "ask-1",

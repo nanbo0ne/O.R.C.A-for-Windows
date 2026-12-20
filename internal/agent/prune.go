@@ -1,20 +1,24 @@
 package agent
 
 import (
+	"context"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 )
 
-// Pruning is the free half of context maintenance: stale tool results are
-// re-derivable (files can be re-read, commands re-run), so eliding them needs
-// no summarizer call and never drops a message — tool_call/result pairing and
-// assistant content (including signed reasoning) are untouched by construction.
+// Pruning never drops a message or assumes a tool can safely run again.
 const (
-	prunedMarker  = "[elided tool result — "
-	minPruneBytes = 1024
+	prunedMarker    = "[elided tool result — "
+	minPruneBytes   = 1024
+	maxPrunedRefs   = 16 // keep even the longest placeholder below minPruneBytes
+	legacyPruneTail = " bytes dropped to save context; re-run the tool if the data is needed again]"
 )
+
+var pruneToolName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // PruneStats reports one prune pass.
 type PruneStats struct {
@@ -31,7 +35,10 @@ func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
 	if a.ContextWindow() <= 0 {
 		return st, nil
 	}
-	msgs := a.session.Messages
+	s := a.Session()
+	s.mu.RLock()
+	msgs := slices.Clone(s.Messages)
+	s.mu.RUnlock()
 	head, start, ok := a.planCompaction(msgs, 1)
 	if !ok {
 		return st, nil
@@ -39,10 +46,12 @@ func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
 	var idx []int
 	for i := head; i < start; i++ {
 		m := msgs[i]
-		if m.Role != provider.RoleTool || len(m.Content) < minPruneBytes || strings.HasPrefix(m.Content, prunedMarker) {
-			continue
+		// An arbitrary tool can print the marker. Only size exempts new
+		// placeholders; also retire the old advice to repeat the action.
+		if m.Role == provider.RoleTool && (len(m.Content) >= minPruneBytes ||
+			strings.HasPrefix(m.Content, prunedMarker) && strings.HasSuffix(m.Content, legacyPruneTail)) {
+			idx = append(idx, i)
 		}
-		idx = append(idx, i)
 	}
 	if len(idx) == 0 {
 		return st, nil
@@ -58,16 +67,87 @@ func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
 		}
 		st.Archive = path
 	}
-	next := append([]provider.Message(nil), msgs...)
+	statuses := s.pruneCallStatuses(idx, msgs)
+	next := slices.Clone(msgs)
 	for _, i := range idx {
-		m := next[i]
-		placeholder := fmt.Sprintf("%s%s, %d bytes dropped to save context; re-run the tool if the data is needed again]", prunedMarker, m.Name, len(m.Content))
-		st.SavedChars += len(m.Content) - len(placeholder)
-		m.Content = placeholder
-		next[i] = m
+		next[i].Content = prunedToolSummary(msgs[i], statuses[i])
+		st.SavedChars += len(msgs[i].Content) - len(next[i].Content)
 		st.Results++
 	}
-	a.session.RewriteContext(next, nil)
-	a.session.IncrementRewrite()
+	if err := s.commitCompaction(context.Background(), msgs, next, nil); err != nil {
+		return PruneStats{}, err
+	}
 	return st, nil
+}
+
+// Call IDs can repeat across turns. Only the matching display row records
+// the host's outcome; never infer it from command output or copy ToolError.
+func (s *Session) pruneCallStatuses(idx []int, msgs []provider.Message) map[int]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d := s.display
+	if d == nil || len(d.ContextIDs) != len(msgs) {
+		return nil
+	}
+	wanted := make(map[string]int, len(idx))
+	for _, i := range idx {
+		wanted[d.ContextIDs[i]] = i
+	}
+	statuses := make(map[int]string, len(idx))
+	for j := range d.Entries {
+		e := &d.Entries[j]
+		i, ok := wanted[e.ID]
+		if !ok || e.ID == "" || e.Kind != "message" || e.Legacy || e.Message.Role != provider.RoleTool ||
+			e.Message.ToolCallID != msgs[i].ToolCallID || e.Message.Name != msgs[i].Name {
+			continue
+		}
+		switch e.ToolStatus {
+		case "done", "error", "stopped":
+			statuses[i] = e.ToolStatus
+		}
+	}
+	return statuses
+}
+
+func prunedToolSummary(m provider.Message, status string) string {
+	if len(m.Content) < minPruneBytes {
+		return prunedMarker + "ref unverified. Do not repeat actions to recover output.]"
+	}
+	name := m.Name
+	if !pruneToolName.MatchString(name) {
+		name = "tool"
+	}
+	if status == "" {
+		status = "unverified"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s%s, %d bytes elided; call_status=%s. ", prunedMarker, name, len(m.Content), status)
+	// Only host-recorded handles are candidates, even if a legacy body's
+	// text happens to contain a live handle. Replay rechecks availability.
+	var refs []string
+	for _, ref := range m.ToolResultRefs {
+		if len(ref) != 35 || !resultHandle.MatchString(ref) || slices.Contains(refs, ref) {
+			continue
+		}
+		if len(refs) == maxPrunedRefs {
+			b.WriteString("Additional refs omitted. ")
+			break
+		}
+		refs = append(refs, ref)
+	}
+	if len(refs) == 0 {
+		b.WriteString("No recorded ref; availability unverified. ")
+	} else {
+		b.WriteString("Refs unverified; only if still live and authorized, use read_tool_result (offset=0, may be partial) with ref: ")
+		b.WriteString(strings.Join(refs, ", "))
+		b.WriteString(". ")
+	}
+	switch name {
+	case "exec_command", "write_stdin", "job_output", "job_list", "job_kill":
+		b.WriteString("Process outcome unknown; check job_list and job_output if available. ")
+	case "bash", "wait", "bash_output", "host_command", "workflow", "task":
+		b.WriteString("Call status does not prove completion; verify existing results. ")
+	}
+	b.WriteString("Do not repeat actions with side effects to recover output.]")
+	return b.String()
 }

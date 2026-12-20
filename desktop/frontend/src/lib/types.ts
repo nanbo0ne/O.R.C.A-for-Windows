@@ -13,6 +13,7 @@ export type EventKind =
   | "notice"
   | "phase"
   | "approval_request"
+  | "approval_resolved"
   | "ask_request"
   | "turn_done"
   | "compaction_started"
@@ -96,6 +97,7 @@ export interface WireAskQuestion {
 
 export interface WireAsk {
   id: string;
+  async?: boolean;
   questions: WireAskQuestion[];
 }
 
@@ -127,6 +129,7 @@ export interface WireEvent {
   tool?: WireTool;
   usage?: WireUsage;
   approval?: WireApproval;
+  approvalId?: string;
   ask?: WireAsk;
   compaction?: WireCompaction;
   err?: string;

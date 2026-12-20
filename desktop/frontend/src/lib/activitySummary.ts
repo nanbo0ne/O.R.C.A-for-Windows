@@ -5,14 +5,26 @@ type Tool = Extract<Item, { kind: "tool" }>;
 
 // Only use the tool category, never arguments, output, or reasoning text.
 function toolLabel(tool: Tool, done: boolean): DictKey {
-  if (tool.isShell || tool.name === "bash") return done ? "activity.commandResult" : "activity.command";
+  if (tool.isShell || ["bash", "exec_command", "host_command", "node_repl_exec", "python_repl_exec"].includes(tool.name)) {
+    return done ? "activity.commandResult" : "activity.command";
+  }
   if (tool.name.startsWith("browser_") || tool.name === "web_fetch") return done ? "activity.browseResult" : "activity.browse";
   switch (tool.name) {
     case "web_search": return done ? "activity.searchResult" : "activity.search";
+    case "job_output":
+    case "write_stdin": return done ? "activity.commandResult" : "activity.waitProcess";
+    case "workflow": return done ? "activity.workflowResult" : "activity.workflow";
+    case "tool_search":
+    case "load_workspace_dependencies": return done ? "activity.toolsResult" : "activity.tools";
+    case "view_image":
+    case "read_pdf":
+    case "document_extract":
+    case "read_tool_result":
     case "read_file": return done ? "activity.readResult" : "activity.read";
     case "grep":
     case "glob":
     case "ls": return done ? "activity.filesResult" : "activity.files";
+    case "apply_patch":
     case "edit_file":
     case "multi_edit":
     case "write_file": return done ? "activity.editResult" : "activity.edit";

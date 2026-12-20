@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -27,6 +28,8 @@ import (
 
 	"github.com/lxn/win"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/desktop/browserhost"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent/testutil"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -54,6 +57,7 @@ type browserWailsUIDOMReport struct {
 	SelectedTabs        int     `json:"selectedTabs"`
 	NativeVisible       string  `json:"nativeVisible,omitempty"`
 	Owner               string  `json:"owner,omitempty"`
+	HiddenReason        string  `json:"hiddenReason,omitempty"`
 	Address             string  `json:"address,omitempty"`
 	Title               string  `json:"title,omitempty"`
 	PanelWidth          float64 `json:"panelWidth,omitempty"`
@@ -67,11 +71,13 @@ type browserWailsUIDOMReport struct {
 // BrowserWailsUIFixture is test-only Wails binding used to report geometry from
 // the real embedded frontend without exposing a production API for test data.
 type BrowserWailsUIFixture struct {
-	mu          sync.Mutex
-	reports     []browserWailsUIDOMReport
-	wake        chan struct{}
-	captureGate chan struct{}
-	captureOnce sync.Once
+	mu               sync.Mutex
+	reports          []browserWailsUIDOMReport
+	wake             chan struct{}
+	captureGate      chan struct{}
+	captureOnce      sync.Once
+	conversationGate chan struct{}
+	done             <-chan struct{}
 }
 
 func (f *BrowserWailsUIFixture) ReportBrowserUI(payload string) error {
@@ -91,6 +97,13 @@ func (f *BrowserWailsUIFixture) ReportBrowserUI(payload string) error {
 
 func (f *BrowserWailsUIFixture) WaitForBrowserUICapture() {
 	<-f.captureGate
+}
+
+func (f *BrowserWailsUIFixture) WaitForConversationCheck() {
+	select {
+	case <-f.conversationGate:
+	case <-f.done:
+	}
 }
 
 func (f *BrowserWailsUIFixture) allowOverlayCheck() {
@@ -189,14 +202,22 @@ func runBrowserWailsUIChild(t *testing.T) {
 	browserWailsUIRequests.Store(0)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		browserWailsUIRequests.Add(1)
-		_, _ = fmt.Fprint(w, `<!doctype html><html><head><meta charset="utf-8"><title>ORCA Browser UI fixture</title></head><body style="background:#168276;color:white;font:18px system-ui;padding:24px"><main><h1>Local browser preview acceptance</h1><p>Only this httptest server is navigated.</p></main></body></html>`)
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><meta charset="utf-8"><title>ORCA Browser UI fixture</title></head><body style="background:#168276;color:white;font:18px system-ui;padding:24px"><main><h1>Local browser preview acceptance</h1><p>Only this httptest server is navigated.</p><button style="font:inherit;padding:10px" onclick="document.querySelector('output').textContent='Click count: '+(++window.count)">Test click</button> <output>Click count: 0</output><script>window.count=0</script></main></body></html>`)
 	}))
 	defer server.Close()
 
 	app := NewApp()
+	topicID := newTopicID()
+	workspace, err := ensureIndependentWorkspaceRoot(topicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureTopicIndexed("global", workspace, topicID, "Browser UI acceptance", topicTitleSourceManual); err != nil {
+		t.Fatal(err)
+	}
 	app.mu.Lock()
 	ownerID := "browser-ui-fixture-owner"
-	app.tabs[ownerID] = &WorkspaceTab{ID: ownerID, Scope: "global", TopicTitle: "Browser UI acceptance", Label: "fixture", Ready: true, promptMode: promptModeCoding}
+	app.tabs[ownerID] = &WorkspaceTab{ID: ownerID, Scope: "global", TopicID: topicID, WorkspaceRoot: workspace, TopicTitle: "Browser UI acceptance", Label: "fixture", Ready: true, promptMode: promptModeCoding}
 	app.tabOrder = []string{ownerID}
 	app.activeTabID = ownerID
 	app.mu.Unlock()
@@ -207,10 +228,15 @@ func runBrowserWailsUIChild(t *testing.T) {
 		t.Fatalf("disable frontend update polling in isolated config: %v", err)
 	}
 
-	dom := &BrowserWailsUIFixture{wake: make(chan struct{}, 1), captureGate: make(chan struct{})}
+	dom := &BrowserWailsUIFixture{wake: make(chan struct{}, 1), captureGate: make(chan struct{}), conversationGate: make(chan struct{}, 2)}
 	evidenceDir := browserWailsUIEvidenceDir(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	budget := 45 * time.Second
+	if os.Getenv("ORCA_QA_MODEL_URL") != "" {
+		budget = 88 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
+	dom.done = ctx.Done()
 	result := make(chan error, 1)
 	quit := make(chan context.Context, 1)
 	go func() {
@@ -454,7 +480,13 @@ func captureBrowserWailsWindowHelper(t *testing.T) {
 
 func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, app *App, fixture *BrowserWailsUIFixture, ownerID, address, evidenceDir string) error {
 	defer fixture.allowOverlayCheck()
-	wruntime.WindowExecJS(wctx, browserWailsUIFlow(address))
+	search := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><title>Local search</title></head><body style="background:#168276;color:white;font:18px system-ui;padding:24px"><h1>Local search</h1><form onsubmit="event.preventDefault();document.querySelector('output').textContent='Result '+(++window.count)+': '+document.querySelector('input').value"><label>关键词<input style="font:inherit;width:60%"></label><button style="font:inherit">提交</button></form><output></output><script>window.count=0</script></body></html>`)
+	}))
+	defer search.Close()
+	destination := search.URL + "/"
+	wruntime.WindowExecJS(wctx, browserWailsUIFlow(address, destination))
 	onboardingVisible, err := fixture.next(ctx)
 	if err != nil {
 		return fmt.Errorf("wait for visible first-run onboarding evidence: %w", err)
@@ -520,6 +552,15 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 	if activeURL != address || browserWailsUIRequests.Load() == 0 {
 		return fmt.Errorf("native browser did not complete local httptest navigation: activeURL=%q requests=%d", activeURL, browserWailsUIRequests.Load())
 	}
+	_, finish, err := app.browser.beginTask(computerParentTestContext(t), ownerID, "stale-fixture", state.ActiveTabID, "test/model")
+	if err != nil {
+		return err
+	}
+	finish(browserhost.ErrStaleObservation)
+	expired, err := fixture.next(ctx)
+	if err != nil || expired.Stage != "expired" || expired.NativeVisible != "true" || expired.Address != address {
+		return fmt.Errorf("stale observation obscured the page: %+v, err=%v", expired, err)
+	}
 	app.browser.mu.Lock()
 	owner := app.browser.owners[ownerID]
 	if navigated.TabCount != 2 || navigated.SelectedTabs != 1 || navigated.NativeVisible != "true" || owner == nil || owner.active != state.ActiveTabID || !owner.viewport.Visible {
@@ -533,12 +574,7 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 	if !created {
 		return fmt.Errorf("browserService tab %q was not created by the real UI", state.ActiveTabID)
 	}
-	physicalViewport := viewport
-	physicalViewport.X *= viewport.Scale
-	physicalViewport.Y *= viewport.Scale
-	physicalViewport.Width *= viewport.Scale
-	physicalViewport.Height *= viewport.Scale
-	physicalViewport.Scale = 1
+	physicalViewport := physicalBrowserViewport(viewport)
 	if err := verifyWailsChildBounds(ctx, physicalViewport); err != nil {
 		return fmt.Errorf("native browserhost viewport does not match production DOM viewport: %w (DOM %+v)", err, navigated)
 	}
@@ -607,7 +643,25 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 			return err
 		}
 	}
+	if os.Getenv("ORCA_BROWSER_POINTER_TEST") == "1" {
+		if err := exerciseBrowserAgentClick(t, ctx, app, ownerID, state.ActiveTabID, address, evidenceDir); err != nil {
+			return err
+		}
+		if err := exerciseBrowserInterruptions(t, ctx, wctx, app, ownerID, state.ActiveTabID, evidenceDir); err != nil {
+			return err
+		}
+		if err := exerciseBrowserCrossOrigin(t, ctx, app, ownerID, state.ActiveTabID, address, destination, evidenceDir); err != nil {
+			return err
+		}
+		if err := prepareBrowserChat(t, ctx, address); err != nil {
+			return fmt.Errorf("prepare isolated browser chat: %w", err)
+		}
+	}
+	afterTask := app.GetBrowserState(ownerID)
 	fixture.allowOverlayCheck()
+	if err := checkConversationRoundTrip(t, ctx, app, fixture, ownerID, afterTask.ActiveTabID, evidenceDir); err != nil {
+		return err
+	}
 
 	overlay, err := fixture.next(ctx)
 	if err != nil {
@@ -631,6 +685,397 @@ func exerciseBrowserWailsProductionUI(t *testing.T, ctx, wctx context.Context, a
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("browser child remained visible behind Settings overlay")
+}
+
+func checkConversationRoundTrip(t *testing.T, ctx context.Context, app *App, fixture *BrowserWailsUIFixture, ownerID, pageID, evidenceDir string) error {
+	t.Helper()
+	stages := []string{"fresh"}
+	if os.Getenv("ORCA_BROWSER_POINTER_TEST") == "1" {
+		stages = append(stages, "folded", "other-during-approval", "back-folded", "chat-click")
+	}
+	var pendingOwner, pendingTask, pendingAction string
+	for _, stage := range append(stages, "restored", "manual", "returned") {
+		report, err := fixture.next(ctx)
+		if err != nil || report.Stage != stage || report.Error != "" {
+			if path, captureErr := captureWailsParentWindow(ctx, evidenceDir); captureErr == nil {
+				t.Logf("conversation failure evidence: %s", path)
+			}
+			return fmt.Errorf("conversation %s: %+v, err=%v", stage, report, err)
+		}
+		app.mu.Lock()
+		current := app.activeTabID
+		app.mu.Unlock()
+		b := app.browser
+		b.mu.Lock()
+		owner := b.owners[ownerID]
+		copying := stage == "manual"
+		if owner == nil || b.tabs[pageID] == nil || (owner.active != pageID) != copying {
+			b.mu.Unlock()
+			return fmt.Errorf("%s lost original page", stage)
+		}
+		v, shown, other := owner.viewport, b.shownOwner, b.owners[current]
+		activeID := owner.active
+		tabCount := 2
+		if copying {
+			tabCount++
+		}
+		hasPage := other != nil && other.active != ""
+		if stage == "chat-click" {
+			if current == ownerID || shown != current || report.Owner != current || v.Visible || !hasPage ||
+				other.taskState != "succeeded" || !other.viewport.Visible || other.viewport.TabID != other.active {
+				b.mu.Unlock()
+				return fmt.Errorf("composer click must belong to the new conversation: %+v", report)
+			}
+			v, activeID, tabCount = other.viewport, other.active, 1
+		}
+		b.mu.Unlock()
+		folded := stage == "folded" || stage == "back-folded"
+		if folded {
+			s := app.GetBrowserState(current)
+			if current == "" || current == ownerID || shown != "" || v.Visible || report.NativeVisible == "true" ||
+				!s.Busy || s.TaskID == "" || s.ControlledTabID == "" || s.ActiveTabID != s.ControlledTabID ||
+				s.Approval == nil || s.Approval.ID == "" || s.Approval.Kind != "action" {
+				return fmt.Errorf("%s: hidden task must retain an actionable prompt, shown=%q state=%q report=%+v", stage, shown, s.TaskState, report)
+			}
+			if stage == "folded" {
+				pendingOwner, pendingTask, pendingAction = current, s.TaskID, s.Approval.ID
+			} else if current != pendingOwner || s.TaskID != pendingTask || s.Approval.ID != pendingAction {
+				return errors.New("switching conversations replaced the pending action")
+			}
+			if err := verifyWailsChildHidden(ctx); err != nil {
+				return fmt.Errorf("%s: %w", stage, err)
+			}
+		} else if stage == "fresh" {
+			if current == "" || current == ownerID || report.TabCount != 0 || hasPage || shown != "" || v.Visible {
+				return fmt.Errorf("new conversation inherited browser: current=%q shown=%q viewport=%+v report=%+v", current, shown, v, report)
+			}
+			if err := verifyWailsChildHidden(ctx); err != nil {
+				return fmt.Errorf("fresh conversation: %w", err)
+			}
+		} else if (stage != "chat-click" && current != ownerID) || shown != current || report.Owner != current || report.NativeVisible != "true" || report.TabCount != tabCount || report.SelectedTabs != 1 || !v.Visible || v.TabID != activeID {
+			return fmt.Errorf("original conversation failed to restore: current=%q shown=%q viewport=%+v report=%+v", current, shown, v, report)
+		}
+		path, err := captureWailsParentWindow(ctx, evidenceDir)
+		if err != nil {
+			return err
+		}
+		if stage != "fresh" && !folded {
+			if err := verifyBrowserPaint(path, physicalBrowserViewport(v)); err != nil {
+				return fmt.Errorf("restored page: %w", err)
+			}
+			if os.Getenv("ORCA_BROWSER_POINTER_TEST") == "1" {
+				// A focus event after a switch can invalidate a read while it
+				// is running. Re-observe only; a navigation would lose the form.
+				verifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				for {
+					obs, err := b.host.Observe(verifyCtx, activeID)
+					if errors.Is(err, browserhost.ErrStaleObservation) && verifyCtx.Err() == nil {
+						time.Sleep(50 * time.Millisecond)
+						continue
+					}
+					if err != nil {
+						return fmt.Errorf("read restored page: %w", err)
+					}
+					if copying && (strings.Contains(obs.Text, "Result 1:") || !strings.Contains(obs.Text, "Local search")) {
+						return fmt.Errorf("manual tab not a fresh visit: %q", obs.Text)
+					}
+					if stage == "chat-click" {
+						if !strings.Contains(obs.Text, "Click count: 1") {
+							return fmt.Errorf("click in new conversation not verified: %q", obs.Text)
+						}
+						break
+					}
+					if !copying && !strings.Contains(obs.Text, "Result 1: 测试新闻") {
+						return fmt.Errorf("restored page lost its in-memory result: %q", obs.Text)
+					}
+					break
+				}
+			}
+		}
+		if stage == "other-during-approval" || stage == "back-folded" || stage == "chat-click" {
+			app.monitor.mu.Lock()
+			live := app.monitor.tab == current && app.monitor.store.Active()
+			app.monitor.mu.Unlock()
+			if !live {
+				return fmt.Errorf("%s: work monitor did not follow the active conversation", stage)
+			}
+		}
+		t.Logf("conversation %s: %s", stage, path)
+		fixture.conversationGate <- struct{}{}
+	}
+	return nil
+}
+
+// This provider proposes actions from the actual native DOM. The renderer,
+// consent buttons, input dispatch and completion observation are all real.
+func syntheticBrowserPage(request provider.Request) browserhost.Observation {
+	var page browserhost.Observation
+	for i := len(request.Messages) - 1; i >= 0; i-- {
+		raw := request.Messages[i].Content
+		start := strings.Index(raw, "{\"")
+		if start >= 0 && json.Unmarshal([]byte(raw[start:]), &page) == nil && page.TabID != "" {
+			return page
+		}
+	}
+	return browserhost.Observation{}
+}
+
+func exerciseBrowserCrossOrigin(t *testing.T, ctx context.Context, app *App, ownerID, tabID, source, destination, evidenceDir string) error {
+	const query = "测试新闻"
+	const expected = "Result 1: " + query
+	navigation, typing, submission, verified := 0, 0, 0, false
+	prov := &controlTestProvider{stream: func(_ context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+		if ch, ok := browserProbeReply(r); ok {
+			return ch, nil
+		}
+		page := syntheticBrowserPage(r)
+		if page.TabID != tabID || (page.URL != source && page.URL != destination) {
+			return nil, fmt.Errorf("unexpected tab or origin: %q %q", page.TabID, page.URL)
+		}
+		if len(r.Tools) == 0 {
+			verified = page.URL == destination && strings.Contains(page.Text, expected)
+			if !verified {
+				return nil, fmt.Errorf("submitted query not observed: %s", page.Text)
+			}
+			return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: `{"satisfied":true,"reason":"one result for expected query"}`}), nil
+		}
+		action := func(kind string, args map[string]string) (<-chan provider.Chunk, error) {
+			args["kind"] = kind
+			raw, _ := json.Marshal(args)
+			return browserCall(fmt.Sprintf("local-%s-%d", kind, navigation+typing+submission), "browser_action", string(raw)), nil
+		}
+		if page.URL == source && navigation == 0 {
+			navigation++
+			return action("navigate", map[string]string{"url": destination})
+		}
+		if page.URL != destination {
+			return nil, fmt.Errorf("stale source page after cross-origin navigation")
+		}
+		if strings.Contains(page.Text, expected) {
+			return browserCall("finish-query", "browser_complete", `{"summary":"verified local query"}`), nil
+		}
+		for _, e := range page.Elements {
+			if typing == 0 && (e.Role == "input" || e.Role == "textbox" || e.Role == "searchbox") {
+				typing++
+				return action("type", map[string]string{"elementId": e.ID, "text": query})
+			}
+			if typing == 1 && submission == 0 && e.Role == "button" && e.Name == "提交" {
+				submission++
+				return action("click", map[string]string{"elementId": e.ID})
+			}
+		}
+		return nil, fmt.Errorf("no next target on local search page: %s, elements=%+v", page.Text, page.Elements)
+	}}
+	task := browserTaskInput{Goal: "从当前标签前往 " + destination + "，在关键词输入框输入 " + query + "，点击提交一次。", Criteria: expected, Restrictions: "Use navigate, type and a DOM click on the submit button. Never submit twice. Only use these two local pages.", TabID: tabID}
+	var driver provider.Provider = prov
+	modelName := "synthetic/script"
+	budget := 22 * time.Second
+	if os.Getenv("ORCA_QA_MODEL_URL") != "" && !liveComposerEnabled() {
+		live, closeModel, err := testutil.LocalBrowserModel(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeModel()
+		driver = guardedLocalSearch(t, live, tabID, source, destination, query, &navigation, &typing, &submission, &verified)
+		modelName = "isolated/local-model"
+		budget = 65 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(computerParentTestContext(t), budget)
+	defer cancel()
+	if _, err := app.browser.run(runCtx, ownerID, "fixture-query", task, driver, modelName); err != nil {
+		return fmt.Errorf("cross-site search navigation=%d type=%d submit=%d: %w", navigation, typing, submission, err)
+	}
+	state := app.GetBrowserState(ownerID)
+	if !verified || state.ActiveTabID != tabID || state.Busy || navigation != 1 || typing != 1 || submission != 1 {
+		return fmt.Errorf("search incomplete or moved to another tab")
+	}
+	time.Sleep(250 * time.Millisecond)
+	path, err := captureWailsParentWindow(ctx, evidenceDir)
+	if err != nil {
+		return err
+	}
+	app.browser.mu.Lock()
+	v := app.browser.owners[ownerID].viewport
+	app.browser.mu.Unlock()
+	if v.TabID != tabID || !v.Visible {
+		return fmt.Errorf("search results hidden")
+	}
+	if err := verifyBrowserPaint(path, physicalBrowserViewport(v)); err != nil {
+		return err
+	}
+	t.Logf("cross-origin navigated once, typed Chinese once, submitted once, verified new visible result: %s", path)
+	return nil
+}
+
+func exerciseBrowserAgentClick(t *testing.T, ctx context.Context, app *App, ownerID, tabID, address, evidenceDir string) error {
+	var captureErr error
+	var clicked, verified bool
+	var target browserhost.Element
+	capture := func(active bool) error {
+		app.browser.mu.Lock()
+		v := app.browser.owners[ownerID].viewport
+		app.browser.mu.Unlock()
+		if !v.Visible || v.TabID != tabID {
+			return fmt.Errorf("native pane is hidden or switched during click")
+		}
+		path, err := captureWailsParentWindow(ctx, evidenceDir)
+		if err != nil {
+			return err
+		}
+		t.Logf("controlled=%t window evidence: %s", active, path)
+		return verifyClickPointer(path, v, target, active)
+	}
+	proposals := 0
+	prov := &controlTestProvider{stream: func(_ context.Context, request provider.Request) (<-chan provider.Chunk, error) {
+		if ch, ok := browserProbeReply(request); ok {
+			return ch, nil
+		}
+		page := syntheticBrowserPage(request)
+		if page.URL != address || page.TabID != tabID {
+			return nil, fmt.Errorf("wrong page in synthetic decision: %q, %q", page.URL, page.TabID)
+		}
+		if len(request.Tools) == 0 {
+			verified = clicked && strings.Contains(page.Text, "Click count: 1") && !strings.Contains(page.Text, "Click count: 2")
+			if !verified {
+				return nil, fmt.Errorf("fresh observation missing exact click count")
+			}
+			return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: `{"satisfied":true,"reason":"one observed click"}`}), nil
+		}
+		if strings.Contains(page.Text, "Click count: 1") {
+			clicked = true
+			time.Sleep(320 * time.Millisecond)
+			captureErr = capture(true)
+			return browserCall("done", "browser_complete", `{"summary":"observed one click"}`), nil
+		}
+		for _, e := range page.Elements {
+			if e.Role == "button" && e.Name == "Test click" && proposals < 3 {
+				proposals++
+				target = e
+				body, _ := json.Marshal(map[string]string{"kind": "click", "elementId": e.ID})
+				return browserCall(fmt.Sprintf("click-%d", proposals), "browser_action", string(body)), nil
+			}
+		}
+		return nil, fmt.Errorf("no actionable button after %d proposals: %s", proposals, page.Text)
+	}}
+	task := browserTaskInput{Goal: "Click Test click once", Criteria: "Click count: 1", TabID: tabID}
+	runCtx, cancel := context.WithTimeout(computerParentTestContext(t), 20*time.Second)
+	defer cancel()
+	summary, err := app.browser.run(runCtx, ownerID, "agent-click", task, prov, "synthetic/script")
+	if err != nil {
+		return fmt.Errorf("real browser click workflow: %w", err)
+	}
+	if !verified || summary != "observed one click" || app.GetBrowserState(ownerID).Busy {
+		return fmt.Errorf("native click did not finish or release control")
+	}
+	if captureErr != nil {
+		return captureErr
+	}
+	if proposals != 1 {
+		return fmt.Errorf("expected one approved proposal without re-observation, got %d", proposals)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := capture(false); err != nil {
+		return err
+	}
+	t.Log("confirmed one proposal, one visible click, and pointer removal")
+	return nil
+}
+
+func exerciseBrowserInterruptions(t *testing.T, ctx, wctx context.Context, app *App, ownerID, tabID, evidenceDir string) error {
+	for _, tc := range []struct{ icon, state string }{{"square-stop", "cancelled"}, {"hand", "taken_over"}} {
+		prov := &controlTestProvider{stream: func(taskCtx context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+			if ch, ok := browserProbeReply(r); ok {
+				return ch, nil
+			}
+			if page := syntheticBrowserPage(r); page.TabID != tabID || !strings.Contains(page.Text, "Click count: 1") {
+				return nil, errors.New("expected original page with a single click")
+			}
+			// Use the real toolbar, from a deliberately stalled model turn. Check
+			// the hit target so off-screen or occluded buttons cannot pass.
+			wruntime.WindowExecJS(wctx, fmt.Sprintf(`(()=>{
+ const deadline=Date.now()+4200;
+ const click=()=>{
+   const button=document.querySelector('.browser-panel__task button:has(svg.lucide-%s)');
+   if(button && !button.disabled && document.querySelector('.browser-panel[data-native-visible=true]')) {
+     const r=button.getBoundingClientRect();
+     if(button.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))) {
+       button.click();return;
+     }
+   }
+   if(Date.now()<deadline)setTimeout(click,60);
+ };
+ click();
+})()`, tc.icon))
+			select {
+			case <-taskCtx.Done():
+				return nil, taskCtx.Err()
+			case <-time.After(6 * time.Second):
+				return nil, errors.New("toolbar did not cancel the model")
+			}
+		}}
+		task := browserTaskInput{Goal: "Wait on the test page", Criteria: "User interrupts", TabID: tabID}
+		runCtx, cancel := context.WithTimeout(computerParentTestContext(t), 12*time.Second)
+		_, err := app.browser.run(runCtx, ownerID, tc.icon, task, prov, "synthetic/script")
+		cancel()
+		state := app.GetBrowserState(ownerID)
+		if !errors.Is(err, context.Canceled) || state.TaskState != tc.state || state.Busy || state.ControlledTabID != "" ||
+			state.Error != "" || state.ActiveTabID != tabID || !state.PageReady {
+			return fmt.Errorf("toolbar %s: result=%v state=%q busy=%t ready=%t alert=%q", tc.icon, err, state.TaskState, state.Busy, state.PageReady, state.Error)
+		}
+		time.Sleep(270 * time.Millisecond)
+		app.browser.mu.Lock()
+		v := app.browser.owners[ownerID].viewport
+		app.browser.mu.Unlock()
+		if !v.Visible || v.TabID != tabID {
+			return fmt.Errorf("page hidden after %s", tc.state)
+		}
+		path, err := captureWailsParentWindow(ctx, evidenceDir)
+		if err != nil {
+			return err
+		}
+		if err := verifyBrowserPaint(path, physicalBrowserViewport(v)); err != nil {
+			return err
+		}
+		t.Logf("toolbar %s retained native page without an error: %s", tc.state, path)
+	}
+	return nil
+}
+
+func verifyClickPointer(path string, v BrowserViewport, target browserhost.Element, active bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		return err
+	}
+	px := int((v.X + target.X + target.W/2) * v.Scale)
+	py := int((v.Y + target.Y + target.H/2) * v.Scale)
+	count := 0
+	for x := px - 6; x < px+int(38*v.Scale); x++ {
+		for y := py - 6; y < py+int(42*v.Scale); y++ {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r>>8 < 45 && g>>8 >= 85 && g>>8 < 150 && b>>8 > 225 {
+				count++
+			}
+		}
+	}
+	if active && count < 40 || !active && count != 0 {
+		return fmt.Errorf("expected pointer active=%t at (%d,%d); found %d blue pixels in %s", active, px, py, count, path)
+	}
+	return verifyBrowserPaint(path, physicalBrowserViewport(v))
+}
+
+func physicalBrowserViewport(v BrowserViewport) BrowserViewport {
+	v.X *= v.Scale
+	v.Y *= v.Scale
+	v.Width *= v.Scale
+	v.Height *= v.Scale
+	v.Scale = 1
+	return v
 }
 
 // The renderer can have a valid title and screenshot behind a hidden HWND.
@@ -667,19 +1112,27 @@ func isOnboardingSkipLabel(label string) bool {
 	return label == "暂不配置，进入应用" || label == "Skip setup and open the app"
 }
 
-func browserWailsUIFlow(address string) string {
-	encoded, _ := json.Marshal(address)
+func browserWailsUIFlow(address, destination string) string {
+	encoded, _ := json.Marshal([]string{address, destination})
 	script := `(async()=>{
-const target=__TARGET__,failures=[];let phase="locate-globe",onboardingSkipLabel="";
+const [target,destination]=__TARGET__,failures=[];let phase="locate-globe",onboardingSkipLabel="";
 window.addEventListener("error",e=>failures.push("error:"+e.message));
 window.addEventListener("unhandledrejection",e=>failures.push("promise:"+String(e.reason)));
 const report=(stage,error="")=>{
  const panel=document.querySelector(".browser-panel"),view=document.querySelector(".browser-panel__viewport"),input=document.querySelector(".browser-panel__address input");
  const onboarding=document.querySelector(".onboarding [role=dialog][aria-modal=true]"),skip=onboarding?.querySelector("button.onboarding__skip");
  const tabs=[...document.querySelectorAll(".dock-tab [role=tab]")].filter(x=>x.querySelector("svg.lucide-globe")),tab=tabs.find(x=>x.getAttribute("aria-selected")==="true")||tabs[0],p=view?.getBoundingClientRect(),r=panel?.getBoundingClientRect();
- return window.go.main.BrowserWailsUIFixture.ReportBrowserUI(JSON.stringify({stage,phase,error,onboardingVisible:!!onboarding,onboardingSkipLabel:skip?.textContent?.trim()||onboardingSkipLabel,tabCount:tabs.length,selectedTabs:tabs.filter(x=>x.getAttribute("aria-selected")==="true").length,nativeVisible:panel?.dataset.nativeVisible||"",owner:panel?.dataset.ownerTabId||"",address:input?.value||"",title:tab?.textContent||"",panelWidth:r?.width||0,panelHeight:r?.height||0,viewportX:p?.x||0,viewportY:p?.y||0,viewportWidth:p?.width||0,viewportHeight:p?.height||0}));
+ return window.go.main.BrowserWailsUIFixture.ReportBrowserUI(JSON.stringify({stage,phase,error,onboardingVisible:!!onboarding,onboardingSkipLabel:skip?.textContent?.trim()||onboardingSkipLabel,tabCount:tabs.length,selectedTabs:tabs.filter(x=>x.getAttribute("aria-selected")==="true").length,nativeVisible:panel?.dataset.nativeVisible||"",hiddenReason:panel?.dataset.hiddenReason||'',owner:panel?.dataset.ownerTabId||"",address:input?.value||"",title:tab?.textContent||"",panelWidth:r?.width||0,panelHeight:r?.height||0,viewportX:p?.x||0,viewportY:p?.y||0,viewportWidth:p?.width||0,viewportHeight:p?.height||0}));
 };
-const wait=async(fn,label)=>{const end=Date.now()+12000;while(Date.now()<end){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,100));}const alerts=[...document.querySelectorAll("[role=alert]")].map(e=>e.innerText).join(" | ");throw new Error("timeout: "+label+"; alerts="+alerts+"; failures="+failures.join(" | "));};
+const wait=async(fn,label)=>{const end=Date.now()+(phase==="chat-approval"||phase==="manual-reveal"?32000:12000);while(Date.now()<end){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,100));}const alerts=[...document.querySelectorAll("[role=alert],.composer__prompt,.banner--error")].map(e=>e.innerText).join(" | ");throw new Error("timeout: "+label+"; alerts="+alerts+"; failures="+failures.join(" | "));};
+const visibleClick=async(btn)=>{
+ if(!btn)throw new Error("missing button: "+phase);
+ btn.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+ await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+ const r=btn.getBoundingClientRect();
+ if(btn.disabled||!btn.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)))throw new Error("inaccessible button: "+phase);
+ btn.click();
+};
 try{
  phase="locate-onboarding-skip";const onboarding=await wait(()=>document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"first-run onboarding dialog");const skip=onboarding.querySelector("button.onboarding__skip");if(!skip)throw new Error("onboarding Skip button not found");const skipLabel=skip.textContent.trim();if(!/^(暂不配置，进入应用|Skip setup and open the app)$/.test(skipLabel))throw new Error("unexpected onboarding Skip label: "+skipLabel);if(skip.disabled)throw new Error("onboarding Skip button is disabled");skip.scrollIntoView({block:"center"});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));const sr=skip.getBoundingClientRect(),hit=document.elementFromPoint(sr.left+sr.width/2,sr.top+sr.height/2);if(sr.width<1||sr.height<1||sr.left<0||sr.top<0||sr.right>innerWidth||sr.bottom>innerHeight||!(hit===skip||skip.contains(hit)))throw new Error("onboarding Skip is not an unobstructed visible hit target");onboardingSkipLabel=skipLabel;phase="verify-onboarding-visible";await report("onboarding-visible");
  phase="click-real-onboarding-skip";skip.click();await wait(()=>!document.querySelector(".onboarding [role=dialog][aria-modal=true]"),"onboarding overlay dismissal after Skip action");phase="verify-onboarding-dismissed";await report("onboarding-dismissed");
@@ -733,15 +1186,60 @@ try{
  if(list.width>=212&&tabs().some(tab=>{const r=tab.parentElement.getBoundingClientRect();return r.left<list.left-1||r.right>list.right+1}))throw new Error("clipped tab in two-page switcher");
  if(document.querySelector(".browser-panel__toolbar").getBoundingClientRect().height>46)throw new Error("wrapped toolbar");
  phase="verify-viewport-dom";await wait(()=>{const r=document.querySelector(".browser-panel__viewport").getBoundingClientRect();return r.width>200&&r.height>100?r:null;},"nonzero native viewport geometry");await report("navigated");
+ phase="expired-observation";
+ await wait(()=>document.querySelector(".browser-panel__notice")&&document.querySelector(".browser-panel[data-native-visible=true]"),"page retained after task expiry");
+ await new Promise(r=>setTimeout(r,350));
+ await report("expired");
+ const consent=setInterval(()=>{
+   const prompt=document.querySelector(".browser-panel__approval");
+   if (prompt && [target,destination].some(url=>prompt.innerText.includes(url))) prompt.querySelector("button:has(svg.lucide-check)")?.click();
+ },100);
  phase="wait-native-capture";await window.go.main.BrowserWailsUIFixture.WaitForBrowserUICapture();
+ clearInterval(consent);
+ phase="new-independent-chat";
+ const originalOwner=(await window.go.main.App.ListTabs()).find(t=>t.active)?.id;
+ if(!originalOwner)throw new Error("missing active conversation");
+ const savedAddress=document.querySelector(".browser-panel__address input").value;
+ await visibleClick(await wait(()=>document.querySelector("button.sidebar__new"),"new conversation"));
+ await visibleClick(await wait(()=>document.querySelector(".new-session__primary"),"independent workspace"));
+ await wait(()=>!document.querySelector(".new-session-backdrop,.browser-panel[data-native-visible=true]") &&
+   ![...document.querySelectorAll(".workbench-dock--browser, .browser-panel")].some(el=>el.getClientRects().length && el.getBoundingClientRect().width>0),"new conversation without a browser");
+ await new Promise(r=>setTimeout(r,350));
+ await report("fresh");await window.go.main.BrowserWailsUIFixture.WaitForConversationCheck();
+ __BROWSER_CHAT__
+ phase="restore-first-conversation";
+ await visibleClick(await wait(()=>[...document.querySelectorAll(".project-tree__topic-main")].find(el=>el.textContent.includes("Browser UI acceptance")),"first conversation"));
+ await wait(()=>document.querySelector(".browser-panel[data-native-visible=true]")&&document.querySelector(".browser-panel__address input")?.value===savedAddress,"restored browser");
+ if(!(await window.go.main.App.ListTabs()).some(t=>t.active&&t.id===originalOwner))throw new Error("restored wrong conversation");
+ await new Promise(r=>setTimeout(r,350));
+ await report("restored");await window.go.main.BrowserWailsUIFixture.WaitForConversationCheck();
+ phase="manual-browse";
+ document.querySelector(".browser-panel__more").click();
+ (await wait(()=>document.querySelector(".browser-panel__tools button:has(svg.lucide-mouse-pointer-click):not([disabled])"),"manual browsing action")).click();
+ const manual=await wait(()=>document.querySelector("#browser-address-confirm"),"handoff confirmation");
+ if(!manual.textContent.includes(savedAddress))throw new Error("handoff address differs from the visible page");
+ manual.closest("[role=alertdialog]").querySelector("button").click();
+ await wait(()=>tabs().length===3&&tabs()[2].ariaSelected==="true"&&document.querySelector(".browser-panel[data-native-visible=true]")&&document.querySelector(".browser-panel__address input").value===savedAddress&&tabs()[2].innerText===tabs()[1].innerText,"manual tab");
+ await new Promise(r=>setTimeout(r,300));
+ await report("manual");await window.go.main.BrowserWailsUIFixture.WaitForConversationCheck();
+ phase="close-manual-tab";
+ tabs()[2].closest(".dock-tab").querySelector("button.dock-icon").click();
+ await wait(()=>tabs().length===2&&tabs()[1].ariaSelected==="true"&&document.querySelector(".browser-panel[data-native-visible=true]"),"return to original tab");
+ await new Promise(r=>setTimeout(r,300));
+ await report("returned");await window.go.main.BrowserWailsUIFixture.WaitForConversationCheck();
  phase="open-settings-overlay";const settings=await wait(()=>document.querySelector("button.sidebar__navitem svg.lucide-settings"),"Settings navigation button");settings.closest("button").click();await wait(()=>document.querySelector("[role=dialog][aria-modal=true]"),"Settings overlay");await new Promise(r=>setTimeout(r,500));await report("overlay");
 }catch(e){try{await report("error",String(e&&e.stack||e));}catch(_){}}
 })();`
+	chat := ""
+	if os.Getenv("ORCA_BROWSER_POINTER_TEST") == "1" {
+		chat = strings.Replace(browserChatUIFlow, "__LIVE_COMPOSER__", strconv.FormatBool(liveComposerEnabled()), 1)
+	}
+	script = strings.Replace(script, "__BROWSER_CHAT__", chat, 1)
 	return strings.Replace(script, "__TARGET__", string(encoded), 1)
 }
 
 func TestBrowserWailsUIFlowUsesUnifiedDockOffline(t *testing.T) {
-	script := browserWailsUIFlow("http://127.0.0.1:12345/synthetic/")
+	script := browserWailsUIFlow("http://127.0.0.1:12345/synthetic/", "http://127.0.0.1:23456/")
 	for _, old := range []string{"workbench-dock__tab", "browser-panel__tab"} {
 		if strings.Contains(script, old) {
 			t.Fatal("obsolete tab selector")

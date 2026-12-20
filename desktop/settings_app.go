@@ -6,19 +6,22 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/boot"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/bot/weixin"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/memory"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/modelmeta"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/permission"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/hosttools"
 )
 
 // settings_app.go is the desktop Settings panel's command surface: it reads the
@@ -708,16 +711,10 @@ func (a *App) rebuild() error {
 			effortOverride = compatibleTabEffort(entry, effortOverride)
 		}
 	}
-	ctrl, err := a.buildController(a.bootContext(), boot.Options{
-		Model: model, RequireKey: false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           tab.WorkspaceRoot,
-		SessionDir:              tabSessionDir(tab),
-		EffortOverride:          effortOverride,
-		RuntimeProfile:          currentTabPromptMode(tab),
-		MemoryProfile:           conversationMemoryProfile(currentTabPromptMode(tab)),
-		AssistantMemoryStoreDir: assistantStoreDirForMode(currentTabPromptMode(tab)),
-	}, tab.ID)
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          model,
+		EffortOverride: effortOverride,
+	})
 	if err != nil {
 		a.mu.Lock()
 		tab.StartupErr = err.Error()
@@ -726,13 +723,7 @@ func (a *App) rebuild() error {
 		a.emitReady(a.ctx)
 		return err
 	}
-	a.bindControllerDisplayRecorder(ctrl)
-	ctrl.EnableInteractiveApproval()
-	applyTabModeToController(ctrl, tab.mode)
-	applyTabToolApprovalModeToController(ctrl, tab.toolApprovalMode)
-	ctrl.SetAskWorkflow(tab.askWorkflow)
-	ctrl.SetStepThinking(tab.stepThinking)
-	ctrl.SetGoal(tab.goal)
+	ctrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, ctrl.SessionDir(), ctrl.Label())
 	if len(carried) > 0 {
 		carried = withFreshSystemPrompt(carried, systemPromptFrom(ctrl.History()))
@@ -750,7 +741,7 @@ func (a *App) rebuild() error {
 		}
 		return nil
 	}
-	tab.Ctrl = ctrl
+	built.installLocked(tab)
 	tab.model = model
 	tab.effort = cloneStringPtr(effortOverride)
 	tab.Label = ctrl.Label()
@@ -1361,9 +1352,154 @@ func (a *App) ClearProviderKey(apiKeyEnv string) error {
 	return a.rebuild()
 }
 
+// Read only the permission layers, in normal boot order. Do not start
+// providers, reload plugins, or promote a project file into the user config.
+func permissionLayers(base config.PermissionsConfig, sources ...string) (config.PermissionsConfig, error) {
+	var layer struct {
+		Permissions config.PermissionsConfig `toml:"permissions"`
+	}
+	layer.Permissions = base
+	layer.Permissions.Allow = slices.Clone(base.Allow)
+	layer.Permissions.Ask = slices.Clone(base.Ask)
+	layer.Permissions.Deny = slices.Clone(base.Deny)
+	for _, path := range sources {
+		if path == "" {
+			continue
+		}
+		if err := config.ValidateProfileDataPath(path); err != nil {
+			return base, err
+		}
+		if _, err := toml.DecodeFile(path, &layer); err != nil && !os.IsNotExist(err) {
+			return base, err
+		}
+	}
+	return layer.Permissions, nil
+}
+
+func tabPermissionPolicy(root string, base config.PermissionsConfig) (permission.Policy, error) {
+	var legacy string
+	if !config.IsolatedProfileEnabled() {
+		legacy = filepath.Join(root, product.LegacyProjectConfigName)
+	}
+	p, err := permissionLayers(base, legacy, config.ProjectConfigPath(root))
+	if err != nil {
+		return permission.Policy{}, err
+	}
+	policy := permission.New(p.Mode, p.Allow, p.Ask, p.Deny)
+	// Match boot's history-reader migration, never extending an allow rule.
+	extend := func(rules []permission.Rule) []permission.Rule {
+		for _, r := range rules {
+			if r.Tool == "conversation_read" {
+				r.Tool = hosttools.ConversationHistoryReadName
+				rules = append(rules, r)
+			}
+		}
+		return rules
+	}
+	policy.Deny, policy.Ask = extend(policy.Deny), extend(policy.Ask)
+	return policy, nil
+}
+
+// Permission edits are all-or-nothing. Never swap a controller, interrupt
+// accepted work, or publish a setting that an open tab cannot yet enforce.
+func (a *App) applyPermissionChange(mutate func(*config.Config) error) error {
+	done, err := a.beginAppWork()
+	if err != nil {
+		return err
+	}
+	defer done()
+	a.configWriteMu.Lock()
+	defer a.configWriteMu.Unlock()
+
+	path, legacy := config.UserConfigPath(), config.LegacyUserConfigPath()
+	if path == "" {
+		return fmt.Errorf("cannot resolve user config directory")
+	}
+	perms, err := permissionLayers(config.Default().Permissions, legacy, path)
+	if err != nil {
+		return err
+	}
+	source := path
+	if _, err := os.Stat(path); os.IsNotExist(err) && legacy != "" {
+		source = legacy
+	}
+	cfg := config.LoadForEdit(source)
+	normalizeLegacyDesktopProviderAccessForSettings(cfg, source)
+	cfg.Permissions = perms
+	if err := mutate(cfg); err != nil {
+		return err
+	}
+
+	type target struct {
+		tab    *WorkspaceTab
+		ctrl   *control.Controller
+		root   string
+		policy permission.Policy
+		finish func(*permission.Policy)
+	}
+	a.mu.RLock()
+	targets := make([]target, 0, len(a.tabs))
+	for _, tab := range a.tabs {
+		targets = append(targets, target{tab: tab, ctrl: tab.Ctrl, root: tab.WorkspaceRoot})
+	}
+	a.mu.RUnlock()
+	busy := fmt.Errorf("有对话正在运行、排队或切换，权限未保存，请在任务完成后重试。")
+	for i := range targets {
+		t := &targets[i]
+		tab := t.tab
+		if !tab.runtimeMu.TryLock() {
+			return busy
+		}
+		defer tab.runtimeMu.Unlock()
+		if !tab.submitMu.TryLock() {
+			return busy
+		}
+		defer tab.submitMu.Unlock()
+		if t.ctrl == nil {
+			continue
+		}
+		t.finish, err = t.ctrl.BeginPermissionUpdate()
+		if err != nil {
+			return busy
+		}
+		defer t.finish(nil)
+		t.policy, err = tabPermissionPolicy(t.root, cfg.Permissions)
+		if err != nil {
+			return fmt.Errorf("工作区权限读取失败，未保存：%w", err)
+		}
+	}
+
+	// Exclude newly opened tabs across the save. Builds starting afterwards
+	// will load the committed rules. Do not reset processes under App.mu.
+	a.mu.Lock()
+	if len(a.tabs) != len(targets) {
+		a.mu.Unlock()
+		return busy
+	}
+	for _, t := range targets {
+		tab := t.tab
+		if a.tabs[tab.ID] != tab || tab.Ctrl != t.ctrl || tab.WorkspaceRoot != t.root ||
+			tab.closing || tab.runtimeReconfiguring || tab.pendingSubmitCount != 0 || len(tab.pendingRuntimeSubmits) != 0 {
+			a.mu.Unlock()
+			return busy
+		}
+	}
+	err = cfg.SaveTo(path)
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		if t.finish != nil {
+			t.finish(&t.policy)
+		}
+	}
+	return nil
+}
+
 // SetPermissionMode sets the writer-fallback mode (ask|allow|deny).
 func (a *App) SetPermissionMode(mode string) error {
-	return a.applyConfigChange(func(c *config.Config) error { return c.SetPermissionMode(mode) })
+	return a.applyPermissionChange(func(c *config.Config) error { return c.SetPermissionMode(mode) })
 }
 
 func (a *App) SetAutoReviewModel(ref string) error {
@@ -1382,12 +1518,12 @@ func (a *App) SetAutoReviewModel(ref string) error {
 
 // AddPermissionRule appends a rule to the allow/ask/deny list.
 func (a *App) AddPermissionRule(list, rule string) error {
-	return a.applyConfigChange(func(c *config.Config) error { return c.AddPermissionRule(list, rule) })
+	return a.applyPermissionChange(func(c *config.Config) error { return c.AddPermissionRule(list, rule) })
 }
 
 // RemovePermissionRule drops a rule from the allow/ask/deny list.
 func (a *App) RemovePermissionRule(list, rule string) error {
-	return a.applyConfigChange(func(c *config.Config) error {
+	return a.applyPermissionChange(func(c *config.Config) error {
 		_, err := c.RemovePermissionRule(list, rule)
 		return err
 	})
@@ -1558,6 +1694,7 @@ func (a *App) SetAutomationFullAccess(enabled bool) error {
 			continue
 		}
 		tab.toolApprovalMode = mode
+		tab.automationAccessOverride = &enabled
 		if tab.Ctrl != nil {
 			tab.Ctrl.SetTrustedAutomationAccess(enabled)
 		}
@@ -1679,50 +1816,15 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 		carried = oldCtrl.History()
 	}
 
-	assistantStoreDir := ""
-	if store, storeErr := memory.EnsureCanonicalAssistantStore(config.MemoryUserDir()); storeErr == nil {
-		assistantStoreDir = store.Dir
-	} else {
-		a.noticeForTab(tab.ID, fmt.Sprintf("could not prepare shared assistant profile: %v", storeErr))
-	}
-	var extraTools []tool.Tool
-	var turnContext func() string
-	if a.conversationBroker != nil {
-		extraTools = a.conversationBroker.Tools(tab.ID, tab.TopicID)
-		turnContext = func() string { return a.conversationBroker.Index(tab.TopicID) }
-	}
-	extraTools = append(extraTools, automationHistoryTool{
-		topicID:     tab.TopicID,
-		currentPath: func() string { return tab.currentSessionPath() },
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          modelRef,
+		EffortOverride: cloneStringPtr(tab.effort),
 	})
-
-	newCtrl, err := a.buildController(a.bootContext(), boot.Options{
-		Model:                   modelRef,
-		RequireKey:              false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           tab.WorkspaceRoot,
-		SessionDir:              tabSessionDir(tab),
-		EffortOverride:          cloneStringPtr(tab.effort),
-		RuntimeProfile:          promptModeOrca,
-		MemoryProfile:           memory.ProfileAssistant,
-		AssistantMemoryStoreDir: assistantStoreDir,
-		ExtraTools:              extraTools,
-		TurnContext:             turnContext,
-		TurnLease:               a.sessionGate.Acquire,
-		RefreshOnLease:          true,
-	}, tab.ID)
 	if err != nil {
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: %v", err))
 		return
 	}
-	a.bindControllerDisplayRecorder(newCtrl)
-	newCtrl.EnableInteractiveApproval()
-	applyTabModeToController(newCtrl, tab.mode)
-	applyTabToolApprovalModeToController(newCtrl, tab.toolApprovalMode)
-	newCtrl.SetTrustedAutomationAccess(cfg.Desktop.AutomationFullAccess)
-	newCtrl.SetAskWorkflow(tab.askWorkflow)
-	newCtrl.SetStepThinking(tab.stepThinking)
-	newCtrl.SetGoal(tab.goal)
+	newCtrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, newCtrl.SessionDir(), newCtrl.Label())
 	resumeWithControllerSystem(newCtrl, carried, path, oldCtrl)
 
@@ -1732,7 +1834,7 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 		newCtrl.Close()
 		return
 	}
-	tab.Ctrl = newCtrl
+	built.installLocked(tab)
 	tab.model = modelRef
 	tab.Label = newCtrl.Label()
 	tab.StartupErr = ""

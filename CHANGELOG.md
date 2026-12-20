@@ -1,6 +1,11 @@
 # Changelog
 
-## Desktop 3.0.21 / 桌面版 3.0.21 (Unreleased / 未发布)
+## Desktop 3.0.23 / 桌面版 3.0.23
+
+- [Release notes / 发布说明](docs/releases/desktop-v3.0.23.md): interactive tools, recoverable workflows, per-conversation browser control and last-turn metrics.
+- [Build / 构建](docs/build/desktop-v3.0.23.md) · [Verification / 验收](docs/audits/desktop-v3.0.23-verification.md)
+
+## Desktop 3.0.21 / 桌面版 3.0.21
 
 - WhaleStack browser sign-in accepts `verify` and `verifyUrl`, rejects conflicting or unsafe approval URLs, and only opens the exact HTTPS login origin's `/desktop` endpoint.
 - Cancellation, duplicate clicks and late responses are guarded in both the UI and backend; manual reopen uses the same backend URL policy. Modern / Classic layouts are retained.

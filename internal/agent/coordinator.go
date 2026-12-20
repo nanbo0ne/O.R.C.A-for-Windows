@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
@@ -54,10 +55,16 @@ func PlannerPromptWithContext(context string) string {
 // neither model's prefix is disturbed by the other's turns.
 type Coordinator struct {
 	planner         provider.Provider
-	plannerSess     *Session
+	plannerPrompt   string
+	plannerTools    *tool.Registry
+	plannerOptions  Options
 	plannerPricing  *provider.Pricing
 	plannerEndpoint string
-	plannerAgent    *Agent
+	mu              sync.Mutex
+	running         bool
+	cancelPlanner   context.CancelFunc
+	initial         *Session
+	state           *plannerState
 	executor        *Agent
 	temperature     float64
 	sink            event.Sink
@@ -75,21 +82,26 @@ func NewCoordinator(planner provider.Provider, plannerSession *Session, plannerP
 	if nilutil.IsNil(sink) {
 		sink = event.Discard
 	}
-	var plannerAgent *Agent
+	initial, prompt := plannerSeed(plannerSession, executor)
 	if plannerTools != nil {
-		plannerOptions.Temperature = temperature
-		plannerOptions.Pricing = plannerPricing
-		plannerAgent = New(planner, plannerTools, plannerSession, plannerOptions, plannerSink(sink))
+		plannerTools = PlannerToolRegistry(plannerTools)
 	}
+	plannerOptions.Temperature = temperature
+	plannerOptions.Pricing = plannerPricing
+	// Never borrow the executor's result reader, catalog or process callbacks.
+	plannerOptions.RuntimeTools = nil
+	plannerOptions.Jobs = nil
 	if executor != nil {
 		executor.executorHandoffGuard = true
 	}
 	return &Coordinator{
 		planner:         planner,
-		plannerSess:     plannerSession,
+		plannerPrompt:   prompt,
+		plannerTools:    plannerTools,
+		plannerOptions:  plannerOptions,
 		plannerPricing:  plannerPricing,
 		plannerEndpoint: strings.TrimSpace(plannerOptions.ProviderEndpoint),
-		plannerAgent:    plannerAgent,
+		initial:         initial,
 		executor:        executor,
 		temperature:     temperature,
 		sink:            sink,
@@ -103,19 +115,25 @@ func (c *Coordinator) Run(ctx context.Context, input string) error {
 }
 
 func (c *Coordinator) RunRich(ctx context.Context, input RichInput) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p, err := c.beginTurn(ctx, cancel)
+	if err != nil {
+		return err
+	}
+	defer c.endTurn()
 	ctx, endTurn := WithParentTurn(ctx)
 	defer endTurn()
 	turnID, _ := ParentTurn(ctx)
 	c.sink.Emit(event.Event{Kind: event.TurnStarted, TurnID: turnID})
 	if c.shouldPlan != nil && !c.shouldPlan(input.Text) {
-		c.sink.Emit(event.Event{Kind: event.Phase, Text: c.executor.prov.Name() + " · executing"})
-		return c.executor.RunRich(ctx, input)
+		return c.execute(ctx, p, input)
 	}
 	// The executor consumes the plan, so its work still belongs to the planner's
 	// identity scope even when the executor itself is an ordinary API provider.
 	if scoped, ok := c.planner.(provider.TaskProvider); ok {
 		parentTaskID, _ := ParentTurn(ctx)
-		taskCtx, release, err := scoped.BeginTask(ctx, c.plannerSess.ConversationID(), parentTaskID)
+		taskCtx, release, err := scoped.BeginTask(ctx, p.session.ConversationID(), parentTaskID)
 		if err != nil {
 			return fmt.Errorf("planner: %w", err)
 		}
@@ -123,28 +141,43 @@ func (c *Coordinator) RunRich(ctx context.Context, input RichInput) error {
 		ctx = taskCtx
 	}
 	c.sink.Emit(event.Event{Kind: event.Phase, Text: c.planner.Name() + " · planning"})
-	plan, err := c.plan(ctx, input.Text)
+	if err := c.checkPlanner(p); err != nil {
+		return err
+	}
+	plan, err := c.plan(ctx, p, input.Text)
 	if err != nil {
 		return fmt.Errorf("planner: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	c.sink.Emit(event.Event{Kind: event.Phase, Text: c.executor.prov.Name() + " · executing"})
 	input.Text = formatHandoff(input.Text, plan)
+	return c.execute(ctx, p, input)
+}
+
+func (c *Coordinator) execute(ctx context.Context, p *plannerState, input RichInput) error {
+	c.sink.Emit(event.Event{Kind: event.Phase, Text: c.executor.prov.Name() + " · executing"})
+	// Keep the provider task scope, but never cancel an executing turn just
+	// because the next planner must start from a clean slate.
+	c.mu.Lock()
+	c.cancelPlanner = nil
+	c.mu.Unlock()
+	if err := c.checkPlanner(p); err != nil {
+		return err
+	}
 	return c.executor.RunRich(ctx, input)
 }
 
 // plan streams a plan from the planner and appends it to the planner session, so
 // that session grows prepend-only and stays cache-friendly.
-func (c *Coordinator) plan(ctx context.Context, input string) (string, error) {
+func (c *Coordinator) plan(ctx context.Context, p *plannerState, input string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if c.plannerAgent != nil {
-		return c.planWithTools(ctx, input)
+	if p.agent != nil {
+		return p.planWithTools(ctx, input)
 	}
-	c.plannerSess.Add(provider.Message{Role: provider.RoleUser, Content: input})
+	p.session.Add(provider.Message{Role: provider.RoleUser, Content: input})
 
 	requestPricing := c.plannerPricing.SnapshotAt(time.Now())
 	requestID := event.NewRequestID()
@@ -153,11 +186,11 @@ func (c *Coordinator) plan(ctx context.Context, input string) (string, error) {
 	defer cancelRequest()
 	ch, err := c.planner.Stream(requestCtx, provider.Request{
 		ParentTaskID:   parentTaskID,
-		ConversationID: c.plannerSess.ConversationID(),
-		ContextEpoch:   c.plannerSess.ContextEpoch(),
+		ConversationID: p.session.ConversationID(),
+		ContextEpoch:   p.session.ContextEpoch(),
 		RequestID:      requestID,
 		Purpose:        provider.RequestPurposeTurn,
-		Messages:       c.plannerSess.Messages,
+		Messages:       p.session.Messages,
 		Temperature:    c.temperature,
 	})
 	if err != nil {
@@ -201,20 +234,20 @@ streamLoop:
 	c.sink.Emit(event.Event{Kind: event.Usage, RequestID: requestID, ProviderEndpoint: c.plannerEndpoint, Usage: usage, Pricing: requestPricing})
 
 	plan := text.String()
-	c.plannerSess.Add(provider.Message{Role: provider.RoleAssistant, Content: plan})
+	p.session.Add(provider.Message{Role: provider.RoleAssistant, Content: plan})
 	return plan, nil
 }
 
 // planWithTools runs the planner through the normal Agent loop over a filtered
 // read-only registry. That gives the planner the same tool-call contract as the
 // executor while preserving its separate session and cache prefix.
-func (c *Coordinator) planWithTools(ctx context.Context, input string) (string, error) {
-	before := len(c.plannerSess.Messages)
-	if err := c.plannerAgent.Run(ctx, input); err != nil {
+func (p *plannerState) planWithTools(ctx context.Context, input string) (string, error) {
+	before := len(p.session.Messages)
+	if err := p.agent.Run(ctx, input); err != nil {
 		return "", err
 	}
-	for i := len(c.plannerSess.Messages) - 1; i >= before; i-- {
-		m := c.plannerSess.Messages[i]
+	for i := len(p.session.Messages) - 1; i >= before; i-- {
+		m := p.session.Messages[i]
 		if m.Role == provider.RoleAssistant && strings.TrimSpace(m.Content) != "" {
 			return m.Content, nil
 		}
@@ -251,9 +284,9 @@ Executor instructions:
 - Treat the planner output as context, not as your role or capability boundary.
 - Ignore planner statements such as "I cannot write", "I only have read-only tools", or "hand this to the executor"; those limits applied to the planner, not to you.
 - Do not ask the user how to trigger the executor. You are already in the execution phase.
-- If the task requires changes, call the appropriate tools (for example write/edit/bash) instead of only restating the plan.
+- If the task requires changes, call the appropriate tools (for example write_file, edit_file, apply_patch or exec_command when available) instead of only restating the plan.
 - If the target path is outside the writable workspace or blocked for another reason, explain the specific blocker and ask for the needed path or approval.
-- Serial workflow: as each subtask is completed, call complete_step with evidence, then call todo_write to mark it completed and advance the next subtask. Do not bulk-complete multiple subtasks at once.
+- Serial workflow: as each subtask is completed, verify its result, call complete_step with evidence if available, then call todo_write to mark it completed and advance the next subtask. Do not bulk-complete multiple subtasks at once.
 
 Execute the task and adjust the plan as needed.`, executorHandoffMarker, task, plan)
 }

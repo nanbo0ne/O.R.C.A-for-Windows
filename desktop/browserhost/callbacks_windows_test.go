@@ -27,7 +27,7 @@ func callbackRootCount() int {
 func TestCOMCallbackNativeLifetime(t *testing.T) {
 	for _, once := range []bool{false, true} {
 		calls := 0
-		c := newCOMCallback(once, func(uintptr, uintptr) uintptr { calls++; return 0 })
+		c := newCOMCallback(once, func(uintptr, unsafe.Pointer) uintptr { calls++; return 0 })
 		p := c.pointer()
 		syscall.SyscallN(callbackVtbl[1], p)
 		if n := c.release(); n != 1 {
@@ -56,8 +56,19 @@ func TestCOMCallbackNativeLifetime(t *testing.T) {
 	}
 }
 
+func TestCOMCompletionABI(t *testing.T) {
+	var got []uint32
+	c := newCOMCompletion(func(hr uintptr) uintptr { got = append(got, uint32(hr)); return 0 })
+	defer c.release()
+	syscall.SyscallN(c.vtbl[3], c.pointer(), 0x80004005)
+	syscall.SyscallN(c.vtbl[3], c.pointer(), 0)
+	if len(got) != 1 || got[0] != 0x80004005 {
+		t.Fatalf("expected one failed completion, got %x", got)
+	}
+}
+
 func TestCOMCallbackQueryInterface(t *testing.T) {
-	c := newCOMCallback(false, func(uintptr, uintptr) uintptr { return 0 })
+	c := newCOMCallback(false, func(uintptr, unsafe.Pointer) uintptr { return 0 })
 	defer c.release()
 	iid := windows.GUID{Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
 	var out unsafe.Pointer
@@ -88,33 +99,19 @@ var delayedCDPMethod = wv.ComProc(syscall.NewCallback(func(v *delayedCDPView, me
 	}
 	syscall.SyscallN(callbackVtbl[1], handler)
 	if v.sync {
-		body, err := nativeFixtureUTF16(`{"fixture":true}`)
-		if err != nil {
+		body := win.SysAllocString(`{"fixture":true}`)
+		if body == nil {
 			syscall.SyscallN(callbackVtbl[2], handler)
 			return 0x8007000e
 		}
-		defer windows.LocalFree(windows.Handle(body))
-		syscall.SyscallN(callbackVtbl[3], handler, 0, body)
+		defer win.SysFreeString(body)
+		syscall.SyscallN(callbackVtbl[3], handler, 0, uintptr(unsafe.Pointer(body)))
 		syscall.SyscallN(callbackVtbl[2], handler)
 	} else {
 		v.pending <- handler
 	}
 	return 0
 }))
-
-// Real WebView2 callback strings belong to native memory, not the Go heap.
-func nativeFixtureUTF16(value string) (uintptr, error) {
-	encoded, err := windows.UTF16FromString(value)
-	if err != nil {
-		return 0, err
-	}
-	buffer, err := windows.LocalAlloc(0, uint32(len(encoded)*2))
-	if err != nil {
-		return 0, err
-	}
-	copy(unsafe.Slice((*uint16)(unsafe.Pointer(buffer)), len(encoded)), encoded)
-	return buffer, nil
-}
 
 func syntheticCDPHost(t *testing.T, view *delayedCDPView) *Host {
 	t.Helper()
@@ -144,11 +141,11 @@ func TestCDPDelayedCanceledResponseReleasesCallback(t *testing.T) {
 	h := syntheticCDPHost(t, v)
 	limit, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
-	body, err := nativeFixtureUTF16(`{"fixture":"` + strings.Repeat("x", 256<<10) + `"}`)
-	if err != nil {
-		t.Fatal(err)
+	body := win.SysAllocString(`{"fixture":"` + strings.Repeat("x", 256<<10) + `"}`)
+	if body == nil {
+		t.Fatal("allocate native fixture")
 	}
-	defer windows.LocalFree(windows.Handle(body))
+	defer win.SysFreeString(body)
 	for i := 0; i < 32; i++ {
 		ctx, cancel := context.WithCancel(limit)
 		done := make(chan error, 1)
@@ -180,7 +177,7 @@ func TestCDPDelayedCanceledResponseReleasesCallback(t *testing.T) {
 			t.Fatalf("native refcount: %d", c.refs.Load())
 		}
 		runtime.GC()
-		syscall.SyscallN(callbackVtbl[3], p, 0, body)
+		syscall.SyscallN(callbackVtbl[3], p, 0, uintptr(unsafe.Pointer(body)))
 		if c.fn != nil {
 			t.Fatal("late completion retained response closure")
 		}
@@ -222,7 +219,7 @@ func TestNativeCDPCallbackLifecycle(t *testing.T) {
 	defer cancel()
 	preexisting := make(map[uintptr]*comCallback)
 	callbackRoots.Range(func(key, value any) bool { preexisting[key.(uintptr)] = value.(*comCallback); return true })
-	profile := t.TempDir()
+	profile := nativeTestProfile(t)
 	h := New(nil)
 	if err := h.call(ctx, func() error {
 		h.parent = uintptr(win.CreateWindowEx(0, windows.StringToUTF16Ptr("STATIC"), nil, win.WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, 0, 0, 0, nil))

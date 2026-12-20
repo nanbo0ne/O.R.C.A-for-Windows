@@ -31,6 +31,7 @@ type wireEvent struct {
 	Tool              *wireTool       `json:"tool,omitempty"`
 	Usage             *wireUsage      `json:"usage,omitempty"`
 	Approval          *wireApproval   `json:"approval,omitempty"`
+	ApprovalID        string          `json:"approvalId,omitempty"`
 	Ask               *wireAsk        `json:"ask,omitempty"`
 	Compaction        *wireCompaction `json:"compaction,omitempty"`
 	Err               string          `json:"err,omitempty"`
@@ -64,6 +65,7 @@ type wireAskQuestion struct {
 type wireAsk struct {
 	ID        string            `json:"id"`
 	Questions []wireAskQuestion `json:"questions"`
+	Async     bool              `json:"async,omitempty"`
 }
 
 type wireTool struct {
@@ -137,6 +139,7 @@ var kindNames = map[event.Kind]string{
 	event.Notice:            "notice",
 	event.Phase:             "phase",
 	event.ApprovalRequest:   "approval_request",
+	event.ApprovalResolved:  "approval_resolved",
 	event.AskRequest:        "ask_request",
 	event.TurnDone:          "turn_done",
 	event.CompactionStarted: "compaction_started",
@@ -163,7 +166,7 @@ func toWireAsk(a event.Ask) *wireAsk {
 		}
 		qs[i] = wireAskQuestion{ID: q.ID, Header: q.Header, Prompt: q.Prompt, Options: opts, Multi: q.Multi}
 	}
-	return &wireAsk{ID: a.ID, Questions: qs}
+	return &wireAsk{ID: a.ID, Async: a.Async, Questions: qs}
 }
 
 // toWire converts an event.Event into its JSON wire form.
@@ -218,6 +221,8 @@ func toWire(e event.Event) wireEvent {
 		}
 	case event.ApprovalRequest:
 		w.Approval = &wireApproval{ID: e.Approval.ID, Tool: e.Approval.Tool, Subject: e.Approval.Subject}
+	case event.ApprovalResolved:
+		w.ApprovalID = e.Approval.ID
 	case event.AskRequest:
 		w.Ask = toWireAsk(e.Ask)
 	case event.CompactionStarted, event.CompactionDone:

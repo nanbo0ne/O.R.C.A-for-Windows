@@ -200,8 +200,11 @@ type chatTUI struct {
 	// awaiting ctrl.Approve and key input is captured to answer it.
 	pendingApproval *event.Approval
 
-	// chooser holds the `ask` tool's question card (nil when none). While set, the
-	// run goroutine is blocked awaiting ctrl.AnswerQuestion and keys drive the card.
+	// An approval can interrupt an optional question. Don't treat a key meant
+	// for the question (even free text like "a" or "p") as permission.
+	approvalNeedsFocus bool
+
+	// Optional questions are suspended, not answered, while approval is pending.
 	chooser *chooser
 
 	// rewind holds the Esc-Esc / "/rewind" picker (nil when closed); while set,
@@ -840,7 +843,13 @@ func (m chatTUI) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A question card is modal: keys drive it. In its free-text ("Type
 		// something") mode, the keystroke goes to the textarea — Enter confirms the
 		// custom answer, Esc backs out of typing — so input/IME work as usual.
-		if m.chooser != nil {
+		if m.chooser != nil && m.pendingApproval == nil {
+			if at := m.chooser.decision; !at.IsZero() {
+				m.chooser.decision = time.Time{}
+				if msg.String() == "enter" && time.Since(at) < 600*time.Millisecond {
+					return m, nil
+				}
+			}
 			if m.chooser.typing {
 				switch msg.String() {
 				case "enter":
@@ -2098,12 +2107,27 @@ const planApprovalTool = "exit_plan_mode"
 // (planApprovalTool), allowing also drops the local [plan] tag — the
 // controller turns plan mode off on its side.
 func (m chatTUI) handleApprovalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.approvalNeedsFocus {
+		switch strings.ToLower(msg.String()) {
+		case "tab":
+			m.approvalNeedsFocus = false
+			return m, nil
+		case "4", "n", "esc", "ctrl+c":
+			// Denying and cancelling never require an extra confirmation.
+		default:
+			return m, nil
+		}
+	}
 	answer := func(allow, session, persist bool) (tea.Model, tea.Cmd) {
 		if allow && m.pendingApproval.Tool == planApprovalTool {
 			m.planMode = false
 		}
 		m.ctrl.Approve(m.pendingApproval.ID, allow, session, persist)
+		if m.chooser != nil && m.chooser.async && msg.String() != "enter" {
+			m.chooser.decision = time.Now()
+		}
 		m.pendingApproval = nil
+		m.approvalNeedsFocus = false
 		return m, nil
 	}
 	switch msg.String() {
@@ -2194,7 +2218,7 @@ func (m chatTUI) View() tea.View {
 		status = "  " + modeTag + " · MCP"
 	case m.skillPick != nil:
 		status = "  " + modeTag + " · " + i18n.M.SkillPickerStatusLabel
-	case m.chooser != nil:
+	case m.chooser != nil && m.pendingApproval == nil:
 		status = "  " + modeTag + " · " + i18n.M.ChatStatusQuestion
 	case m.pendingApproval != nil && m.pendingApproval.Tool == planApprovalTool:
 		status = "  " + modeTag + " · " + i18n.M.ChatStatusPlanApproval
@@ -2510,8 +2534,12 @@ func (m chatTUI) renderApprovalBanner() string {
 	}
 	// A plan approval shows the gate prompt (the plan itself is already printed as
 	// the assistant's reply); a tool approval names the tool + subject.
+	prefix := "⏸ "
+	if m.approvalNeedsFocus {
+		prefix += "[Tab] → "
+	}
 	if m.pendingApproval.Tool == planApprovalTool {
-		return approvalBannerStyle.Width(w).Render("⏸ " + i18n.M.PlanApprovalPrompt)
+		return approvalBannerStyle.Width(w).Render(prefix + i18n.M.PlanApprovalPrompt)
 	}
 	name, detail := approvalToolDetails(m.pendingApproval.Tool)
 	subj := strings.TrimSpace(m.pendingApproval.Subject)
@@ -2526,7 +2554,7 @@ func (m chatTUI) renderApprovalBanner() string {
 		choices = fmt.Sprintf(i18n.M.BashPrefixChoices, prefixRule, prefixRule)
 	}
 	text := fmt.Sprintf(i18n.M.ToolApprovalPromptFmt, name, subj, detail, choices)
-	return approvalBannerStyle.Width(w).Render("⏸ " + text)
+	return approvalBannerStyle.Width(w).Render(prefix + text)
 }
 
 // approvalToolDetails turns provider-visible tool IDs into user-facing labels.
@@ -2682,7 +2710,7 @@ func (m chatTUI) computeStatusLineCount(width int) int {
 		status += " · MCP"
 	case m.skillPick != nil:
 		status += " · " + i18n.M.SkillPickerStatusLabel
-	case m.chooser != nil:
+	case m.chooser != nil && m.pendingApproval == nil:
 		status += " · " + i18n.M.ChatStatusQuestion
 	case m.pendingApproval != nil && m.pendingApproval.Tool == planApprovalTool:
 		status += " · " + i18n.M.ChatStatusPlanApproval
@@ -3353,16 +3381,22 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 		m.commitLine(fmt.Sprintf("[%s]", e.Text))
 
 	case event.ApprovalRequest:
-		// The controller's run goroutine is now blocked inside the gate awaiting
-		// this decision; the banner shows it in View and key input answers it via
-		// ctrl.Approve. At most one prompt is outstanding (the controller
-		// serialises them), so a plain field holds the current one.
+		if m.pendingApproval == nil || m.pendingApproval.ID != e.Approval.ID {
+			m.approvalNeedsFocus = m.chooser != nil && m.chooser.async
+		}
 		a := e.Approval
 		m.pendingApproval = &a
 
+	case event.ApprovalResolved:
+		if m.pendingApproval != nil && m.pendingApproval.ID == e.Approval.ID {
+			m.pendingApproval = nil
+			m.approvalNeedsFocus = false
+		}
+
 	case event.AskRequest:
-		// The `ask` tool raised a question card; the run goroutine blocks until
-		// ctrl.AnswerQuestion resolves it. Keys drive the card while it's set.
+		if m.chooser != nil && m.chooser.id == e.Ask.ID {
+			break // replay: keep the current selection and draft
+		}
 		m.finalizeStreamed()
 		m.chooser = newChooser(e.Ask)
 
@@ -3373,6 +3407,13 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 		m.refreshMCPManager()
 
 	case event.TurnDone:
+		m.pendingApproval = nil
+		m.approvalNeedsFocus = false
+		if m.chooserTyping() {
+			m.input.Reset()
+			m.input.SetHeight(1)
+		}
+		m.chooser = nil
 		// The turn settled — freeze anything still streaming, surface a real error,
 		// and gate a plan-mode proposal on the user's approval. Autosave already
 		// happened in Controller so every frontend shares the same activity-time

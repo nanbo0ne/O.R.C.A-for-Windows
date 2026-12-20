@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -18,17 +19,20 @@ import (
 // carry several questions, shown as tabs (←/→) plus a final Submit tab.
 type chooser struct {
 	id        string
+	async     bool
 	questions []event.AskQuestion
 	tab       int            // 0..len-1: a question; len: the Submit tab
 	cursor    int            // highlighted row within the current question
 	sel       []map[int]bool // chosen option indices, per question
 	custom    []string       // free-typed answer, per question ("" = none)
 	typing    bool           // entering a free-text answer (keys go to the textarea)
+	decision  time.Time      // avoid treating a trailing Enter as an answer
 }
 
 func newChooser(a event.Ask) *chooser {
 	c := &chooser{
 		id:        a.ID,
+		async:     a.Async,
 		questions: a.Questions,
 		sel:       make([]map[int]bool, len(a.Questions)),
 		custom:    make([]string, len(a.Questions)),
@@ -203,7 +207,7 @@ func (m chatTUI) chooserAnswer(answers []event.AskAnswer) (tea.Model, tea.Cmd) {
 // Chat-about-this rows. On the Submit tab it shows a review of the picks.
 func (m chatTUI) renderChooser() string {
 	c := m.chooser
-	if c == nil {
+	if c == nil || m.pendingApproval != nil {
 		return ""
 	}
 	w := max(m.width, 10)

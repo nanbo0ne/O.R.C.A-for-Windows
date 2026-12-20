@@ -1,5 +1,32 @@
-.sidebar.sidebar--monitor-open > .sidebar__section--projects { min-height: 80px; flex: 1 1 0; overflow: hidden; }
+.sidebar.sidebar--monitor-open > .sidebar__section--projects { min-height: 180px; flex: 1 1 0; overflow: hidden; }
 .sidebar.sidebar--monitor-open > .sidebar__nav { flex-shrink: 0; }
+
+/* Keep search, folder and active conversation above the monitor on short screens. */
+@media (max-height: 720px) {
+  :root .sidebar.sidebar--monitor-open > .sidebar__nav {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+    padding-top: 4px;
+  }
+  .sidebar--monitor-open .sidebar__nav > .tooltip-trigger { flex: 1 1 0; justify-content: center; }
+  :root .sidebar.sidebar--monitor-open .sidebar__navitem {
+    justify-content: center;
+    padding: 0;
+    min-width: 0;
+    width: 100%;
+  }
+  .sidebar--monitor-open .sidebar__navitem span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .sidebar--monitor-open .sidebar__update { position: static; }
+}
 
 .work-monitor {
   position: relative;

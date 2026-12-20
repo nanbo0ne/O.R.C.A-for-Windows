@@ -13,7 +13,7 @@ import (
 
 // bash_output / kill_shell / wait operate the background jobs registered by
 // bash(run_in_background) and task(run_in_background). They reach the session's
-// job manager through the call context (jobs.FromContext) — the agent stamps it
+// job scope through the call context (jobs.ScopeFromContext) — the agent stamps it
 // onto every tool call — and degrade to a clear error when it isn't available
 // (a headless context with no manager). Together they poll a job's new output,
 // terminate a job, and block until jobs finish.
@@ -51,7 +51,7 @@ func (bashOutput) Execute(ctx context.Context, args json.RawMessage) (string, er
 	if p.JobID == "" {
 		return "", fmt.Errorf("job_id is required")
 	}
-	jm, ok := jobs.FromContext(ctx)
+	jm, ok := jobs.ScopeFromContext(ctx)
 	if !ok {
 		return "", fmt.Errorf("background jobs are not available in this context")
 	}
@@ -114,7 +114,7 @@ func (killShell) Execute(ctx context.Context, args json.RawMessage) (string, err
 	if p.JobID == "" {
 		return "", fmt.Errorf("job_id is required")
 	}
-	jm, ok := jobs.FromContext(ctx)
+	jm, ok := jobs.ScopeFromContext(ctx)
 	if !ok {
 		return "", fmt.Errorf("background jobs are not available in this context")
 	}
@@ -150,7 +150,7 @@ func (waitJob) Execute(ctx context.Context, args json.RawMessage) (string, error
 			return "", fmt.Errorf("invalid args: %w", err)
 		}
 	}
-	jm, ok := jobs.FromContext(ctx)
+	jm, ok := jobs.ScopeFromContext(ctx)
 	if !ok {
 		return "", fmt.Errorf("background jobs are not available in this context")
 	}

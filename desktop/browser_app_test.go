@@ -244,6 +244,35 @@ func TestBrowserOwnershipAndViewport(t *testing.T) {
 		t.Fatal("closed owner navigation allowed")
 	}
 }
+func TestBrowserManualCopyOnlyOpensConfirmedCurrentURL(t *testing.T) {
+	s, host, id := browserFixture(t)
+	ctx := context.Background()
+	const page = "https://example.test/page"
+	copyPage := func(tab, url string) BrowserState {
+		return s.command(ctx, "owner", BrowserCommand{Op: "manualCopy", TabID: tab, Value: url})
+	}
+	for _, stale := range []BrowserState{copyPage("", page), copyPage(id, page+"?other")} {
+		if stale.Error == "" || len(stale.Tabs) != 1 || stale.ActiveTabID != id {
+			t.Fatal("accepted stale page", stale)
+		}
+	}
+	host.mu.Lock()
+	old := host.generation[id]
+	host.mu.Unlock()
+	st := copyPage(id, page)
+	if st.Error != "" || len(st.Tabs) != 2 || st.ActiveTabID == id || st.Tabs[1].URL != page {
+		t.Fatalf("manual copy did not create a new page: %+v", st)
+	}
+	if stale := copyPage(id, page); stale.Error == "" || len(stale.Tabs) != 2 {
+		t.Fatal("accepted confirmation from background tab")
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if host.generation[id] != old || host.tabs[id].URL != page {
+		t.Fatal("manual takeover replayed the original page")
+	}
+}
+
 func TestBrowserCommandAllowlist(t *testing.T) {
 	s, _, id := browserFixture(t)
 	for _, op := range []string{"evaluate", "javascript", "screenshot", "state", "cdp"} {
@@ -262,6 +291,9 @@ func TestBrowserEventsDoNotAdoptBlockedURL(t *testing.T) {
 	s.onEvent(browserhost.Event{TabID: id, Kind: "blocked", URL: "https://evil.test"})
 	if s.state("owner").Tabs[0].URL != "https://example.test/page" {
 		t.Fatal("blocked navigation changed committed URL")
+	}
+	if st := s.state("owner"); !st.PageReady || st.Error == "" || st.Tabs[0].Error != "" {
+		t.Fatalf("blocking a navigation hid the healthy document or suppressed the warning: %+v", st)
 	}
 	s.onEvent(browserhost.Event{TabID: "unknown", Kind: "loaded", URL: "https://evil.test"})
 }
@@ -328,7 +360,9 @@ func TestBrowserApprovalOwnershipReplayAndCancellation(t *testing.T) {
 		}
 	}
 	done := make(chan error, 1)
-	go func() { done <- s.consent(task, "https://example.test", "Exact consent") }()
+	go func() {
+		done <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Exact consent"})
+	}()
 	approval := <-ready
 	if st := s.approve("other", BrowserCommand{ApprovalID: approval.ID, Allow: true}); st.Error == "" {
 		t.Fatal("wrong owner consent")
@@ -343,9 +377,11 @@ func TestBrowserApprovalOwnershipReplayAndCancellation(t *testing.T) {
 	if st := s.approve("owner", BrowserCommand{ApprovalID: approval.ID, Allow: true}); st.Error == "" {
 		t.Fatal("replayed consent")
 	}
-	go func() { done <- s.consent(task, "https://example.test", "Another exact consent") }()
+	go func() {
+		done <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Another exact consent"})
+	}()
 	<-ready
-	s.command(ctx, "owner", BrowserCommand{Op: "takeover"})
+	s.command(ctx, "owner", BrowserCommand{Op: "takeover", TaskID: task.id})
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
@@ -371,7 +407,7 @@ func TestBrowserProfileLeaseAndGuard(t *testing.T) {
 	if st := s.command(ctx, "other", BrowserCommand{Op: "new"}); st.Error != errBrowserBusy.Error() {
 		t.Fatal(st)
 	}
-	s.command(ctx, "other", BrowserCommand{Op: "takeover"})
+	s.command(ctx, "other", BrowserCommand{Op: "takeover", TaskID: task.id})
 	if task.ctx.Err() != nil {
 		t.Fatal("other owner cancelled lease")
 	}
@@ -440,7 +476,7 @@ func TestBrowserConsentFollowsFullAccess(t *testing.T) {
 	// 完全访问 applies to the browser too: no approval callback may be needed.
 	s.fullAccess = func(string) bool { return true }
 	done := make(chan error, 1)
-	go func() { done <- s.consent(task, "https://example.test", "open page") }()
+	go func() { done <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "open page"}) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -453,7 +489,9 @@ func TestBrowserConsentFollowsFullAccess(t *testing.T) {
 	// With the switch off the same call must wait for a human decision.
 	s.fullAccess = func(string) bool { return false }
 	blocked := make(chan error, 1)
-	go func() { blocked <- s.consent(task, "https://example.test", "open page") }()
+	go func() {
+		blocked <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "open page"})
+	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if state := s.state("owner"); state.Approval != nil {

@@ -51,6 +51,12 @@ func explainError(err error) error {
 			return err
 		}
 		if reason := requestErrorReason(apiErr); reason != "" {
+			if apiErr.Status == 400 && strings.EqualFold(strings.TrimSpace(reason), "Exact native input count unavailable") {
+				if i18n.M == i18n.Chinese {
+					return errors.New("服务端无法精确计算本次输入的 token 数（HTTP 400），不代表上下文已满。请先核对已完成的工具操作，避免重复执行。")
+				}
+				return errors.New("The server could not count input tokens exactly (HTTP 400). This does not imply a full context window. Check completed tool actions before retrying to avoid repeating them.")
+			}
 			if looksLikeVisionError(reason) {
 				return fmt.Errorf("%s\n%s\n%s", msg, reason, i18n.M.ProviderErrVisionUnsupported)
 			}

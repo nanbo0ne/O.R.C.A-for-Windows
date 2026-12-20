@@ -107,16 +107,18 @@ check(
 check(
   app.includes("if (!activeTabId || state.running) return;") &&
     app.includes("pendingPromptModesByTab, activeTabId") &&
-    app.includes("void applyPendingRuntimePrefs(activeTabId);") &&
+    app.includes("void applyPendingRuntimePrefs(activeTabId).catch(") &&
     app.includes("pendingPromptModeSwitchRef.current[activeTabId]"),
   "a confirmed running mode switch applies as soon as the turn becomes idle",
 );
+const queueSendAt = app.indexOf("await submitPromptToAgent(nextPrompt.displayText, nextPrompt.submitText, dispatch)");
+const queueSuccessAt = app.indexOf('if (dispatch.phase === "submitted") {', queueSendAt);
+const dequeueAt = app.indexOf("removeQueuedPrompt(dispatch.id)", queueSendAt);
 check(
   app.includes("promptModeSwitchFailedByTab") &&
     app.includes("promptModeSwitchFailed || state.approval") &&
     app.includes("setPromptModeSwitchFailedByTab((current) => ({ ...current, [tabId]: true }))") &&
-    app.indexOf("submitPromptToAgent(nextPrompt.displayText, nextPrompt.submitText).then") <
-      app.indexOf("const rest = queue.slice(1)", app.indexOf("submitPromptToAgent(nextPrompt.displayText, nextPrompt.submitText).then")),
+    queueSendAt >= 0 && queueSuccessAt > queueSendAt && dequeueAt > queueSuccessAt,
   "failed mode switches retain queued prompts until a successful retry",
 );
 check(

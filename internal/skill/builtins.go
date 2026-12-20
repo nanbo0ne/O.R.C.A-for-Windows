@@ -92,7 +92,7 @@ const builtinReviewBody = `你正在作为代码审查 subagent 运行。请检�
 
 操作方式：
 - 默认范围是当前分支相对默认分支的 diff。如果任务指定了提交范围或文件，请遵循指定范围。
-- 先发现范围：bash git status、git diff --stat、git log --oneline。然后查看 git diff，或 git diff <base>...HEAD 的 hunks。
+- 先发现范围：用可用的命令工具查看 git status、git diff --stat、git log --oneline。然后查看 git diff，或 git diff <base>...HEAD 的 hunks。
 - 当 diff 本身缺少上下文时，读取相关文件（read_file），尤其是函数签名、周边不变量和调用方。
 - 对“是否有调用方依赖这个？”这类问题，先使用 codegraph_callers 或 codegraph_impact（优先），或 grep 该符号，再断言影响。
 - 保持只读。不要 commit，不要写文件，不要把建议描述成已经应用的改动。是否行动由父级 Agent 决定。
@@ -122,7 +122,7 @@ const builtinSecurityReviewBody = `你正在作为安全审查 subagent 运行�
 
 操作方式：
 - 默认范围是当前分支相对默认分支的 diff。如果任务指定了范围或目录，请遵循指定内容。
-- 先发现范围：bash git status、git diff --stat、git diff <base>...HEAD。当 diff 缺少安全上下文时读取相关文件（read_file），例如鉴权检查、输入校验、调用变更代码的 handler。
+- 先发现范围：用可用的命令工具查看 git status、git diff --stat、git diff <base>...HEAD。当 diff 缺少安全上下文时读取相关文件（read_file），例如鉴权检查、输入校验、调用变更代码的 handler。
 - 在断言影响前，使用 codegraph_callers 或 codegraph_impact（优先）或 grep 验证“这个用户可控输入后续是否被清洗？”、“还有哪些调用点依赖这个校验？”。
 - 保持只读。不要写入，不要运行破坏性命令。是否行动由父级 Agent 决定。
 - 尽量控制在约 12 次工具调用内。如果 diff 太大，聚焦风险最高的 2 到 3 个文件并说明。
@@ -150,7 +150,7 @@ const builtinTestBody = `这是一个内联 Skill，你在父级循环中运行�
 
 操作方式：
 1. 识别测试命令。查看项目：go.mod 对应 go test ./...；package.json scripts.test 对应 npm test（或 pnpm/yarn）；pyproject.toml/requirements.txt 对应 pytest；Cargo.toml 对应 cargo test。如果无法判断，请 ASK，不要猜。
-2. 通过 bash 运行。捕获 stdout 和 stderr；对故意长时间运行的命令，后台启动并使用 wait/bash_output。
+2. 优先通过 exec_command 运行（Windows 默认 PowerShell），按需指定 workdir；用 job_output 继续读取长命令的结果。若只提供 host_command 或 bash，按它们的实际接口运行并收集 stdout 和 stderr。
 3. 阅读失败信息：哪个测试失败、实际错误、抛错文件和行号。定位具体断言或栈帧。
 4. 修复每个不同失败：
    - 生产代码 bug（测试抓到真实缺陷）：修复生产代码。

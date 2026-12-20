@@ -103,6 +103,9 @@ const (
 	// them without forwarding them to the user-facing event stream.
 	ChildStarted
 	ChildDone
+	// ApprovalResolved closes exactly one ApprovalRequest (Approval.ID only).
+	// It means the wait ended, not that the operation was allowed.
+	ApprovalResolved
 )
 
 type TurnState string
@@ -249,6 +252,7 @@ type AskQuestion struct {
 type Ask struct {
 	ID        string
 	Questions []AskQuestion
+	Async     bool // The turn continues while an optional answer is pending.
 }
 
 // Compaction carries a context-compaction pass for the CompactionStarted /
@@ -324,7 +328,7 @@ type Event struct {
 	SessionHit   int        // Usage: cumulative cache-hit prompt tokens this session
 	SessionMiss  int        // Usage: cumulative cache-miss prompt tokens this session
 	Level        Level      // Notice
-	Approval     Approval   // ApprovalRequest
+	Approval     Approval   // ApprovalRequest, ApprovalResolved (ID only)
 	Ask          Ask        // AskRequest
 	Err          error      // TurnDone: non-nil on failure
 	Compaction   Compaction // Compaction

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/nilutil"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/builtin"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/resultstore"
 )
 
 // maxToolOutputBytes caps a single tool result before it goes into the model's
@@ -189,7 +192,12 @@ type Agent struct {
 
 	// gate, when non-nil, is the per-call permission gate consulted after the
 	// plan-mode check. nil disables gating entirely.
-	gate Gate
+	gateMu             sync.RWMutex
+	gateRevision       uint64
+	toolEpoch          uint64
+	gate               Gate
+	runtimeTools       *RuntimeTools
+	legacySystemPrompt string
 
 	// hooks, when non-nil, fires PreToolUse / PostToolUse shell hooks around each
 	// tool call. nil disables hook firing.
@@ -286,16 +294,36 @@ type Agent struct {
 // non-ReadOnly tool the model calls and returns a "blocked" result instead of
 // running it. The cache-friendly bits — system prompt, tools schema, message
 // history — are left untouched, so the toggle costs nothing in cache hits.
-func (a *Agent) SetPlanMode(v bool) { a.planMode.Store(v) }
+func (a *Agent) SetPlanMode(v bool) {
+	if a.planMode.Swap(v) != v {
+		a.invalidateToolState()
+	}
+}
 
 // SetGate installs the per-call permission gate. Used by `orca chat` to swap the
 // headless gate built in setup for an interactive one that prompts the user;
-// nil disables gating. Safe to call before the run loop starts.
+// nil disables gating. Policy changes invalidate all scoped tool state.
 func (a *Agent) SetGate(g Gate) {
+	a.replaceGate(g, false)
+}
+
+// RelaxApproval replaces only the prompt policy in the same conversation.
+// Pending calls still have to recheck permission under the new revision.
+func (a *Agent) RelaxApproval(g Gate) {
+	a.replaceGate(g, true)
+}
+
+func (a *Agent) replaceGate(g Gate, relaxing bool) {
 	if nilutil.IsNil(g) {
 		g = nil
 	}
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	if !relaxing || a.gate == nil || g == nil {
+		a.runtimeTools.reset(false)
+	}
 	a.gate = g
+	a.gateRevision++
 }
 
 // SetAsker installs the asker the `ask` tool uses to question the user.
@@ -331,6 +359,7 @@ func (a *Agent) Session() *Session {
 // so the model picks up exactly where it left off. Callers serialise it against a
 // running turn (it only fires while idle); sessMu guards the pointer swap itself.
 func (a *Agent) SetSession(s *Session) {
+	a.ResetToolState()
 	a.sessMu.Lock()
 	defer a.sessMu.Unlock()
 	a.session = s
@@ -494,7 +523,11 @@ type Options struct {
 	ProviderEndpoint string
 
 	// Gate is the per-call permission gate. nil disables gating.
-	Gate Gate
+	Gate         Gate
+	RuntimeTools *RuntimeTools
+	// LegacySystemPrompt is only prepended on the wire for old sessions
+	// whose first message is already user input. Do not shift checkpoints.
+	LegacySystemPrompt string
 
 	// Context management. ContextWindow <= 0 disables compaction. Ratios and
 	// RecentKeep fall back to defaults when unset.
@@ -563,6 +596,8 @@ func New(prov provider.Provider, tools *tool.Registry, session *Session, opts Op
 		providerEndpoint:             strings.TrimSpace(opts.ProviderEndpoint),
 		sink:                         sink,
 		gate:                         gate,
+		runtimeTools:                 opts.RuntimeTools,
+		legacySystemPrompt:           opts.LegacySystemPrompt,
 		hooks:                        hooks,
 		jobs:                         opts.Jobs,
 		evidence:                     evidence.NewLedger(),
@@ -667,7 +702,7 @@ func (a *Agent) RunRich(ctx context.Context, input RichInput) (runErr error) {
 			close(guidance.ack)
 			a.sink.Emit(event.Event{Kind: event.Steer, Text: guidance.Display, MessageID: messageID, ItemID: guidance.ID})
 		}
-		schemas := a.tools.Schemas()
+		schemas := a.toolSchemas()
 		prefixShape := a.capturePrefixShape(schemas)
 		prevPrefixShape := a.lastPrefixShape
 		if !a.haveLastPrefixShape {
@@ -811,10 +846,11 @@ func (a *Agent) RunRich(ctx context.Context, input RichInput) (runErr error) {
 				}
 			}
 			a.session.AddToolResult(provider.Message{
-				Role:       provider.RoleTool,
-				Content:    results[i],
-				ToolCallID: call.ID,
-				Name:       call.Name,
+				Role:           provider.RoleTool,
+				Content:        results[i],
+				ToolResultRefs: outcomes[i].refs,
+				ToolCallID:     call.ID,
+				Name:           call.Name,
 			}, status, outcomes[i].errMsg)
 		}
 		if err := ctx.Err(); err != nil {
@@ -1014,7 +1050,7 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 	if runtime := a.runtimeState.Load(); runtime != nil {
 		measurement.request.Runtime = *runtime
 	}
-	messages := a.hydrateImageMessages(ctx, a.session.Messages)
+	messages := a.hydrateImageMessages(ctx, a.withCurrentResultRefs(a.requestMessages()))
 	measurement.request.PromptChars = charsOfMessages(messages)
 	measurement.request.ContextEpoch = a.session.ContextEpoch()
 	measurement.request.ModelIdentity = a.UsageIdentity()
@@ -1031,7 +1067,10 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 	ctx = provider.WithRetryNotify(ctx, func(info provider.RetryInfo) {
 		a.sink.Emit(event.Event{Kind: event.Retrying, RetryAttempt: info.Attempt, RetryMax: info.Max})
 	})
-	requestCtx, cancelRequest := context.WithCancel(provider.WithCancellationDiagnostic(ctx))
+	// The turn can signal cancellation before it propagates to requestCtx.
+	// Read the shared no-replay diagnostic from the context we select on.
+	ctx = provider.WithCancellationDiagnostic(ctx)
+	requestCtx, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 	parentTaskID, _ := ParentTurn(ctx)
 	ch, err := a.prov.Stream(requestCtx, provider.Request{
@@ -1041,11 +1080,11 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 		RequestID:      requestID,
 		Purpose:        provider.RequestPurposeTurn,
 		Messages:       messages,
-		Tools:          a.tools.Schemas(),
+		Tools:          a.toolSchemas(),
 		Temperature:    a.temperature,
 	})
 	if err != nil {
-		return "", turnReasoning{}, "", nil, nil, false, false, a.runtimeContextError(completionFailure(requestCtx, err))
+		return "", turnReasoning{}, "", nil, nil, false, false, a.runtimeContextError(completionFailure(ctx, err))
 	}
 
 	// A PostLLMCall hook rewrites the whole reasoning block, so when one is wired
@@ -1081,7 +1120,7 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string) (string,
 	cancelled := func() (string, turnReasoning, string, []provider.ToolCall, *provider.Usage, bool, bool, error) {
 		measurement.finish()
 		stored, _ := finishReasoning()
-		return text.String(), stored, signature, nil, usage, false, partialToolStarted, provider.CancellationError(requestCtx)
+		return text.String(), stored, signature, nil, usage, false, partialToolStarted, provider.CancellationError(ctx)
 	}
 streamLoop:
 	for {
@@ -1245,9 +1284,18 @@ func (a *Agent) capturePrefixShape(schemas []provider.ToolSchema) PrefixShape {
 	return CaptureShape(a.systemPrompt(), schemas, a.session.RewriteVersion())
 }
 
+func (a *Agent) requestMessages() []provider.Message {
+	msgs := a.session.Messages
+	if a.legacySystemPrompt == "" || (len(msgs) != 0 && msgs[0].Role == provider.RoleSystem) {
+		return msgs
+	}
+	prefix := provider.Message{Role: provider.RoleSystem, Content: a.legacySystemPrompt}
+	return append([]provider.Message{prefix}, msgs...)
+}
+
 func (a *Agent) systemPrompt() string {
 	var b strings.Builder
-	for _, m := range a.session.Messages {
+	for _, m := range a.requestMessages() {
 		if m.Role != provider.RoleSystem {
 			continue
 		}
@@ -1272,6 +1320,7 @@ func (a *Agent) executeBatch(ctx context.Context, calls []provider.ToolCall) []s
 }
 
 func (a *Agent) executeBatchOutcomes(ctx context.Context, calls []provider.ToolCall) ([]string, []toolOutcome) {
+	ctx = withGoalBatch(ctx, a.session, calls)
 	for _, c := range calls {
 		if ctx.Err() != nil {
 			break
@@ -1279,8 +1328,10 @@ func (a *Agent) executeBatchOutcomes(ctx context.Context, calls []provider.ToolC
 		t, ok := a.tools.Get(c.Name)
 		ev := event.Tool{ID: c.ID, Name: c.Name, Args: c.Arguments, ReadOnly: ok && t.ReadOnly()}
 		if ok {
-			if ch, ok := tool.PreviewChange(t, json.RawMessage(c.Arguments)); ok {
-				ev.FileDiff = event.FileDiff{Diff: ch.Diff, Added: ch.Added, Removed: ch.Removed}
+			if c.Name != "apply_patch" {
+				if ch, ok := tool.PreviewChange(t, json.RawMessage(c.Arguments)); ok {
+					ev.FileDiff = event.FileDiff{Diff: ch.Diff, Added: ch.Added, Removed: ch.Removed}
+				}
 			}
 			if pr, ok := t.(interface {
 				ResolveProfile(json.RawMessage) *event.Profile
@@ -1322,7 +1373,17 @@ func (a *Agent) executeBatchOutcomes(ctx context.Context, calls []provider.ToolC
 		}
 	}
 
+	// Parallel readers can evict an earlier result before the model has
+	// even seen the batch. Do not publish a dead handle as a usable one.
+	var live map[string]bool
 	for i, c := range calls {
+		if len(outcomes[i].refs) > 0 {
+			if live == nil {
+				live = a.runtimeTools.store().LiveRefs()
+			}
+			results[i] = markUnavailableRefs(results[i], outcomes[i].refs, live)
+			outcomes[i].output = results[i]
+		}
 		o := outcomes[i]
 		t, ok := a.tools.Get(c.Name)
 		a.sink.Emit(event.Event{Kind: event.ToolResult, Tool: event.Tool{
@@ -1374,7 +1435,10 @@ func partitionToolCalls(r *tool.Registry, calls []provider.ToolCall) []toolCallB
 }
 
 func parallelisable(r *tool.Registry, name string) bool {
-	if name == "complete_step" || name == "todo_write" {
+	// Polling consumes data, discovery changes the schema window, and prompts
+	// and status updates must arrive in the order requested by the model.
+	switch name {
+	case "complete_step", "todo_write", "job_output", "bash_output", "tool_search", "ask", "request_user_input_async", "send_message_to_user_async":
 		return false
 	}
 	t, ok := r.Get(name)
@@ -1486,13 +1550,18 @@ type toolOutcome struct {
 	errMsg    string
 	truncated bool
 	truncMsg  string
+	refs      []string
 }
 
 // executeOne runs a single tool call. It is pure with respect to the event sink
 // — the caller emits ToolDispatch/ToolResult — so it is safe to invoke from
 // parallel goroutines.
 func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutcome {
-	t, ok := a.tools.Get(call.Name)
+	permit := a.toolPermit()
+	if a.runtimeTools != nil && permit.store == nil {
+		return staleToolCall()
+	}
+	t, ok := a.ToolForCall(ctx, call.Name)
 	if !ok {
 		return toolOutcome{
 			output: fmt.Sprintf("error: unknown tool %q", call.Name),
@@ -1513,22 +1582,38 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 			errMsg:  "blocked: plan mode is read-only",
 		}
 	}
-	if a.gate != nil {
-		allow, reason, err := a.gate.Check(ctx, call.Name, json.RawMessage(call.Arguments), t.ReadOnly())
-		if err != nil {
-			return toolOutcome{
-				output:  fmt.Sprintf("blocked: %s (%v)", reason, err),
-				blocked: true,
-				errMsg:  fmt.Sprintf("blocked: %v", err),
+	// Bind the entire patch to the version present before consent. Keep this
+	// preview private; in particular, a denied call must not expose file data.
+	var expected []diff.Change
+	var previewErr error
+	if call.Name == "apply_patch" {
+		if pv, ok := t.(interface {
+			PreviewChanges(json.RawMessage) ([]diff.Change, error)
+		}); ok {
+			expected, previewErr = pv.PreviewChanges(json.RawMessage(call.Arguments))
+		}
+	}
+	// A change of approval mode can dismiss a pending prompt. Re-check the
+	// new policy once, before any hook or tool runs. Never carry consent
+	// across a new session, plan-mode transition or further policy change.
+	for attempt := 0; ; attempt++ {
+		if permit.gate != nil {
+			allow, reason, err := permit.gate.Check(ctx, call.Name, json.RawMessage(call.Arguments), t.ReadOnly())
+			if err != nil {
+				return toolOutcome{output: fmt.Sprintf("blocked: %s (%v)", reason, err), blocked: true, errMsg: fmt.Sprintf("blocked: %v", err)}
+			}
+			if !allow {
+				return toolOutcome{output: "blocked: " + reason, blocked: true, errMsg: "blocked by permission policy"}
 			}
 		}
-		if !allow {
-			return toolOutcome{
-				output:  "blocked: " + reason,
-				blocked: true,
-				errMsg:  "blocked by permission policy",
-			}
+		next := a.toolPermit()
+		if permit.matches(next) {
+			break
 		}
+		if attempt != 0 || next.epoch != permit.epoch || next.revision != permit.revision+1 || next.gate == nil || (a.runtimeTools != nil && next.store == nil) {
+			return staleToolCall()
+		}
+		permit = next
 	}
 	// PreToolUse hooks run after permission is granted but before the call: a
 	// gating hook (exit 2) refuses it, surfaced to the model like a gate denial.
@@ -1554,7 +1639,7 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 	// rewound. Fires after all gating (the edit is cleared to run) and only for
 	// tools that can describe their change; a Preview error means the edit will
 	// likely fail anyway, so we skip rather than snapshot a stale state.
-	if a.onPreEdit != nil && !t.ReadOnly() {
+	if a.onPreEdit != nil && !t.ReadOnly() && call.Name != "apply_patch" {
 		if pv, ok := t.(tool.Previewer); ok {
 			if change, perr := pv.Preview(json.RawMessage(call.Arguments)); perr == nil {
 				a.onPreEdit(change)
@@ -1562,6 +1647,32 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 		}
 	}
 	cctx := withCallContext(ctx, call.ID, a.sink, a.asker)
+	switch call.Name {
+	case "task", "run_skill", "explore", "research", "review", "security_review":
+		cctx = context.WithValue(cctx, delegationKey{}, delegatedAccess{parent: a, permit: permit})
+	}
+	if call.Name == "workflow" {
+		cctx = a.WithWorkflowContext(cctx)
+	}
+	if call.Name == "apply_patch" {
+		if previewErr != nil {
+			return toolOutcome{output: "error: " + previewErr.Error(), errMsg: resultstore.ErrorSummary(previewErr.Error())}
+		}
+		cctx = builtin.WithPatchPreEdit(cctx, func(changes []diff.Change) error {
+			if !slices.Equal(expected, changes) {
+				return errors.New("patch target changed during approval; read the affected files and prepare a fresh patch")
+			}
+			if a.onPreEdit != nil {
+				for _, change := range changes {
+					a.onPreEdit(change)
+				}
+			}
+			return nil
+		})
+	}
+	if a.runtimeTools != nil && a.runtimeTools.BindContext != nil {
+		cctx = a.runtimeTools.BindContext(cctx, call.Name, permit.gate)
+	}
 	if a.evidence != nil {
 		cctx = evidence.WithLedger(cctx, a.evidence)
 		cctx = evidence.WithSessionMessages(cctx, a.session.Snapshot())
@@ -1582,15 +1693,29 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 	if err := cctx.Err(); err != nil {
 		return toolOutcome{output: "error: " + err.Error(), errMsg: err.Error(), blocked: true}
 	}
-	result, err := t.Execute(cctx, json.RawMessage(call.Arguments))
-	if a.evidence != nil {
-		if call.Name == "complete_step" {
-			if err == nil {
-				a.evidence.Record(evidence.ReceiptFromToolCall(call.Name, json.RawMessage(call.Arguments), true, t.ReadOnly()))
-			}
+	if !permit.matches(a.toolPermit()) {
+		return staleToolCall()
+	}
+	preview := func(raw, errMsg string) toolOutcome {
+		var out toolOutcome
+		out.errMsg = errMsg
+		if permit.store == nil {
+			out.output, out.truncMsg = truncateToolOutput(raw)
 		} else {
-			a.evidence.Record(evidence.ReceiptFromToolCall(call.Name, json.RawMessage(call.Arguments), err == nil, t.ReadOnly()))
+			var ref string
+			out.output, out.truncMsg, ref = permit.store.TrackedPreview(raw)
+			if ref != "" {
+				out.refs = []string{ref}
+			} else if call.Name == "workflow" || call.Name == "read_tool_result" {
+				out.refs = publishedRefs(permit.store, out.output)
+			}
 		}
+		out.truncated = out.truncMsg != ""
+		return out
+	}
+	result, err := t.Execute(cctx, json.RawMessage(call.Arguments))
+	if a.evidence != nil && (call.Name != "complete_step" || err == nil) {
+		a.evidence.RecordToolResult(call.Name, json.RawMessage(call.Arguments), result, err, t.ReadOnly(), builtin.PatchPaths)
 	}
 	// PostToolUse hooks observe the result (they can't block); fired whether the
 	// call succeeded or errored, since the tool did run.
@@ -1606,8 +1731,7 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 		if !json.Valid([]byte(call.Arguments)) {
 			detail = strings.TrimRight(detail, "\n") + "\nThe arguments were not valid JSON. Re-emit them exactly per this schema:\n" + string(t.Schema())
 		}
-		body, truncMsg := truncateToolOutput(fmt.Sprintf("error: %v\n%s", err, detail))
-		return toolOutcome{output: body, errMsg: firstLine(err.Error()), truncated: truncMsg != "", truncMsg: truncMsg}
+		return preview(fmt.Sprintf("error: %v\n%s", err, detail), resultstore.ErrorSummary(err.Error()))
 	}
 	a.recordRepeatSuccess(call, t)
 	// A foreground `task` sub-agent just finished — its result is the final answer.
@@ -1616,8 +1740,7 @@ func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutc
 	if a.hooks != nil && call.Name == "task" && !isBackgroundTaskCall(call.Arguments) {
 		a.hooks.SubagentStop(ctx, result)
 	}
-	body, truncMsg := truncateToolOutput(result)
-	return toolOutcome{output: body, truncated: truncMsg != "", truncMsg: truncMsg}
+	return preview(result, "")
 }
 
 func (a *Agent) repeatedSuccessBlock(call provider.ToolCall, t tool.Tool) (string, bool) {
@@ -1650,10 +1773,12 @@ func repeatSuccessSignature(call provider.ToolCall, t tool.Tool) (string, bool) 
 		return "", false
 	}
 	switch call.Name {
-	case "write_file", "edit_file", "multi_edit", "notebook_edit":
+	case "write_file", "edit_file", "multi_edit", "notebook_edit", "apply_patch":
 		return call.Name + "\x00" + canonicalToolArgs(call.Arguments), true
-	case "bash":
+	case "bash", "exec_command":
 		var p struct {
+			Shell           string `json:"shell"`
+			Workdir         string `json:"workdir"`
 			Command         string `json:"command"`
 			RunInBackground bool   `json:"run_in_background"`
 		}
@@ -1663,7 +1788,7 @@ func repeatSuccessSignature(call provider.ToolCall, t tool.Tool) (string, bool) 
 		if p.RunInBackground || !isShellFileWriteCommand(p.Command) {
 			return "", false
 		}
-		return "bash\x00" + normalizeShellCommand(p.Command), true
+		return call.Name + "\x00" + p.Shell + "\x00" + p.Workdir + "\x00" + normalizeShellCommand(p.Command), true
 	default:
 		return "", false
 	}

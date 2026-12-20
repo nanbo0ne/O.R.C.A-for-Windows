@@ -69,6 +69,12 @@ func (*AskTool) Schema() json.RawMessage {
 func (*AskTool) ReadOnly() bool { return true }
 
 func (*AskTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	return askQuestions(ctx, args, false)
+}
+func askQuestions(ctx context.Context, args json.RawMessage, async bool) (string, error) {
+	if async && len(args) > 16<<10 {
+		return "", fmt.Errorf("question batch too long")
+	}
 	var p struct {
 		Questions []struct {
 			Header      string `json:"header"`
@@ -83,12 +89,18 @@ func (*AskTool) Execute(ctx context.Context, args json.RawMessage) (string, erro
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", fmt.Errorf("invalid args: %w", err)
 	}
+	if async && len(p.Questions) > 4 {
+		return "", fmt.Errorf("at most four questions")
+	}
 	if len(p.Questions) == 0 {
 		return "", fmt.Errorf("at least one question is required")
 	}
 
 	qs := make([]event.AskQuestion, 0, len(p.Questions))
 	for i, q := range p.Questions {
+		if async && len(q.Options) > 4 {
+			return "", fmt.Errorf("question %d: at most four options", i+1)
+		}
 		question := strings.TrimSpace(q.Question)
 		if question == "" || len(q.Options) < 2 {
 			return "", fmt.Errorf("question %d: a question and at least two options are required", i+1)
@@ -116,6 +128,16 @@ func (*AskTool) Execute(ctx context.Context, args json.RawMessage) (string, erro
 	}
 
 	_, _, asker, ok := CallContext(ctx)
+	if async {
+		client, interactive := asker.(asyncAsker)
+		if !ok || !interactive {
+			return "", fmt.Errorf("no interactive conversation; no question was sent")
+		}
+		if err := client.AskAsync(ctx, qs, func(ans []event.AskAnswer) string { return formatAnswers(qs, ans) }); err != nil {
+			return "", err
+		}
+		return "Question posted; no answer yet. Only continue independent work. Silence is never permission.", nil
+	}
 	if !ok || asker == nil {
 		// Headless / no interactive user: don't block an autonomous run, but make
 		// the provenance explicit so the model doesn't treat this as a user choice.

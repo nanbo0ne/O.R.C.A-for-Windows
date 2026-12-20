@@ -23,6 +23,7 @@ type wireEvent struct {
 	Tool           *wireTool       `json:"tool,omitempty"`
 	Usage          *wireUsage      `json:"usage,omitempty"`
 	Approval       *wireApproval   `json:"approval,omitempty"`
+	ApprovalID     string          `json:"approvalId,omitempty"`
 	Ask            *wireAsk        `json:"ask,omitempty"`
 	Compaction     *wireCompaction `json:"compaction,omitempty"`
 	Err            string          `json:"err,omitempty"`
@@ -124,6 +125,7 @@ var kindNames = map[event.Kind]string{
 	event.Notice:            "notice",
 	event.Phase:             "phase",
 	event.ApprovalRequest:   "approval_request",
+	event.ApprovalResolved:  "approval_resolved",
 	event.AskRequest:        "ask_request",
 	event.TurnDone:          "turn_done",
 	event.CompactionStarted: "compaction_started",
@@ -199,6 +201,8 @@ func toWire(e event.Event) wireEvent {
 		}
 	case event.ApprovalRequest:
 		w.Approval = &wireApproval{ID: e.Approval.ID, Tool: e.Approval.Tool, Subject: e.Approval.Subject}
+	case event.ApprovalResolved:
+		w.ApprovalID = e.Approval.ID
 	case event.AskRequest:
 		w.Ask = toWireAsk(e.Ask)
 	case event.CompactionStarted, event.CompactionDone:

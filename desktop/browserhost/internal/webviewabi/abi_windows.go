@@ -131,6 +131,13 @@ type ICoreWebView2NavigationStartingEventArgsVtbl struct {
 	IUnknownVtbl
 	GetUri, GetIsUserInitiated, GetIsRedirected, GetRequestHeaders, GetCancel, PutCancel, GetNavigationId ComProc
 }
+type ICoreWebView2ContentLoadingEventArgs struct {
+	Vtbl *ICoreWebView2ContentLoadingEventArgsVtbl
+}
+type ICoreWebView2ContentLoadingEventArgsVtbl struct {
+	IUnknownVtbl
+	GetIsErrorPage, GetNavigationId ComProc
+}
 type ICoreWebView2NavigationCompletedEventArgs struct {
 	Vtbl *ICoreWebView2NavigationCompletedEventArgsVtbl
 }

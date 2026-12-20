@@ -90,7 +90,8 @@ type Host struct {
 	// Close cancels those startup contexts and waits for their goroutines before
 	// taking the client snapshot, so a just-connected stdio child cannot escape
 	// teardown and keep a Windows workspace directory locked.
-	deferredCancels []context.CancelFunc
+	deferredCancels map[string][]context.CancelFunc
+	connecting      map[string]context.CancelFunc
 	deferredWG      sync.WaitGroup
 
 	// Detached stats/schema-cache writers from Start; off the boot path but
@@ -350,11 +351,17 @@ func (h *Host) Close() {
 		return
 	}
 	h.closed = true
-	cancels := append([]context.CancelFunc(nil), h.deferredCancels...)
+	for _, cancel := range h.connecting {
+		cancel()
+	}
+	cancels := h.deferredCancels
+	h.deferredCancels = nil
 	h.mu.Unlock()
 
-	for _, cancel := range cancels {
-		cancel()
+	for _, group := range cancels {
+		for _, cancel := range group {
+			cancel()
+		}
 	}
 	h.deferredWG.Wait()
 
@@ -563,7 +570,7 @@ func (h *Host) ClearFailure(name string) {
 }
 
 // clearFailure drops the failure record for name. The caller holds h.mu (Lock) —
-// it runs inside addConnected / Remove, which already mutate under the lock.
+// it runs inside Add / Remove, which already mutate under the lock.
 func (h *Host) clearFailure(name string) {
 	kept := h.failures[:0]
 	for _, f := range h.failures {
@@ -579,14 +586,17 @@ func (h *Host) clearFailure(name string) {
 // command), which keeps the controller's host pointer stable for the session.
 func NewHost() *Host { return &Host{} }
 
-func (h *Host) registerDeferredCancel(cancel context.CancelFunc) {
+func (h *Host) registerDeferredCancel(name string, cancel context.CancelFunc) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		cancel()
 		return
 	}
-	h.deferredCancels = append(h.deferredCancels, cancel)
+	if h.deferredCancels == nil {
+		h.deferredCancels = make(map[string][]context.CancelFunc)
+	}
+	h.deferredCancels[name] = append(h.deferredCancels[name], cancel)
 }
 
 func (h *Host) beginDeferredSpawn() bool {
@@ -607,6 +617,10 @@ func (h *Host) endDeferredSpawn() {
 func (h *Host) has(name string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	return h.hasLocked(name)
+}
+
+func (h *Host) hasLocked(name string) bool {
 	for _, c := range h.clients {
 		if c.name == name {
 			return true
@@ -621,31 +635,56 @@ func (h *Host) has(name string) bool {
 // stdio child's lifetime, so pass the session-scoped context — not a per-turn one
 // — or the subprocess dies when that turn ends. Errors if the name is taken.
 func (h *Host) Add(ctx context.Context, s Spec) ([]tool.Tool, error) {
-	if h.has(s.Name) {
-		return nil, fmt.Errorf("server %q is already connected", s.Name)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return h.addConnected(ctx, s)
-}
-
-func (h *Host) addConnected(ctx context.Context, s Spec) ([]tool.Tool, error) {
-	h.mu.RLock()
+	// A hot reconnect can be revoked before there is a client to remove.
+	// Bound just the handshake; a successful client's lifetime stays on ctx.
+	h.mu.Lock()
 	if h.closed {
-		h.mu.RUnlock()
+		h.mu.Unlock()
 		return nil, fmt.Errorf("plugin host is closed")
 	}
-	h.mu.RUnlock()
+	if h.hasLocked(s.Name) {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("server %q is already connected", s.Name)
+	}
+	if h.connecting[s.Name] != nil {
+		h.mu.Unlock()
+		return nil, fmt.Errorf("server %q is already connecting", s.Name)
+	}
+	if h.connecting == nil {
+		h.connecting = make(map[string]context.CancelFunc)
+	}
+	handshake, cancel := context.WithCancel(ctx)
+	h.connecting[s.Name] = cancel
+	h.deferredWG.Add(1)
+	h.mu.Unlock()
+	defer func() {
+		cancel()
+		h.mu.Lock()
+		delete(h.connecting, s.Name)
+		h.mu.Unlock()
+		h.deferredWG.Done()
+	}()
 
-	c, err := start(ctx, ctx, s)
+	c, err := start(ctx, handshake, s)
 	if err != nil {
 		return nil, err
 	}
-	ts, err := c.listTools(ctx)
+	ts, err := c.listTools(handshake)
 	if err != nil {
 		c.close()
 		return nil, fmt.Errorf("list tools: %w", err)
 	}
 	c.toolCount = len(ts)
 	h.mu.Lock()
+	// Remove may have revoked the handshake while listTools ran.
+	if err := handshake.Err(); err != nil {
+		h.mu.Unlock()
+		c.close()
+		return nil, err
+	}
 	if h.closed {
 		h.mu.Unlock()
 		c.close()
@@ -672,6 +711,15 @@ func (h *Host) addConnected(ctx context.Context, s Spec) ([]tool.Tool, error) {
 // the tool registry, and whether the server was connected.
 func (h *Host) Remove(name string) (toolPrefix string, found bool) {
 	h.mu.Lock()
+	// Revoke idle placeholders and in-flight startup even before a client
+	// exists. A later explicit reconnect gets a fresh context.
+	for _, cancel := range h.deferredCancels[name] {
+		cancel()
+	}
+	delete(h.deferredCancels, name)
+	if cancel := h.connecting[name]; cancel != nil {
+		cancel()
+	}
 	idx := -1
 	for i, c := range h.clients {
 		if c.name == name {

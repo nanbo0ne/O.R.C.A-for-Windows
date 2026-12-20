@@ -47,7 +47,7 @@ async function run() {
       await page.getByRole('button', { name: 'Work monitor', exact: true }).click();
       await page.locator('.work-monitor__entry').first().waitFor();
       await settle(page);
-      for (const [width, height] of [[1366, 900], [1280, 720], [1024, 768], [760, 700]]) {
+      for (const [width, height] of [[1366, 900], [1240, 820], [1280, 720], [1240, 610], [1240, 560], [1024, 768], [760, 700]]) {
         await page.setViewportSize({ width, height }); await settle(page);
         if (await page.locator('.sidebar--collapsed').count()) {
           check(report, await page.locator('.work-monitor').count() === 0 && await page.evaluate(() => window.__monitorFixture.active === ''), 'Responsive collapse unmounts and unsubscribes', { style, width });
@@ -56,6 +56,7 @@ async function run() {
         const geometry = await page.evaluate(() => {
           const el = s => document.querySelector(s), box = s => { const r = el(s).getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
           return { monitor: box('.work-monitor'), sidebar: box('.sidebar'), projects: box('.sidebar__section--projects'), nav: box('.sidebar__nav'), ribbon: box('.phase-drum__window'),
+            list: box('.project-tree__list'), active: box('.project-tree__topic--active'),
             overflow: el('.work-monitor__content').scrollWidth - el('.work-monitor__content').clientWidth,
             font: getComputedStyle(el('.work-monitor pre')).fontSize,
             colors: [...new Set([...document.querySelectorAll('.phase-drum__face')].map(e => getComputedStyle(e).backgroundColor))],
@@ -64,6 +65,8 @@ async function run() {
         const detail = { style, width, height, geometry }; report.cases.push(detail);
         check(report, geometry.projects.bottom <= geometry.monitor.top + 1 && geometry.monitor.bottom <= geometry.nav.top + 1, 'Monitor between project list and bottom nav', detail);
         check(report, geometry.projects.height >= 79, 'Project list retains 80px', detail);
+        check(report, geometry.active.top >= geometry.list.top - 1 && geometry.active.bottom <= geometry.list.bottom + 1 &&
+          geometry.active.bottom <= geometry.monitor.top + 1, 'Active conversation stays fully visible while resizing monitor', detail);
         check(report, geometry.nav.bottom <= geometry.sidebar.bottom + 1 && geometry.monitor.top >= geometry.sidebar.top, 'Monitor and navigation remain inside viewport', detail);
         check(report, geometry.ribbon.height === 6, 'Readonly ribbon is 6px', detail);
         check(report, geometry.monitor.left >= geometry.sidebar.left && geometry.monitor.right <= geometry.sidebar.right + 1, 'Same sidebar column', detail);
@@ -77,11 +80,21 @@ async function run() {
       await settle(page);
       const resized = await page.evaluate(() => ({
         pane: document.querySelector('.work-monitor').getBoundingClientRect().height,
+        active: document.querySelector('.project-tree__topic--active').getBoundingClientRect().bottom,
+        list: document.querySelector('.project-tree__list').getBoundingClientRect().bottom,
         tree: document.querySelector('.sidebar__section--projects').getBoundingClientRect().height,
         nav: document.querySelector('.sidebar__nav').getBoundingClientRect().bottom,
         sidebar: document.querySelector('.sidebar').getBoundingClientRect().bottom,
       }));
-      check(report, resized.pane <= 585 && resized.tree >= 79 && resized.nav <= resized.sidebar, 'Resize cap preserves tree and nav', { style, resized });
+      const list = page.locator('.project-tree__list');
+      const scrolled = await list.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; });
+      await settle(page);
+      check(report, scrolled > 0 && await list.evaluate(el => el.scrollTop) === scrolled, 'Manual conversation scrolling is preserved', { style, scrolled });
+      check(report, resized.pane <= 585 && resized.tree >= 179 && resized.active <= resized.list + 1 && resized.nav <= resized.sidebar, 'Resize cap preserves tree and nav', { style, resized });
+      check(report, Math.abs(Number(await resizer.getAttribute('aria-valuenow')) - resized.pane) <= 1, 'Separator exposes actual size', { style, resized });
+      await resizer.press('ArrowDown'); await settle(page);
+      const nextHeight = await page.locator('.work-monitor').evaluate(el => el.getBoundingClientRect().height);
+      check(report, Math.abs(resized.pane - nextHeight - 16) <= 1, 'First downward step unfurls the list even after hitting the cap', { style, resized, nextHeight });
       await resizer.dblclick(); await settle(page);
       const content = page.locator('.work-monitor__content');
       await content.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll', { bubbles: true })); });

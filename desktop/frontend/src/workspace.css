@@ -338,6 +338,67 @@
 .dock-tab [data-controlled="true"] svg, .dock-tab .is-loading { color: var(--desk-blue); }
 .dock-tab [data-controlled="true"]::after { content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--desk-blue); }
 .browser-panel { container: browser / inline-size; }
+.browser-panel__recovery {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  color: var(--fg-dim);
+  font-size: 13px;
+  text-align: center;
+  overflow: auto;
+}
+.browser-panel__resume {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--desk-line);
+  border-radius: 6px;
+  padding: 6px 12px;
+  color: var(--desk-blue);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.browser-panel__resume:hover { background: var(--desk-line); }
+/* Consent covers, but must not resize, the page it is authorizing. */
+.browser-panel__viewport > .browser-panel__approval {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  align-content: start;
+  align-items: start;
+  padding: 14px;
+  gap: 10px;
+  background: var(--bg-elev);
+  overflow-wrap: anywhere;
+}
+.browser-panel__viewport > .browser-panel__approval p {
+  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.browser-consent dl {
+  margin: 10px 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.browser-consent dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 5.5em) minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 0;
+}
+.browser-consent dt, .browser-consent summary { color: var(--desk-quiet); }
+.browser-consent dd { margin: 0; white-space: pre-wrap; }
+.browser-consent details { margin-top: 8px; font-size: 12px; }
+.browser-consent summary { cursor: pointer; width: fit-content; }
+.browser-consent > button { min-height: 30px; padding-inline: 10px; }
+.browser-consent > button:first-of-type { color: var(--accent); }
 .browser-panel .browser-panel__toolbar, .browser-panel__tools {
   display: flex;
   flex-flow: row nowrap;
@@ -490,7 +551,8 @@
   border: 0;
   background: var(--desk-line);
 }
-.workbench-dock .context-panel__usage-segment { background: var(--accent); border-radius: inherit; }
+.context-panel__usage-fill { display: flex; height: 100%; overflow: hidden; border-radius: inherit; }
+.context-panel__usage-fill .context-panel__usage-segment { min-width: min(1px, 25%); border-radius: 0; }
 .workbench-dock .context-panel__compact-marker { width: 2px; background: var(--fg-dim); }
 .workbench-dock .context-panel__breakdown { gap: 9px; }
 .workbench-dock .context-panel__legend-row { grid-template-columns: 8px minmax(0, 1fr) minmax(0, max-content); font-size: 13px; }
@@ -516,10 +578,16 @@
 }
 .workbench-dock .context-panel__preview-head { min-height: 22px; flex-wrap: wrap; gap: 4px 8px; }
 .workbench-dock .context-panel__preview + .context-panel__preview { margin-top: 0; }
+.workbench-dock .context-panel__usage-segment--prompt,
 .workbench-dock .context-panel__legend-dot--prompt { background: #139993; }
+.workbench-dock .context-panel__usage-segment--completion,
 .workbench-dock .context-panel__legend-dot--completion { background: #3771dc; }
+.workbench-dock .context-panel__usage-segment--reasoning,
 .workbench-dock .context-panel__legend-dot--reasoning { background: #ed862d; }
+.workbench-dock .context-panel__usage-segment--other,
 .workbench-dock .context-panel__legend-dot--other { background: var(--fg-faint); }
+
+.browser-panel__notice { padding: 6px 10px; font-size: 12px; color: var(--fg-dim); background: var(--desk-line); }
 
 .process-activity-mark:has(.process-thinking-preview) .process-activity-label {
   max-width: 48%;

@@ -58,7 +58,7 @@ func TestNativeWorkspaceNavigationHiddenViewportAndDrag(t *testing.T) {
 		h.Shutdown()
 	}()
 	createCtx, finish := context.WithCancel(ctx)
-	if err := h.Create(createCtx, t.TempDir(), "page", server.URL); err != nil {
+	if err := h.Create(createCtx, nativeTestProfile(t), "page", server.URL); err != nil {
 		t.Fatal(err)
 	}
 	finish() // A short-lived task may create a tab, but must not own its lifetime.
@@ -101,6 +101,26 @@ func TestNativeWorkspaceNavigationHiddenViewportAndDrag(t *testing.T) {
 	}
 	if err := h.Present(ctx, Viewport{TabID: "page", Width: 640, Height: 480, Scale: 1, Visible: true}); err != nil {
 		t.Fatal(err)
+	}
+	for _, invalid := range []Viewport{
+		{TabID: "closed", Visible: true, Width: 640, Height: 480, Scale: 1},
+		{TabID: "page", Visible: true, Width: 0.1, Height: 480, Scale: 1},
+	} {
+		if err := h.Present(ctx, invalid); err == nil {
+			t.Fatalf("accepted unavailable viewport: %+v", invalid)
+		}
+		if err := h.call(ctx, func() error {
+			tab := h.tabs["page"]
+			if tab.pointer.shown || readBool(unsafe.Pointer(tab.controller), tab.controller.Vtbl.GetIsVisible) {
+				return fmt.Errorf("stale page or pointer exposed after failed tab change")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Present(ctx, Viewport{TabID: "page", Width: 640, Height: 480, Scale: 1, Visible: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := h.Present(ctx, Viewport{Visible: false}); err != nil {
 		t.Fatal(err)

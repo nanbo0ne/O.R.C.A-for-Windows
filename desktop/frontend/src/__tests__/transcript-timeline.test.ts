@@ -1,6 +1,7 @@
 import { historyMessagesToItems, initialState, reducer, type Item } from "../lib/useController";
 import { activityIndicatorPhase, buildTimelineSegments, timelineKinds } from "../lib/transcriptTimeline";
 import { activitySummary } from "../lib/activitySummary";
+import { subjectOf, summarize } from "../lib/tools";
 import { readFileSync } from "node:fs";
 import { readinessNoticeText } from "../lib/readinessNotice";
 import { en } from "../locales/en";
@@ -424,10 +425,18 @@ equal("completed turn cost is guarded by the backend availability flag", transcr
 const standaloneStatsSource = transcriptSource.match(/function TurnStatsRow[\s\S]*?\r?\n}\r?\n\r?\nfunction CompletedTurn/);
 equal("standalone stats render without a faux expand control", Boolean(standaloneStatsSource && !standaloneStatsSource[0].includes("useState") && !standaloneStatsSource[0].includes("onToggle")), true);
 
+equal("command summary only names the operation", subjectOf("exec_command", JSON.stringify({ shell: "powershell", command: "Expand-Archive -LiteralPath private.zip" })), "PowerShell · Expand-Archive");
+equal("stdin contents never enter the title", subjectOf("write_stdin", '{"session_id":"job","chars":"secret"}'), "job");
+equal("multi-file patch names the first file", subjectOf("apply_patch", JSON.stringify({ patch: "*** Begin Patch\n*** Update File: a.txt\n@@\n*** End Patch" })), "a.txt");
+equal("missing output has no status", summarize("exec_command", "{}", "null"), "");
 for (const dictionary of [en, zh]) {
   const translate = (key: keyof typeof en) => dictionary[key];
   const command: Item = { kind:"tool", id:"shell", name:"bash", readOnly:false, args:"redacted", status:"running" };
   equal("command label is localized without arguments", activitySummary(translate, [command], false), dictionary["activity.command"]);
+  for (const name of ["exec_command", "host_command", "node_repl_exec", "python_repl_exec"]) {
+    equal(name + " activity", activitySummary(translate, [{ ...command, name }], false), dictionary["activity.command"]);
+  }
+  equal("batch activity", activitySummary(translate, [{ ...command, name: "workflow" }], false), dictionary["activity.workflow"]);
   equal("new question drops older activity", activitySummary(translate, [command, chronology[0]], false), dictionary["process.compact.thinking"]);
   equal("streaming answer supersedes finished tools", activitySummary(translate, [{...command,status:"done"}], true), dictionary["process.compact.answering"]);
   equal("unknown tool names never leak", activitySummary(translate, [{...command,name:"private"}], false), dictionary["process.compact.tool"]);

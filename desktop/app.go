@@ -73,6 +73,7 @@ type App struct {
 	// from bound methods. All bound methods that touch a controller use activeCtrl().
 	mu                     sync.RWMutex
 	tabs                   map[string]*WorkspaceTab
+	mcpConnecting          map[mcpConnectKey]bool // present while connecting; false once revoked
 	tabOrder               []string
 	activeTabID            string
 	recentPrefs            recentConversationPrefs
@@ -82,6 +83,9 @@ type App struct {
 	modelMigrationSnapshot *desktopModelSnapshot
 	readyHook              func()
 	runtimeSwitchHook      func(RuntimeSwitchProgress)
+	toolLibraryRevision    uint64 // protected by mu; only published after saving
+	savedToolLibrary       ToolLibrarySettings
+	sessionRotatedHook     func(sessionRotation)
 
 	forceQuit           atomic.Bool
 	backgroundMaximised atomic.Bool
@@ -839,13 +843,33 @@ func (a *App) Submit(input string) error {
 	return a.SubmitToTab("", input)
 }
 
+// Take identity admission first. No caller may wait on runtimeMu while
+// holding submitMu: rebuilds and queued sends acquire them in that order.
+func (a *App) lockSubmission(tabID string) (*WorkspaceTab, error) {
+	tab := a.tabByID(tabID)
+	if tab == nil {
+		return nil, workspaceNotReadyErr(nil)
+	}
+	tab.submitMu.Lock()
+	a.mu.RLock()
+	live := a.tabs[tab.ID] == tab && !tab.closing
+	a.mu.RUnlock()
+	if !live {
+		tab.submitMu.Unlock()
+		return nil, fmt.Errorf("conversation is closing")
+	}
+	return tab, nil
+}
+
 func (a *App) SubmitToTab(tabID, input string) error {
 	done, err := a.beginAppWork()
 	if err != nil {
 		return err
 	}
 	defer done()
-	releaseIdentity, err := a.beginIdentityAdmission(tabID)
+	tabID = a.pinNewSessionTab(tabID, input)
+	tabID = a.toolLibrarySubmitTarget(tabID)
+	releaseIdentity, err := a.beginToolLibraryAdmission(tabID, input)
 	if err != nil {
 		return err
 	}
@@ -854,18 +878,26 @@ func (a *App) SubmitToTab(tabID, input string) error {
 		return fmt.Errorf("此自动化历史为只读，请在 Orca 主对话中继续。")
 	}
 	trimmed := strings.TrimSpace(input)
+	tab, err := a.lockSubmission(tabID)
+	if err != nil {
+		return err
+	}
+	tabID = tab.ID
 	if a.queueSubmitDuringRuntimeReconfigure(tabID, pendingRuntimeSubmit{input: input}) {
+		tab.submitMu.Unlock()
 		return nil
 	}
 	if trimmed == "/effort" || strings.HasPrefix(trimmed, "/effort ") {
+		tab.submitMu.Unlock()
 		a.runEffortCommandForTab(tabID, trimmed)
 		return nil
 	}
+	defer tab.submitMu.Unlock()
 	ctrl := a.ctrlByTabID(tabID)
 	if ctrl == nil {
 		return workspaceNotReadyErr(a.tabByID(tabID))
 	}
-	a.submitAdmittedController(ctrl, input, input)
+	a.submitAdmittedController(tabID, ctrl, input, input)
 	return nil
 }
 
@@ -892,7 +924,20 @@ func (a *App) RunShellForTab(tabID, command string) {
 		a.noticeForTab(tab.ID, "此自动化历史为只读，请在 Orca 主对话中继续。")
 		return
 	}
-	if ctrl := a.ctrlByTabID(tabID); ctrl != nil {
+	tab, err := a.lockSubmission(tabID)
+	if err != nil {
+		a.noticeForTab(tabID, err.Error())
+		return
+	}
+	defer tab.submitMu.Unlock()
+	a.mu.RLock()
+	ctrl, switching := tab.Ctrl, tab.runtimeReconfiguring
+	a.mu.RUnlock()
+	if switching {
+		a.noticeForTab(tab.ID, "conversation is being reconfigured; try again")
+		return
+	}
+	if ctrl != nil {
 		ctrl.RunShell(command)
 	}
 }
@@ -909,7 +954,9 @@ func (a *App) SubmitDisplayToTab(tabID, display, input string) error {
 		return err
 	}
 	defer done()
-	releaseIdentity, err := a.beginIdentityAdmission(tabID)
+	tabID = a.pinNewSessionTab(tabID, input)
+	tabID = a.toolLibrarySubmitTarget(tabID)
+	releaseIdentity, err := a.beginToolLibraryAdmission(tabID, input)
 	if err != nil {
 		return err
 	}
@@ -917,6 +964,12 @@ func (a *App) SubmitDisplayToTab(tabID, display, input string) error {
 	if tab := a.tabByID(tabID); tab != nil && tab.ReadOnly {
 		return fmt.Errorf("此自动化历史为只读，请在 Orca 主对话中继续。")
 	}
+	tab, err := a.lockSubmission(tabID)
+	if err != nil {
+		return err
+	}
+	defer tab.submitMu.Unlock()
+	tabID = tab.ID
 	if a.queueSubmitDuringRuntimeReconfigure(tabID, pendingRuntimeSubmit{display: display, input: input}) {
 		return nil
 	}
@@ -924,13 +977,15 @@ func (a *App) SubmitDisplayToTab(tabID, display, input string) error {
 	if ctrl == nil {
 		return workspaceNotReadyErr(a.tabByID(tabID))
 	}
-	a.mu.Lock()
-	if tab := a.tabByIDLocked(tabID); tab != nil {
-		a.rememberConversationPrefsLocked(tab)
-		a.saveTabsLocked()
+	if strings.TrimSpace(input) != "/new" {
+		a.mu.Lock()
+		if tab := a.tabByIDLocked(tabID); tab != nil {
+			a.rememberConversationPrefsLocked(tab)
+			a.saveTabsLocked()
+		}
+		a.mu.Unlock()
 	}
-	a.mu.Unlock()
-	a.submitAdmittedController(ctrl, display, input)
+	a.submitAdmittedController(tabID, ctrl, display, input)
 	return nil
 }
 
@@ -945,6 +1000,7 @@ func (a *App) queueSubmitDuringRuntimeReconfigure(tabID string, pending pendingR
 		tab.pendingSubmitEpoch++
 	}
 	pending.epoch = tab.pendingSubmitEpoch
+	pending.generation = tab.runtimeGeneration
 	tab.pendingSubmitCount++
 	tab.pendingRuntimeSubmits = append(tab.pendingRuntimeSubmits, pending)
 	return true
@@ -1059,15 +1115,20 @@ func (a *App) SteerForTab(tabID, text string) {
 		return
 	}
 	defer done()
+	tabID = a.pinNewSessionTab(tabID, text)
+	tabID = a.toolLibrarySubmitTarget(tabID)
 	releaseIdentity, err := a.beginIdentityAdmission(tabID)
 	if err != nil {
 		a.noticeForTab(tabID, err.Error())
 		return
 	}
-	defer releaseIdentity()
-	if ctrl := a.ctrlByTabID(tabID); ctrl != nil {
-		if !ctrl.SteerRunning(text) {
-			a.submitAdmittedController(ctrl, text, text)
+	ctrl := a.ctrlByTabID(tabID)
+	steered := ctrl != nil && ctrl.SteerRunning(text)
+	releaseIdentity()
+	if ctrl != nil && !steered {
+		// An idle steer is a new submission and needs the same settings refresh.
+		if err := a.SubmitToTab(tabID, text); err != nil {
+			a.noticeForTab(tabID, err.Error())
 		}
 	}
 }
@@ -1329,90 +1390,120 @@ func (a *App) NewSession() error {
 		return err
 	}
 	defer done()
-	a.mu.RLock()
-	tab := a.activeTabLocked()
-	ctrl := a.activeCtrlLocked()
-	a.mu.RUnlock()
-	if ctrl == nil {
+	tab := a.activeTab()
+	if tab == nil {
 		return workspaceNotReadyErr(tab)
 	}
-	// Tab is already blank — just persist and skip the new-session dance.
-	if ctrl.Running() {
-		return fmt.Errorf("finish or cancel the current turn before starting a new session")
+	_, err = a.newSessionForTab(tab, nil)
+	return err
+}
+
+// The UI action follows the active tab. An admitted /new instead belongs to
+// its original tab, even if focus has moved before the worker runs.
+func (a *App) newSessionForTab(tab *WorkspaceTab, submitted *slashNewSession) (*WorkspaceTab, error) {
+	if submitted != nil {
+		// A queue drain can start just before its runtime rebuild unlocks.
+		tab.runtimeMu.Lock()
+	} else if !tab.runtimeMu.TryLock() {
+		return nil, fmt.Errorf("conversation is being reconfigured; try again")
 	}
-	if !ctrl.Running() && !messagesHaveConversationContent(ctrl.History()) {
-		if tab != nil {
-			tab.resetSessionTelemetry(ctrl.SessionIdentity())
+	defer tab.runtimeMu.Unlock()
+	a.mu.RLock()
+	ctrl := tab.Ctrl
+	scope, topicID, root := tab.Scope, tab.TopicID, tab.WorkspaceRoot
+	err := a.checkNewSessionLocked(tab, ctrl, submitted)
+	a.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	hasPages := a.browser.topicHasPages(tab.ID, topicID, scope, root)
+	if !hasPages && !messagesHaveConversationContent(ctrl.History()) {
+		if submitted != nil {
+			a.mu.RLock()
+			err := a.checkNewSessionLocked(tab, ctrl, submitted)
+			a.mu.RUnlock()
+			if err != nil {
+				return nil, err
+			}
 		}
+		tab.resetSessionTelemetry(ctrl.SessionIdentity())
 		a.persistTabSessionPath(tab, ctrl.SessionPath())
-		return nil
+		return tab, nil
+	}
+
+	// Project transcripts normally rotate in place. Browser pages belong to
+	// the topic, so a fresh transcript alone would inherit the old pages.
+	if scope == "global" || (scope == "project" && hasPages) {
+		if err := ctrl.Snapshot(); err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		if err := a.checkNewSessionLocked(tab, ctrl, submitted); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		if tab.Scope != scope || tab.TopicID != topicID || tab.WorkspaceRoot != root {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("conversation changed while starting a new session; try again")
+		}
+		next, err := a.installBlankTabLocked(scope, root, tab)
+		a.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		a.releaseDetachedTab(tab, true)
+		a.startTabControllerBuild(next)
+		a.emitProjectTreeChanged()
+		return next, nil
 	}
 
 	a.mu.Lock()
-	if tab != nil {
+	if err := a.checkNewSessionLocked(tab, ctrl, submitted); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if a.activeTabLocked() == tab {
 		a.rememberConversationPrefsLocked(tab)
 	}
 	a.mu.Unlock()
-
-	if tab != nil && tab.Scope == "global" {
-		_ = ctrl.Snapshot()
-		topicID := newTopicID()
-		workspaceRoot := independentWorkspaceRoot(topicID)
-		if root, err := ensureIndependentWorkspaceRoot(topicID); err == nil {
-			workspaceRoot = root
-		}
-		topicTitle := defaultTopicTitle
-		if err := setTopicTitleWithSource("", topicID, topicTitle, topicTitleSourceAuto); err != nil {
-			return err
-		}
-		_ = setTopicCreatedAt("", topicID, time.Now().UnixMilli())
-		f := loadProjectsFile()
-		f.GlobalTopics = prependUniqueString(f.GlobalTopics, topicID)
-		_ = saveProjectsFile(f)
-
-		ctrl.Close()
-		tab.resetSessionTelemetry("")
-		a.mu.Lock()
-		tab.Ctrl = nil
-		tab.Ready = false
-		tab.StartupErr = ""
-		tab.WorkspaceRoot = workspaceRoot
-		tab.TopicID = topicID
-		tab.TopicTitle = topicTitle
-		tab.SessionPath = ""
-		tab.mode = "normal"
-		tab.goal = ""
-		tab.askWorkflow = false
-		tab.stepThinking = false
-		a.saveTabsLocked()
-		a.mu.Unlock()
-		a.startTabControllerBuild(tab)
-		a.emitProjectTreeChanged()
-		return nil
-	}
-
 	if err := ctrl.NewSession(); err != nil {
-		return err
+		return nil, err
 	}
-	if tab != nil {
-		tab.resetSessionTelemetry(ctrl.SessionIdentity())
-	}
+	tab.resetSessionTelemetry(ctrl.SessionIdentity())
 	a.mu.Lock()
-	if tab != nil {
-		tab.mode = "normal"
-		tab.goal = ""
-		tab.askWorkflow = false
-		tab.stepThinking = false
-	}
+	tab.mode = "normal"
+	tab.goal = ""
+	tab.askWorkflow = false
+	tab.stepThinking = false
 	a.saveTabsLocked()
 	a.mu.Unlock()
-	if tab != nil && tab.Ctrl != nil {
-		tab.Ctrl.SetPlanMode(false)
-		tab.Ctrl.SetGoal("")
-		tab.Ctrl.SetAskWorkflow(false)
-		tab.Ctrl.SetStepThinking(false)
-	}
+	ctrl.SetPlanMode(false)
+	ctrl.SetGoal("")
+	ctrl.SetAskWorkflow(false)
+	ctrl.SetStepThinking(false)
 	a.persistTabSessionPath(tab, ctrl.SessionPath())
+	return tab, nil
+}
+
+func (a *App) checkNewSessionLocked(tab *WorkspaceTab, ctrl *control.Controller, submitted *slashNewSession) error {
+	if a.tabs[tab.ID] != tab || tab.Ctrl != ctrl || tab.runtimeReconfiguring || (submitted == nil && a.activeTabLocked() != tab) {
+		return fmt.Errorf("conversation changed while starting a new session; try again")
+	}
+	if ctrl == nil {
+		return workspaceNotReadyErr(tab)
+	}
+	if submitted != nil {
+		if err := submitted.validateLocked(tab, ctrl); err != nil {
+			return err
+		}
+	}
+	if tab.ReadOnly {
+		return fmt.Errorf("cannot start a new session in a read-only conversation")
+	}
+	if ctrl.Running() || tab.pendingSubmitCount != 0 {
+		return fmt.Errorf("finish or cancel the current turn before starting a new session")
+	}
 	return nil
 }
 
@@ -1616,7 +1707,7 @@ func (a *App) Fork(turn int) (TabMeta, error) {
 	tab.sink = &tabEventSink{tabID: tabID, app: a}
 	a.tabs[tabID] = tab
 	a.tabOrder = append(a.tabOrder, tabID)
-	a.activeTabID = tabID
+	a.setActiveTabLocked(tabID)
 	a.saveTabsLocked()
 	meta := a.tabMeta(tab, true)
 	a.mu.Unlock()
@@ -1778,19 +1869,16 @@ func (a *App) ListSessions() []SessionMeta {
 // newest-deleted first. These can be previewed, restored, or permanently purged.
 func (a *App) ListTrashedSessions() []SessionMeta {
 	out := []SessionMeta{}
-	for _, dir := range a.knownSessionDirs() {
+	for _, dir := range a.trashSessionDirs() {
 		paths, err := listTrashedSessionFiles(dir)
 		if err != nil {
 			continue
 		}
 		titles := loadSessionTitles(dir)
 		for _, path := range paths {
-			infos, err := agent.ListSessions(filepath.Dir(path))
-			if err != nil || len(infos) == 0 {
-				continue
+			if item, ok := trashedSessionInfo(path, titles[filepath.Base(path)]); ok {
+				out = append(out, item)
 			}
-			deletedAt := trashedSessionDeletedAt(path)
-			out = append(out, sessionMetaFromInfo(infos[0], titles[filepath.Base(path)], false, false, deletedAt))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1803,12 +1891,25 @@ func (a *App) ListTrashedSessions() []SessionMeta {
 }
 
 func (a *App) trashedSessionDir(path string) (string, error) {
-	for _, dir := range a.knownSessionDirs() {
-		if _, _, _, err := validateTrashedSessionPath(dir, path); err == nil {
-			return dir, nil
-		}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("trash item requires its full path")
 	}
-	return "", fmt.Errorf("trashed session path outside known session dirs: %s", path)
+	// A selected item already identifies its directory. Avoid rescanning all
+	// independent workspaces on every preview, restore and purge.
+	dir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(path))))
+	known := stringSliceHas(a.knownSessionDirs(), dir)
+	if !known && !strings.HasPrefix(filepath.Base(filepath.Dir(dir)), independentSessionPrefix()) {
+		return "", fmt.Errorf("trashed session path outside known session dirs: %s", path)
+	}
+	root, err := openHistoryDirectory(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if _, _, _, err := validateTrashedSessionPath(dir, path); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 func (a *App) sessionDirForPath(path string) (string, string, error) {
@@ -1898,6 +1999,16 @@ func (a *App) RestoreSession(path string) error {
 	if err != nil {
 		return err
 	}
+	if err := restoreIndexedSession(dir, path); err != nil {
+		return err
+	}
+	a.emitProjectTreeChanged()
+	return nil
+}
+
+func restoreIndexedSession(dir, path string) error {
+	sessionTrashMu.Lock()
+	defer sessionTrashMu.Unlock()
 	_, key, _, err := validateTrashedSessionPath(dir, path)
 	if err != nil {
 		return err
@@ -1905,11 +2016,7 @@ func (a *App) RestoreSession(path string) error {
 	if err := restoreTrashedSessionFile(dir, path); err != nil {
 		return err
 	}
-	if err := restoreSessionTopicIndex(dir, filepath.Join(dir, key)); err != nil {
-		return err
-	}
-	a.emitProjectTreeChanged()
-	return nil
+	return restoreSessionTopicIndex(dir, filepath.Join(dir, key))
 }
 
 // PurgeTrashedSession permanently removes a trashed session and its title/display
@@ -1919,7 +2026,7 @@ func (a *App) PurgeTrashedSession(path string) error {
 	if err != nil {
 		return err
 	}
-	return purgeTrashedSessionFile(dir, path)
+	return a.purgeIndexedSession(dir, path)
 }
 
 // RenameSession sets a custom display name for a session (empty clears it back to
@@ -1936,6 +2043,77 @@ func (a *App) ResumeSession(path string) ([]HistoryMessage, error) {
 	return a.ResumeSessionForTab("", path)
 }
 
+// A turn can start and finish while a replacement provider is being built.
+// Compare its identity as well as checking for work at both boundaries.
+type tabReplacement struct {
+	ctrl                *control.Controller
+	turn, session, path string
+}
+
+// Caller holds a.mu. Only submissions explicitly reserved for this build
+// may follow it. A draining queue still owns work after the slice is cleared.
+func (tab *WorkspaceTab) replacementStateLocked(reservedFor uint64) (tabReplacement, error) {
+	state := tabReplacement{ctrl: tab.Ctrl}
+	if tab.closing || tab.pendingSubmitCount != len(tab.pendingRuntimeSubmits) {
+		return state, fmt.Errorf("finish or cancel queued work before changing conversation settings or history")
+	}
+	for _, pending := range tab.pendingRuntimeSubmits {
+		if reservedFor == 0 || pending.generation != reservedFor {
+			return state, fmt.Errorf("finish or cancel queued work before changing conversation settings or history")
+		}
+	}
+	if ctrl := tab.Ctrl; ctrl != nil {
+		status := ctrl.TurnStatus()
+		if ctrl.Retired() {
+			return state, control.ErrControllerRetired
+		}
+		if status.Running || len(ctrl.Jobs()) != 0 {
+			return state, fmt.Errorf("finish or cancel the current turn and background jobs before changing conversation settings or history")
+		}
+		state.turn, state.session, state.path = status.TurnID, ctrl.SessionIdentity(), ctrl.SessionPath()
+	}
+	return state, nil
+}
+
+func (s tabReplacement) validateLocked(tab *WorkspaceTab) error {
+	var reservedFor uint64
+	if tab.runtimeReconfiguring {
+		reservedFor = tab.runtimeGeneration
+	}
+	current, err := tab.replacementStateLocked(reservedFor)
+	if err != nil {
+		return err
+	}
+	if current != s {
+		return fmt.Errorf("conversation changed during reconfiguration; try again")
+	}
+	return nil
+}
+
+func (a *App) beginTabReplacement(tab *WorkspaceTab) (tabReplacement, uint64, error) {
+	tab.submitMu.Lock()
+	defer tab.submitMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.tabs[tab.ID] != tab {
+		return tabReplacement{}, 0, fmt.Errorf("conversation closed")
+	}
+	state, err := tab.replacementStateLocked(0)
+	if err != nil {
+		return state, 0, err
+	}
+	return state, tab.beginRuntimeChangeLocked(), nil
+}
+
+func (a *App) validateTabReplacement(tab *WorkspaceTab, state tabReplacement) error {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.tabs[tab.ID] != tab {
+		return fmt.Errorf("conversation closed")
+	}
+	return state.validateLocked(tab)
+}
+
 // ResumeSessionForTab is the tab-scoped form of ResumeSession. History rows
 // carry scope/workspace/topic metadata, so callers that opened or selected a
 // matching tab should resume on that exact controller instead of whichever tab is
@@ -1947,10 +2125,26 @@ func (a *App) ResumeSessionForTab(tabID, path string) ([]HistoryMessage, error) 
 	}
 	defer releaseWork()
 	tab := a.tabByID(tabID)
-	if tab == nil || tab.Ctrl == nil {
+	if tab == nil {
 		return []HistoryMessage{}, fmt.Errorf("tab is not ready")
 	}
-	ctrl := tab.Ctrl
+	if !tab.runtimeMu.TryLock() {
+		return nil, fmt.Errorf("conversation is being reconfigured; try again")
+	}
+	defer tab.runtimeMu.Unlock()
+	tab.submitMu.Lock()
+	defer tab.submitMu.Unlock()
+	a.mu.RLock()
+	if a.tabs[tab.ID] != tab || tab.Ctrl == nil || tab.runtimeReconfiguring || tab.ReadOnly {
+		a.mu.RUnlock()
+		return nil, fmt.Errorf("conversation is not available for resume")
+	}
+	state, err := tab.replacementStateLocked(0)
+	a.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	ctrl := state.ctrl
 	sessionPath, _, err := validateSessionPath(controllerSessionDir(ctrl), path)
 	if err != nil {
 		return nil, err
@@ -1959,15 +2153,34 @@ func (a *App) ResumeSessionForTab(tabID, path string) ([]HistoryMessage, error) 
 	if err != nil {
 		return nil, err
 	}
-	_ = ctrl.Snapshot() // persist the current session before switching away
+	if err := ctrl.Snapshot(); err != nil {
+		return nil, err
+	}
+	a.mu.RLock()
+	if a.tabs[tab.ID] != tab || tab.runtimeReconfiguring {
+		a.mu.RUnlock()
+		return nil, fmt.Errorf("conversation changed while loading history")
+	}
+	err = state.validateLocked(tab)
+	a.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	ctrl.Resume(loaded, sessionPath)
 	a.rememberTabSessionPath(tab, sessionPath)
-	return a.HistoryForTab(tabID), nil
+	return a.HistoryForTab(tab.ID), nil
 }
 
 // PreviewSession reads a saved session for display only. It does not snapshot or
 // swap the active controller, so the history drawer can call it while a turn runs.
 func (a *App) PreviewSession(path string) ([]HistoryMessage, error) {
+	if filepath.Base(filepath.Dir(filepath.Dir(path))) == sessionTrashDir {
+		dir, err := a.trashedSessionDir(path)
+		if err != nil {
+			return nil, err
+		}
+		return previewSessionMessages(dir, path)
+	}
 	sessionDir, sessionPath, err := a.sessionDirForPath(path)
 	if err != nil {
 		return nil, err
@@ -3078,7 +3291,9 @@ func (a *App) emitRuntimeSwitchProgress(progress RuntimeSwitchProgress) {
 }
 
 func (a *App) persistRuntimeSwitches(tab *WorkspaceTab) {
-	if tab == nil {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if tab == nil || a.tabs[tab.ID] != tab || tab.closing {
 		return
 	}
 	path := tab.currentSessionPath()
@@ -3133,23 +3348,25 @@ func (a *App) SetConversationModeForTab(tabID string, mode string) (retErr error
 	if alreadyCurrent && !reconfiguring {
 		return nil
 	}
-	if tab.Ctrl != nil && tab.Ctrl.Running() {
-		return fmt.Errorf("conversation is still running; queue the mode change until the turn finishes")
+	state, generation, err := a.beginTabReplacement(tab)
+	if err != nil {
+		return err
 	}
-	generation := a.beginTabRuntimeReconfigure(tab)
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
+	success := false
+	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
 	if currentTabPromptMode(tab) == mode {
-		a.finishTabRuntimeReconfigure(tab, generation, true)
+		success = true
 		return nil
 	}
-	if tab.Ctrl != nil && tab.Ctrl.Running() {
-		return fmt.Errorf("conversation is still running; queue the mode change until the turn finishes")
+	if err := a.validateTabReplacement(tab, state); err != nil {
+		return err
 	}
-	oldCtrl := tab.Ctrl
+	oldCtrl := state.ctrl
 	fromMode := currentTabPromptMode(tab)
 	startedAt := time.Now().UnixMilli()
 	switchID := fmt.Sprintf("mode-switch-%s-%d-%d", tab.ID, generation, startedAt)
@@ -3210,31 +3427,21 @@ func (a *App) SetConversationModeForTab(tabID string, mode string) (retErr error
 		}
 		emitPhase(RuntimeSwitchInterrupted, lastProgress, appliedMode, "mode switch was superseded before completion")
 	}()
-	success := false
-	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
 	emitPhase(RuntimeSwitchBuilding, 35, fromMode, "")
-	newCtrl, err := a.buildController(a.bootContext(), boot.Options{
-		Model:                   tab.model,
-		RequireKey:              false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           tab.WorkspaceRoot,
-		SessionDir:              tabSessionDir(tab),
-		EffortOverride:          cloneStringPtr(tab.effort),
-		RuntimeProfile:          mode,
-		MemoryProfile:           conversationMemoryProfile(mode),
-		AssistantMemoryStoreDir: assistantStoreDirForMode(mode),
-	}, tab.ID)
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          tab.model,
+		EffortOverride: cloneStringPtr(tab.effort),
+		RuntimeProfile: mode,
+	})
 	if err != nil {
 		return err
 	}
 	emitPhase(RuntimeSwitchRestoring, 70, fromMode, "")
-	a.bindControllerDisplayRecorder(newCtrl)
-	newCtrl.EnableInteractiveApproval()
-	applyTabModeToController(newCtrl, tab.mode)
-	applyTabToolApprovalModeToController(newCtrl, tab.toolApprovalMode)
-	newCtrl.SetAskWorkflow(tab.askWorkflow)
-	newCtrl.SetStepThinking(tab.stepThinking)
-	newCtrl.SetGoal(tab.goal)
+	newCtrl := built.ctrl
+	if err := a.validateTabReplacement(tab, state); err != nil {
+		newCtrl.Close()
+		return err
+	}
 
 	var carried []provider.Message
 	prevPath := ""
@@ -3257,19 +3464,24 @@ func (a *App) SetConversationModeForTab(tabID string, mode string) (retErr error
 		}
 		return nil
 	}
-	tab.Ctrl = newCtrl
+	if err := state.validateLocked(tab); err != nil {
+		a.mu.Unlock()
+		newCtrl.Close()
+		return err
+	}
+	built.installLocked(tab)
 	tab.promptMode = mode
 	tab.enhancedMode = false
 	tab.Label = newCtrl.Label()
 	tab.StartupErr = ""
 	tab.Ready = true
 	a.rememberConversationPrefsLocked(tab)
+	tab.persistInstalledPathLocked(path)
 	a.saveTabsLocked()
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()
 	}
-	a.persistTabSessionPath(tab, path)
 	success = true
 	emitPhase(RuntimeSwitchCompleted, 100, mode, "")
 	return nil
@@ -3284,17 +3496,6 @@ func conversationMemoryProfile(mode string) string {
 
 func usesAssistantMemory(mode string) bool {
 	return mode == promptModeAssistant || mode == promptModeOrca
-}
-
-func assistantStoreDirForMode(mode string) string {
-	if mode != promptModeAssistant && mode != promptModeOrca {
-		return ""
-	}
-	store, err := memory.EnsureCanonicalAssistantStore(config.MemoryUserDir())
-	if err != nil {
-		return ""
-	}
-	return store.Dir
 }
 
 func resumeWithControllerSystem(ctrl *control.Controller, carried []provider.Message, path string, previous ...*control.Controller) {
@@ -3507,26 +3708,19 @@ func (a *App) Capabilities() CapabilitiesView {
 	out := CapabilitiesView{Servers: []ServerView{}, Skills: []SkillView{}, SkillRoots: []SkillRootView{}}
 	a.mu.RLock()
 	tab := a.activeTabLocked()
-	a.mu.RUnlock()
-	if tab == nil {
+	if tab == nil || tab.Ctrl == nil {
+		a.mu.RUnlock()
 		return out
 	}
-	ctrl := tab.Ctrl
-	disabled := make(map[string]ServerView, len(tab.disabledMCP))
-	for name, s := range tab.disabledMCP {
-		disabled[name] = s
-	}
+	ctrl, root := tab.Ctrl, tab.WorkspaceRoot
+	disabled := cloneServerViewMap(tab.disabledMCP)
 	order := append([]string(nil), tab.mcpOrder...)
-	if ctrl == nil {
-		return out
-	}
+	a.mu.RUnlock()
 	seen := map[string]bool{}
-	connected := map[string]bool{}
-	retainedDisabled := map[string]ServerView{}
 	var loadedCfg *config.Config
 	configured := map[string]config.PluginEntry{}
 	var configuredEntries []config.PluginEntry
-	if cfg, err := config.LoadForRoot(tab.WorkspaceRoot); err == nil {
+	if cfg, err := config.LoadForRoot(root); err == nil {
 		loadedCfg = cfg
 		configuredEntries = append(configuredEntries, cfg.Plugins...)
 		for _, p := range configuredEntries {
@@ -3535,8 +3729,10 @@ func (a *App) Capabilities() CapabilitiesView {
 	}
 	if h := ctrl.Host(); h != nil {
 		for _, s := range h.Servers() {
+			if _, off := disabled[s.Name]; off {
+				continue
+			}
 			seen[s.Name] = true
-			connected[s.Name] = true
 			view := ServerView{
 				Name: s.Name, Transport: s.Transport, Status: "connected",
 				BuiltIn: s.Name == "codegraph",
@@ -3551,6 +3747,9 @@ func (a *App) Capabilities() CapabilitiesView {
 			out.Servers = append(out.Servers, view)
 		}
 		for _, f := range h.Failures() {
+			if _, off := disabled[f.Name]; off {
+				continue
+			}
 			seen[f.Name] = true
 			view := ServerView{
 				Name: f.Name, Transport: f.Transport, Status: "failed", BuiltIn: f.Name == "codegraph", Error: f.Error,
@@ -3575,9 +3774,7 @@ func (a *App) Capabilities() CapabilitiesView {
 				s = withPluginConfig(s, p)
 				s.Error = ""
 				out.Servers = append(out.Servers, s)
-				retainedDisabled[p.Name] = s
 				seen[p.Name] = true
-				delete(disabled, p.Name)
 				continue
 			}
 			status := "disabled"
@@ -3604,8 +3801,6 @@ func (a *App) Capabilities() CapabilitiesView {
 				s = withCodegraphConfig(s, loadedCfg.Codegraph)
 				s.Error = ""
 				out.Servers = append(out.Servers, s)
-				retainedDisabled["codegraph"] = s
-				delete(disabled, "codegraph")
 			} else {
 				out.Servers = append(out.Servers, withCodegraphConfig(ServerView{Name: "codegraph", Status: status}, loadedCfg.Codegraph))
 			}
@@ -3614,12 +3809,12 @@ func (a *App) Capabilities() CapabilitiesView {
 	}
 	out.Servers = orderServerViews(out.Servers, order)
 
+	// A refresh can race a toggle or see an incomplete configuration.
+	// Only explicit user actions change the session's disabled set.
 	a.mu.Lock()
-	for name := range connected {
-		delete(retainedDisabled, name)
+	if tab.Ctrl == ctrl {
+		tab.mcpOrder = mergeServerOrder(tab.mcpOrder, out.Servers)
 	}
-	tab.disabledMCP = retainedDisabled
-	tab.mcpOrder = mergeServerOrder(tab.mcpOrder, out.Servers)
 	a.mu.Unlock()
 
 	for _, s := range ctrl.AllSkills() {
@@ -4008,22 +4203,7 @@ func (a *App) RemoveMCPServer(name string) error {
 // a fresh handshake and tool re-registration), then reconnects.  Failures are
 // recorded on the Host so the UI can render them.
 func (a *App) ReconnectMCPServer(name string) error {
-	tab := a.activeTab()
-	if tab == nil || tab.Ctrl == nil {
-		return fmt.Errorf("no active session")
-	}
-	if mcpConnected(tab.Ctrl, name) {
-		tab.Ctrl.DisconnectMCPServer(name)
-	}
-	_, err := a.connectConfiguredMCPServerForTab(tab, name)
-	if err != nil {
-		recordMCPFailure(tab.Ctrl, config.PluginEntry{Name: name}, err)
-		return err
-	}
-	a.mu.Lock()
-	delete(tab.disabledMCP, name)
-	a.mu.Unlock()
-	return nil
+	return a.connectSessionMCP(name, true)
 }
 
 // ClearMCPServerAuthentication removes local auth-like config for one MCP and
@@ -4047,56 +4227,125 @@ func (a *App) ClearMCPServerAuthentication(name string) error {
 	return nil
 }
 
+// Serialize toggles with controller replacement on the original tab. Never
+// hold the app lock while waiting for a build or talking to a server.
+func (a *App) lockMCPTab() (*WorkspaceTab, error) {
+	tab := a.activeTab()
+	if tab == nil {
+		return nil, fmt.Errorf("no active session")
+	}
+	tab.runtimeMu.Lock()
+	a.mu.RLock()
+	live := a.tabs[tab.ID] == tab && !tab.closing && tab.Ctrl != nil
+	a.mu.RUnlock()
+	if !live {
+		tab.runtimeMu.Unlock()
+		return nil, fmt.Errorf("no active session")
+	}
+	return tab, nil
+}
+
 // SetMCPServerEnabled is the connector toggle: on reconnects a configured server
 // for this session, off disconnects it (config untouched either way — like Claude
 // Code's per-conversation enable/disable, it resets on the next session start).
 func (a *App) SetMCPServerEnabled(name string, enabled bool) error {
-	tab := a.activeTab()
-	if tab == nil || tab.Ctrl == nil {
-		return fmt.Errorf("no active session")
+	if enabled && name != "codegraph" {
+		return a.connectSessionMCP(name, false)
 	}
-	if name == "codegraph" {
-		return a.setCodegraphEnabled(enabled)
-	}
-	if enabled {
-		_, err := a.connectConfiguredMCPServerForTab(tab, name)
-		if err == nil {
-			a.mu.Lock()
-			delete(tab.disabledMCP, name)
-			a.mu.Unlock()
-		}
+	tab, err := a.lockMCPTab()
+	if err != nil {
 		return err
 	}
-	if s, ok := findMCPServerView(tab.Ctrl, name); ok {
-		s.Status = "disabled"
-		s.Error = ""
-		a.mu.Lock()
-		if tab.disabledMCP == nil {
-			tab.disabledMCP = map[string]ServerView{}
-		}
-		tab.disabledMCP[name] = s
-		tab.mcpOrder = mergeServerOrder(tab.mcpOrder, []ServerView{s})
-		a.mu.Unlock()
+	defer tab.runtimeMu.Unlock()
+	if name == "codegraph" {
+		return a.setCodegraphEnabled(tab, enabled)
 	}
+	// Lazy and initializing servers have no live or failed host row yet.
+	s, found := findMCPServerView(tab.Ctrl, name)
+	a.mu.Lock()
+	key := mcpConnectKey{tab.Ctrl, name}
+	if a.mcpConnecting[key] {
+		a.mcpConnecting[key] = false
+	}
+	if !found {
+		s = tab.disabledMCP[name]
+	}
+	s.Name, s.Status, s.Error = name, "disabled", ""
+	if tab.disabledMCP == nil {
+		tab.disabledMCP = map[string]ServerView{}
+	}
+	tab.disabledMCP[name] = s
+	tab.mcpOrder = mergeServerOrder(tab.mcpOrder, []ServerView{s})
+	a.mu.Unlock()
 	tab.Ctrl.DisconnectMCPServer(name)
 	return nil
 }
 
-func (a *App) connectConfiguredMCPServerForTab(tab *WorkspaceTab, name string) (int, error) {
-	if tab == nil || tab.Ctrl == nil {
-		return 0, fmt.Errorf("no active session")
+type mcpConnectKey struct {
+	ctrl *control.Controller
+	name string
+}
+
+// Keep the opt-out until the handshake succeeds on the original controller.
+// A slow connection must not hold runtimeMu or block a model change.
+func (a *App) connectSessionMCP(name string, reconnect bool) error {
+	tab, err := a.lockMCPTab()
+	if err != nil {
+		return err
 	}
-	cfg, err := config.LoadForRoot(tab.WorkspaceRoot)
+	ctrl, root := tab.Ctrl, tab.WorkspaceRoot
+	key := mcpConnectKey{ctrl, name}
+	a.mu.Lock()
+	if _, pending := a.mcpConnecting[key]; pending {
+		a.mu.Unlock()
+		tab.runtimeMu.Unlock()
+		return fmt.Errorf("MCP server %q is already connecting", name)
+	}
+	if a.mcpConnecting == nil {
+		a.mcpConnecting = make(map[mcpConnectKey]bool)
+	}
+	a.mcpConnecting[key] = true
+	a.mu.Unlock()
+	if reconnect && mcpConnected(ctrl, name) {
+		ctrl.DisconnectMCPServer(name)
+	}
+	tab.runtimeMu.Unlock()
+
+	_, err = connectConfiguredMCPServer(ctrl, root, name)
+
+	tab.runtimeMu.Lock()
+	defer tab.runtimeMu.Unlock()
+	a.mu.Lock()
+	current := a.mcpConnecting[key] && a.tabs[tab.ID] == tab && !tab.closing && tab.Ctrl == ctrl
+	delete(a.mcpConnecting, key)
+	if current && err == nil {
+		delete(tab.disabledMCP, name)
+	}
+	a.mu.Unlock()
+	if !current {
+		if err == nil {
+			ctrl.DisconnectMCPServer(name)
+		}
+		return context.Canceled
+	}
+	if reconnect && err != nil {
+		recordMCPFailure(ctrl, config.PluginEntry{Name: name}, err)
+	}
+	return err
+}
+
+func connectConfiguredMCPServer(ctrl *control.Controller, root, name string) (int, error) {
+	cfg, err := config.LoadForRoot(root)
 	if err != nil {
 		return 0, err
 	}
 	for _, p := range cfg.Plugins {
 		if p.Name == name {
-			return tab.Ctrl.ConnectMCPServer(p)
+			return ctrl.ConnectMCPServer(p)
 		}
 	}
 	if name == "codegraph" {
-		return tab.Ctrl.ConnectCodegraphMCPServer(cfg)
+		return ctrl.ConnectCodegraphMCPServer(cfg)
 	}
 	return 0, fmt.Errorf("no configured MCP server named %q", name)
 }
@@ -4137,14 +4386,10 @@ func (a *App) SetMCPServerTier(name, tier string) error {
 	return nil
 }
 
-func (a *App) setCodegraphEnabled(enabled bool) error {
+func (a *App) setCodegraphEnabled(tab *WorkspaceTab, enabled bool) error {
 	cfg, path, err := a.loadDesktopUserConfigForEdit()
 	if err != nil {
 		return err
-	}
-	tab := a.activeTab()
-	if tab == nil || tab.Ctrl == nil {
-		return fmt.Errorf("no active session")
 	}
 	cfg.Codegraph.Enabled = enabled
 	if err := cfg.SaveTo(path); err != nil {
@@ -4657,31 +4902,33 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	if alreadyCurrent && !reconfiguring {
 		return nil
 	}
-	if tab.Ctrl != nil && tab.Ctrl.Running() {
-		return fmt.Errorf("finish or cancel the current turn before changing model")
-	}
 	if tab.Scope == scopeAutomation {
+		a.mu.RLock()
+		_, err := tab.replacementStateLocked(0)
+		a.mu.RUnlock()
+		if err != nil {
+			return err
+		}
 		return a.SetAutomationModel(name)
 	}
-	generation := a.beginTabRuntimeReconfigure(tab)
+	state, generation, err := a.beginTabReplacement(tab)
+	if err != nil {
+		return err
+	}
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
-	if onlyEmpty && !unusedAccountTab(tab.Ctrl) {
-		a.finishTabRuntimeReconfigure(tab, generation, true)
-		return nil
-	}
+	success := false
+	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
-	if name == tab.model {
-		a.finishTabRuntimeReconfigure(tab, generation, true)
+	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || name == tab.model {
+		success = true
 		return nil
 	}
-	if tab.Ctrl != nil && tab.Ctrl.Running() {
-		return fmt.Errorf("finish or cancel the current turn before changing model")
+	if err := a.validateTabReplacement(tab, state); err != nil {
+		return err
 	}
-	success := false
-	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
 	cfg, err := config.LoadForRoot(tab.WorkspaceRoot)
 	if err != nil {
 		return err
@@ -4710,27 +4957,14 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		carried = oldCtrl.History()
 	}
 
-	newCtrl, err := a.buildController(a.bootContext(), boot.Options{
-		Model:                   name,
-		RequireKey:              false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           tab.WorkspaceRoot,
-		SessionDir:              tabSessionDir(tab),
-		EffortOverride:          cloneStringPtr(effortOverride),
-		RuntimeProfile:          currentTabPromptMode(tab),
-		MemoryProfile:           conversationMemoryProfile(currentTabPromptMode(tab)),
-		AssistantMemoryStoreDir: assistantStoreDirForMode(currentTabPromptMode(tab)),
-	}, tab.ID)
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          name,
+		EffortOverride: cloneStringPtr(effortOverride),
+	})
 	if err != nil {
 		return err
 	}
-	a.bindControllerDisplayRecorder(newCtrl)
-	newCtrl.EnableInteractiveApproval()
-	applyTabModeToController(newCtrl, tab.mode)
-	applyTabToolApprovalModeToController(newCtrl, tab.toolApprovalMode)
-	newCtrl.SetAskWorkflow(tab.askWorkflow)
-	newCtrl.SetStepThinking(tab.stepThinking)
-	newCtrl.SetGoal(tab.goal)
+	newCtrl := built.ctrl
 
 	path := agent.ContinueSessionPath(prevPath, newCtrl.SessionDir(), newCtrl.Label())
 	resumeWithControllerSystem(newCtrl, carried, path, oldCtrl)
@@ -4744,17 +4978,22 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		}
 		return nil
 	}
-	tab.Ctrl = newCtrl
+	if err := state.validateLocked(tab); err != nil {
+		a.mu.Unlock()
+		newCtrl.Close()
+		return err
+	}
+	built.installLocked(tab)
 	tab.model = name
 	tab.effort = cloneStringPtr(effortOverride)
 	tab.Label = newCtrl.Label()
 	a.rememberConversationPrefsLocked(tab)
+	tab.persistInstalledPathLocked(path)
 	a.saveTabsLocked()
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()
 	}
-	a.persistTabSessionPath(tab, path)
 	success = true
 	return nil
 }
@@ -4817,11 +5056,10 @@ func (a *App) SetEffortForTab(tabID, level string) error {
 		}
 		return fmt.Errorf("tab %q not found", tabID)
 	}
-	ctrl := tab.Ctrl
-	if ctrl != nil && ctrl.Running() {
-		return fmt.Errorf("finish or cancel the current turn before changing effort")
+	state, generation, err := a.beginTabReplacement(tab)
+	if err != nil {
+		return err
 	}
-	generation := a.beginTabRuntimeReconfigure(tab)
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
 	success := false
@@ -4829,10 +5067,10 @@ func (a *App) SetEffortForTab(tabID, level string) error {
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return fmt.Errorf("conversation settings changed while saving effort; try again")
 	}
-	if tab.Ctrl != nil && tab.Ctrl.Running() {
-		return fmt.Errorf("finish or cancel the current turn before changing effort")
+	if err := a.validateTabReplacement(tab, state); err != nil {
+		return err
 	}
-	entry, err := a.currentProviderEntryForTab(tabID)
+	entry, err := a.currentProviderEntryForTab(tab.ID)
 	if err != nil {
 		return err
 	}
@@ -4848,27 +5086,14 @@ func (a *App) SetEffortForTab(tabID, level string) error {
 		_ = oldCtrl.Snapshot()
 		carried = oldCtrl.History()
 	}
-	newCtrl, err := a.buildController(a.bootContext(), boot.Options{
-		Model:                   tab.model,
-		RequireKey:              false,
-		Sink:                    tab.sink,
-		WorkspaceRoot:           tab.WorkspaceRoot,
-		SessionDir:              tabSessionDir(tab),
-		EffortOverride:          &effort,
-		RuntimeProfile:          currentTabPromptMode(tab),
-		MemoryProfile:           conversationMemoryProfile(currentTabPromptMode(tab)),
-		AssistantMemoryStoreDir: assistantStoreDirForMode(currentTabPromptMode(tab)),
-	}, tab.ID)
+	built, err := a.prepareTabController(tab, boot.Options{
+		Model:          tab.model,
+		EffortOverride: &effort,
+	})
 	if err != nil {
 		return err
 	}
-	a.bindControllerDisplayRecorder(newCtrl)
-	newCtrl.EnableInteractiveApproval()
-	applyTabModeToController(newCtrl, tab.mode)
-	applyTabToolApprovalModeToController(newCtrl, tab.toolApprovalMode)
-	newCtrl.SetAskWorkflow(tab.askWorkflow)
-	newCtrl.SetStepThinking(tab.stepThinking)
-	newCtrl.SetGoal(tab.goal)
+	newCtrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, newCtrl.SessionDir(), newCtrl.Label())
 	resumeWithControllerSystem(newCtrl, carried, path, oldCtrl)
 	a.mu.Lock()
@@ -4880,6 +5105,11 @@ func (a *App) SetEffortForTab(tabID, level string) error {
 			return fmt.Errorf("conversation closed while changing effort")
 		}
 		return fmt.Errorf("conversation settings changed while saving effort; try again")
+	}
+	if err := state.validateLocked(tab); err != nil {
+		a.mu.Unlock()
+		newCtrl.Close()
+		return err
 	}
 	oldEffort, oldLabel, oldStartupErr, oldReady, oldPrefs := tab.effort, tab.Label, tab.StartupErr, tab.Ready, a.recentPrefs
 	tab.Ctrl = newCtrl
@@ -4894,11 +5124,12 @@ func (a *App) SetEffortForTab(tabID, level string) error {
 		newCtrl.Close()
 		return fmt.Errorf("save conversation effort: %w", err)
 	}
+	built.installLocked(tab)
+	tab.persistInstalledPathLocked(path)
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()
 	}
-	a.persistTabSessionPath(tab, path)
 	success = true
 	return nil
 }
@@ -5266,22 +5497,14 @@ func (a *App) ReadFile(rel string) FilePreview {
 	return out
 }
 
-// OpenWorkspacePath opens a file or folder from the workspace in the OS default app.
-func (a *App) OpenWorkspacePath(rel string) error {
-	path, ok, err := a.workspacePath(rel)
-	if err != nil || !ok {
-		return os.ErrInvalid
-	}
-	return openWorkspacePath(path)
+// OpenWorkspacePath opens ordinary documents and only locates other safe entries.
+func (a *App) OpenWorkspacePath(tabID, rel string) error {
+	return dispatchWorkspaceDelivery(rel, a.deliveryForTab(tabID), openWorkspacePath, revealWorkspaceDelivery)
 }
 
 // RevealWorkspacePath shows a workspace file in the native file manager.
-func (a *App) RevealWorkspacePath(rel string) error {
-	path, ok, err := a.workspacePath(rel)
-	if err != nil || !ok {
-		return os.ErrInvalid
-	}
-	return revealPath(path)
+func (a *App) RevealWorkspacePath(tabID, rel string) error {
+	return dispatchWorkspaceDelivery(rel, a.deliveryForTab(tabID), nil, revealWorkspaceDelivery)
 }
 
 // RevealPath shows an arbitrary absolute path in the native file manager.
@@ -5296,8 +5519,7 @@ func (a *App) RevealPath(path string) error {
 	return revealPath(path)
 }
 
-// OpenPath opens an arbitrary file with its default application. It is the
-// left-click action for a file path shown in a conversation.
+// OpenPath is for explicit native file actions, not links in generated text.
 func (a *App) OpenPath(path string) error {
 	path = strings.TrimSpace(path)
 	if path == "" {

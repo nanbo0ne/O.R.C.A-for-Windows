@@ -2145,6 +2145,9 @@ a[href] {
 }
 .banner--error {
   background: var(--del-bg);
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow-y: auto;
   color: var(--err);
   border-bottom: 1px solid var(--border-soft);
 }
@@ -4457,14 +4460,23 @@ a[href] {
 .composer__input::placeholder {
   color: var(--fg-faint);
 }
+.composer:has(.composer__prompt) {
+  flex-wrap: wrap;
+}
+.composer:has(.composer__prompt) .composer__input {
+  min-width: 0;
+}
 .composer__prompt {
-  align-self: flex-end;
-  flex: 0 0 auto;
-  margin-bottom: 6px;
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: 4.5em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   color: var(--accent);
   font-size: 12px;
+  line-height: 1.5;
   font-weight: 650;
-  white-space: nowrap;
+  white-space: normal;
 }
 .composer__btn {
   display: inline-flex;
@@ -6330,6 +6342,38 @@ a[href] {
   gap: 8px;
   margin-top: 8px;
   flex-wrap: wrap;
+}
+.prompt-shelf__summary:has(#tool-approval-title) {
+  flex-grow: 1;
+  min-width: 0;
+}
+.prompt-shelf__copy:has(#tool-approval-title) .prompt-shelf__meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.approval-target {
+  margin: 0;
+}
+.approval-target > div {
+  display: grid;
+  grid-template-columns: minmax(70px, 22%) minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+.approval-target dt, .approval-raw summary {
+  color: var(--fg-dim);
+}
+.approval-target dd {
+  margin: 0;
+  font-family: var(--mono);
+  white-space: pre-wrap;
+}
+.approval-raw summary {
+  cursor: pointer;
+  font-size: 12px;
+  margin: 4px 0;
 }
 .approval-subject {
   margin: 0;

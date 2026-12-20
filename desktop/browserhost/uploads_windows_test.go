@@ -90,7 +90,7 @@ func TestNativeUploadInterception(t *testing.T) {
 		_ = h.call(cleanup, func() error { win.DestroyWindow(win.HWND(h.parent)); return nil })
 		h.Shutdown()
 	}()
-	profile := t.TempDir()
+	profile := nativeTestProfile(t)
 	if err := h.Create(ctx, profile, "upload", server.URL+"/"); err != nil {
 		t.Fatal(err)
 	}

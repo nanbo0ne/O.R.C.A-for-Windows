@@ -401,30 +401,39 @@ model = "x"
 	if err := ctrl.Run(context.Background(), "first review"); err != nil {
 		t.Fatalf("first Run: %v", err)
 	}
-	ref := subagentRefFromHistory(t, ctrl.History())
+	ref := subagentRefFromHistory(t, ctrl.History(), "Subagent reference: ")
 	prov.setContinueRef(ref)
 
 	if err := ctrl.Run(context.Background(), "continue review"); err != nil {
 		t.Fatalf("second Run: %v", err)
 	}
 	store := agent.NewSubagentStore(filepath.Join(config.SessionDir(), "subagents"))
-	meta, err := store.LoadMeta(ref)
-	if err != nil {
-		t.Fatalf("LoadMeta: %v", err)
+	failed := subagentRefFromHistory(t, ctrl.History(), "Subagent reference (failed): ")
+	if failed == ref {
+		t.Fatal("failed continuation replaced its successful checkpoint")
 	}
-	if meta.Status != agent.SubagentFailed {
-		t.Fatalf("status = %q, want failed", meta.Status)
+	check := func(id, call string, status agent.SubagentStatus) []provider.Message {
+		t.Helper()
+		meta, err := store.LoadMeta(id)
+		if err != nil {
+			t.Fatalf("LoadMeta: %v", err)
+		}
+		if meta.Status != status || meta.ParentSession != agent.BranchID(sessionPath) || meta.ParentToolCallID != call {
+			t.Fatalf("unexpected status or attribution for %s: %+v", call, meta)
+		}
+		sess, err := agent.LoadSession(filepath.Join(config.SessionDir(), "subagents", id+".jsonl"))
+		if err != nil {
+			t.Fatalf("LoadSession: %v", err)
+		}
+		return sess.Snapshot()
 	}
-	if meta.ParentSession != agent.BranchID(sessionPath) {
-		t.Fatalf("parent session = %q, want %q", meta.ParentSession, agent.BranchID(sessionPath))
+	saved := check(ref, "review-1", agent.SubagentCompleted)
+	if len(saved) != 3 || saved[1].Content != "first skill task" || saved[2].Content != "first skill answer" {
+		t.Fatalf("unexpected last successful checkpoint: %+v", saved)
 	}
-	sess, err := agent.LoadSession(filepath.Join(config.SessionDir(), "subagents", ref+".jsonl"))
-	if err != nil {
-		t.Fatalf("LoadSession: %v", err)
-	}
-	msgs := sess.Snapshot()
-	if len(msgs) != 4 || msgs[1].Content != "first skill task" || msgs[2].Content != "first skill answer" || msgs[3].Content != "second skill task" {
-		t.Fatalf("failed skill transcript = %+v, want first task/answer plus second task", msgs)
+	attempt := check(failed, "review-2", agent.SubagentFailed)
+	if len(attempt) != 4 || attempt[1].Content != saved[1].Content || attempt[2].Content != saved[2].Content || attempt[3].Content != "second skill task" {
+		t.Fatalf("failed skill transcript = %+v, want first task/answer plus second task", attempt)
 	}
 }
 
@@ -514,19 +523,19 @@ func (p *bootSubagentTestProvider) Stream(context.Context, provider.Request) (<-
 	return ch, nil
 }
 
-func subagentRefFromHistory(t *testing.T, msgs []provider.Message) string {
+func subagentRefFromHistory(t *testing.T, msgs []provider.Message, prefix string) string {
 	t.Helper()
 	for _, msg := range msgs {
 		if msg.Role != provider.RoleTool {
 			continue
 		}
 		for _, line := range strings.Split(msg.Content, "\n") {
-			if strings.HasPrefix(line, "Subagent reference: ") {
-				return strings.TrimSpace(strings.TrimPrefix(line, "Subagent reference: "))
+			if strings.HasPrefix(line, prefix) {
+				return strings.TrimSpace(strings.TrimPrefix(line, prefix))
 			}
 		}
 	}
-	t.Fatalf("no subagent reference in history: %+v", msgs)
+	t.Fatalf("no %q in history: %+v", prefix, msgs)
 	return ""
 }
 

@@ -99,7 +99,7 @@ func TestBrowserParentTurnBudgetCumulative(t *testing.T) {
 	if b.actions != 30 {
 		t.Fatal(b.actions)
 	}
-	if _, err := s.run(ctx, "owner", "third", browserInput(), p, "fake/model"); !errors.Is(err, errBrowserStopped) {
+	if _, err := s.run(ctx, "owner", "third", browserInput(), p, "fake/model"); !errors.Is(err, errBrowserStopped) || !strings.Contains(err.Error(), "action limit") {
 		t.Fatal(err)
 	}
 	turn, _ := agent.ParentTurn(ctx)
@@ -117,7 +117,7 @@ func TestBrowserNoToolActionReplay(t *testing.T) {
 	p := browserCompleter(func(provider.Request) <-chan provider.Chunk {
 		return browserCall("same-id", "browser_action", `{"kind":"wait"}`)
 	})
-	if _, err := s.run(ctx, "owner", "outer", browserInput(), p, "fake/model"); !errors.Is(err, errBrowserStopped) {
+	if _, err := s.run(ctx, "owner", "outer", browserInput(), p, "fake/model"); !errors.Is(err, errBrowserStopped) || !strings.Contains(err.Error(), "repeated or omitted a tool-call identity") {
 		t.Fatal(err)
 	}
 	if b.actions != 1 {
@@ -176,7 +176,9 @@ func TestBrowserApprovalExcludesWaitFromParentAndChildClock(t *testing.T) {
 		}
 	}
 	done := make(chan error, 1)
-	go func() { done <- s.consent(task, "https://example.test", "Synthetic clock consent") }()
+	go func() {
+		done <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Synthetic clock consent"})
+	}()
 	approval := <-ready
 	if paused.Load() != 1 {
 		t.Fatal("parent model clock was not paused")
@@ -190,7 +192,7 @@ func TestBrowserApprovalExcludesWaitFromParentAndChildClock(t *testing.T) {
 	if task.ctx.Err() != nil {
 		t.Fatal("approval consumed browser execution time")
 	}
-	if err := s.consent(task, "https://example.test", "Concurrent approval"); !errors.Is(err, errBrowserBusy) {
+	if err := s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Concurrent approval"}); !errors.Is(err, errBrowserBusy) {
 		t.Fatalf("overwrote pending approval: %v", err)
 	}
 	s.approve("owner", BrowserCommand{ApprovalID: approval, Allow: true})
@@ -237,7 +239,9 @@ func TestBrowserApprovalDoesNotSuppressCancellationOrParentDeadline(t *testing.T
 				}
 			}
 			done := make(chan error, 1)
-			go func() { done <- s.consent(task, "https://example.test", "Synthetic wait") }()
+			go func() {
+				done <- s.consent(task, BrowserApproval{Origin: "https://example.test", Reason: "Synthetic wait"})
+			}()
 			approval := <-ready
 			switch mode {
 			case "cancel":
@@ -278,7 +282,7 @@ func TestBrowserCancellationKeepsLeaseUntilInputReturns(t *testing.T) {
 	})
 	go func() { _, err := s.run(ctx, "owner", "outer", browserInput(), p, "fake/model"); finished <- err }()
 	<-entered
-	s.command(ctx, "owner", BrowserCommand{Op: "cancelTask"})
+	s.command(ctx, "owner", BrowserCommand{Op: "cancelTask", TaskID: s.state("owner").TaskID})
 	if !s.state("owner").Busy {
 		t.Fatal("lease released while input outstanding")
 	}
@@ -345,13 +349,65 @@ func TestBrowserStaleObservationStopsBeforeInput(t *testing.T) {
 		s.onEvent(browserhost.Event{TabID: id, Kind: "loaded", URL: "https://example.test/changed"})
 		return browserCall(fmt.Sprintf("stale-%d", replans), "browser_action", `{"kind":"wait"}`)
 	})
-	if _, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "fake/model"); !errors.Is(err, browserhost.ErrStaleObservation) {
+	if _, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "fake/model"); !errors.Is(err, browserhost.ErrStaleObservation) || !errors.Is(err, errBrowserStopped) || !strings.HasPrefix(err.Error(), browserhost.ErrStaleObservation.Error()) || strings.Contains(err.Error(), "parent turn stopped") {
 		t.Fatal(err)
 	}
 	if b.actions != 0 {
 		t.Fatal("stale input executed")
 	}
+	if v := s.state("owner"); v.TaskState != "failed" || v.Error != "" || v.StaleTabID != id || v.ActiveTabID != id {
+		t.Fatalf("stale task should leave the tab visible: %+v", v)
+	}
 }
+
+func TestBrowserSlowNavigationRenewsOnlyObservation(t *testing.T) {
+	for _, neverReady := range []bool{false, true} {
+		s, b, _ := browserFixture(t)
+		task, end, err := s.beginTask(computerParentTestContext(t), "owner", "outer", browserInput().TabID, "fake/model", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.observe = func(o *browserhost.Observation) {
+			if neverReady || b.observations == 1 {
+				o.DocumentID = ""
+			}
+		}
+		o, err := s.observeWithin(task, 0)
+		end(err)
+		if neverReady && !errors.Is(err, browserhost.ErrStaleObservation) || !neverReady && (err != nil || o.DocumentID == "") {
+			t.Fatalf("neverReady=%v: observation error %v", neverReady, err)
+		}
+		if b.observations != 2 || b.actions != 0 || task.budget.staleReplans != 1 {
+			t.Fatal("expected exactly one read-only renewal")
+		}
+	}
+}
+func TestBrowserCompletionRenewsChangedEvidenceWithoutAnotherAction(t *testing.T) {
+	s, b, id := browserFixture(t)
+	autoBrowserConsent(s)
+	decisions, verdicts := 0, 0
+	p := browserCompleter(func(provider.Request) <-chan provider.Chunk {
+		decisions++
+		return browserCall("done", "browser_complete", `{"summary":"done"}`)
+	})
+	original := p.stream
+	p.stream = func(ctx context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+		if len(r.Tools) == 0 {
+			verdicts++
+			if verdicts == 1 {
+				s.onEvent(browserhost.Event{TabID: id, Kind: "loaded", URL: "https://example.test/page"})
+			}
+		}
+		return original(ctx, r)
+	}
+	if _, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "fake/model"); err != nil {
+		t.Fatal(err)
+	}
+	if decisions != 1 || verdicts != 2 || b.observations != 3 || b.actions != 0 {
+		t.Fatalf("decisions=%d verdicts=%d observations=%d actions=%d", decisions, verdicts, b.observations, b.actions)
+	}
+}
+
 func TestBrowserCompletionInvalidatedDuringVerification(t *testing.T) {
 	s, _, id := browserFixture(t)
 	autoBrowserConsent(s)

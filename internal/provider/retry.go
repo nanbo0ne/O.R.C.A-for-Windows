@@ -172,8 +172,15 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, provName, keyEn
 	var lastErr error
 	var retryAfter time.Duration
 	limit := MaxRetries
-	if RequestReplayDisabled(ctx) {
+	noReplay := RequestReplayDisabled(ctx)
+	if noReplay {
 		limit = 0
+		// Client.Do can follow redirects (including a second POST on 307/308)
+		// inside one attempt. Keep the policy local to this request, including
+		// for hosts that supplied their own shared client.
+		once := *httpClient
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &once
 	}
 
 	for attempt := 0; attempt <= limit; attempt++ {
@@ -194,6 +201,10 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, provName, keyEn
 		if err != nil {
 			return nil, fmt.Errorf("%s: build request: %w", provName, err)
 		}
+		if noReplay {
+			req = req.WithContext(req.Context())
+			req.GetBody = nil // also deny transport-level rewinds of a consumed body
+		}
 		applyHTTPReceiptHeaders(req)
 		observed := monitor.ObserveHTTP(ctx, req)
 		resp, err := httpClient.Do(req)
@@ -212,6 +223,10 @@ func SendWithRetry(ctx context.Context, httpClient *http.Client, provName, keyEn
 		}
 		if resp.StatusCode == http.StatusOK {
 			return resp, nil
+		}
+		if noReplay && status >= 300 && status < 400 {
+			resp.Body.Close()
+			return nil, NoRequestReplay(&APIError{Provider: provName, Status: status, Body: "redirect blocked for a non-replayable request"})
 		}
 
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

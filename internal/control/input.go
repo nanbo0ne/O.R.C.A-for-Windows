@@ -22,7 +22,7 @@ func escapeReservedHostTags(text string) string {
 // PlanModeMarker is prepended to every user turn while plan mode is on. It rides
 // in the user message (not the system prompt or tools), so the cache-stable
 // prompt prefix is left untouched and the toggle costs nothing in cache hits.
-const PlanModeMarker = "[Plan 模式：只读。请先探索代码库（可用 read_file、ls、grep、glob、web_fetch、task；写入工具会被宿主拒绝），然后以回复形式给出分层计划并停止；不要写文件、编辑文件或运行有副作用的 bash。计划必须是两层 markdown 列表：每个阶段使用顶层编号列表项（一个连贯里程碑，例如 \"1. 添加配置加载器\"），每个阶段下方用缩进 bullet 写出具体、可验证的子步骤（例如 \"   - 将 TOML 解析进 Config\"）。阶段必须使用普通编号列表项，不要写成 markdown 标题（##、###），这样两层都能被解析。阶段数量保持少量（约 2-6 个）。任何修改发生前都会请求用户批准。]"
+const PlanModeMarker = "[Plan 模式：只读。请先用已启用的只读工具探索代码库（例如 read_file、ls、grep、glob、web_fetch；写入工具会被宿主拒绝），然后以回复形式给出分层计划并停止；不要写文件、编辑文件或运行命令。计划必须是两层 markdown 列表：每个阶段使用顶层编号列表项（一个连贯里程碑，例如 \"1. 添加配置加载器\"），每个阶段下方用缩进 bullet 写出具体、可验证的子步骤（例如 \"   - 将 TOML 解析进 Config\"）。阶段必须使用普通编号列表项，不要写成 markdown 标题（##、###），这样两层都能被解析。阶段数量保持少量（约 2-6 个）。任何修改发生前都会请求用户批准。]"
 
 const (
 	activeGoalOpen  = "<active-goal>"

@@ -165,10 +165,18 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
     }
   };
 
-  // Close on Esc
+  // A portal or a nested dialog gets first refusal, including during its exit.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector("[data-anchored-popover='active']")) requestClose();
+      if (e.key !== "Escape" || e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 ||
+        e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const dialog = dialogRef.current;
+      const owner = e.target instanceof Element ? e.target.closest("[aria-modal='true'], dialog[open]") : null;
+      if (!dialog || dialog.closest("[inert]") || (owner && owner !== dialog) ||
+        document.querySelector("[data-anchored-popover='active']")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      requestClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);

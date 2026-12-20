@@ -3,10 +3,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/jobs"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/permission"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
@@ -413,7 +417,7 @@ func TestTaskToolPersistsAndContinuesTranscript(t *testing.T) {
 	}
 }
 
-func TestTaskToolFailedForegroundContinuationPersistsAndRejectsReuse(t *testing.T) {
+func TestTaskToolFailedContinuationPreservesCheckpoint(t *testing.T) {
 	sub := &mockProvider{name: "sub", streams: [][]provider.Chunk{
 		{
 			{Type: provider.ChunkText, Text: "first answer"},
@@ -423,7 +427,8 @@ func TestTaskToolFailedForegroundContinuationPersistsAndRejectsReuse(t *testing.
 			{Type: provider.ChunkError, Err: errors.New("provider failed")},
 		},
 	}}
-	store := NewSubagentStore(t.TempDir())
+	dir := t.TempDir()
+	store := NewSubagentStore(filepath.Join(dir, "subagents"))
 	reg := tool.NewRegistry()
 	reg.Add(fakeTool{name: "read_file", readOnly: true})
 	task := NewTaskTool(sub, nil, reg, 20, 0, 0, 0, 0, 0.0, "", "sys", nil, "", "", nil).
@@ -443,10 +448,21 @@ func TestTaskToolFailedForegroundContinuationPersistsAndRejectsReuse(t *testing.
 	if err != nil {
 		t.Fatalf("LoadMeta: %v", err)
 	}
-	if meta.Status != SubagentFailed {
-		t.Fatalf("status = %q, want failed", meta.Status)
+	if meta.Status != SubagentCompleted {
+		t.Fatalf("status = %q, want the last successful checkpoint", meta.Status)
 	}
-	loaded, err := LoadSession(store.sessionPath(ref))
+	artifacts, err := ListSubagentsByParent(dir, "parent-session")
+	if err != nil || len(artifacts) != 2 {
+		t.Fatalf("want separate completed and failed attempts, got %+v, err=%v", artifacts, err)
+	}
+	failed := artifacts[0]
+	if failed.Ref == ref {
+		failed = artifacts[1]
+	}
+	if failed.Ref == ref || failed.Meta.Status != SubagentFailed {
+		t.Fatalf("failed attempt = %+v", failed)
+	}
+	loaded, err := LoadSession(failed.SessionPath)
 	if err != nil {
 		t.Fatalf("LoadSession: %v", err)
 	}
@@ -454,8 +470,87 @@ func TestTaskToolFailedForegroundContinuationPersistsAndRejectsReuse(t *testing.
 	if len(msgs) != 4 || msgs[1].Content != "first task" || msgs[2].Content != "first answer" || msgs[3].Content != "second task" {
 		t.Fatalf("failed continuation transcript = %+v, want first task/answer plus second task", msgs)
 	}
-	if _, err := task.Execute(testTaskContext(), []byte(`{"prompt":"third task","continue_from":"`+ref+`"}`)); err == nil || !strings.Contains(err.Error(), "failed and cannot be continued") {
+	if _, err := task.Execute(testTaskContext(), []byte(`{"prompt":"third task","continue_from":"`+failed.Ref+`"}`)); err == nil || !strings.Contains(err.Error(), "failed and cannot be continued") {
 		t.Fatalf("reuse error = %v, want failed ref rejection", err)
+	}
+}
+
+func TestTaskToolContinuationStepLimitDoesNotReplay(t *testing.T) {
+	sub := &mockProvider{name: "sub", streams: [][]provider.Chunk{
+		collaborationAnswer("original answer"),
+		{
+			{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{ID: "once", Name: "synthetic_write", Arguments: "{}"}},
+			{Type: provider.ChunkDone},
+		},
+		collaborationAnswer("recovered"),
+	}}
+	var writes int32
+	reg := tool.NewRegistry()
+	reg.Add(fakeTool{name: "synthetic_write", calls: &writes})
+	task := newTestTaskTool(t, sub, reg, "sys", "", "", nil)
+	first, err := task.Execute(testTaskContext(), []byte(`{"prompt":"first"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := subagentRefFromOutput(t, first)
+	_, err = task.Execute(testTaskContext(), []byte(`{"prompt":"attempt","continue_from":"`+ref+`","max_steps":1}`))
+	if err == nil || !strings.Contains(err.Error(), "paused after 1") || writes != 1 {
+		t.Fatalf("want pause after one action, writes=%d, err=%v", writes, err)
+	}
+	for _, op := range []string{"fork_from", "continue_from"} {
+		out, err := task.Execute(testTaskContext(), []byte(`{"prompt":"inspect","`+op+`":"`+ref+`"}`))
+		if err != nil {
+			t.Errorf("%s after step limit: %v", op, err)
+			continue
+		}
+		if got := subagentRefFromOutput(t, out); (got == ref) != (op == "continue_from") {
+			t.Errorf("%s returned wrong reference %s", op, got)
+		}
+		msgs := sub.lastReq.Messages
+		if len(msgs) != 4 || msgs[2].Content != "original answer" || msgs[3].Content != "inspect" || writes != 1 {
+			t.Fatalf("%s replayed or incorporated the failed attempt: writes=%d, messages=%+v", op, writes, msgs)
+		}
+	}
+}
+
+func TestTaskToolCancelledBackgroundContinuation(t *testing.T) {
+	sub := &mockProvider{name: "synth", chunks: collaborationAnswer("stable")}
+	task := newTestTaskTool(t, sub, tool.NewRegistry(), "sys", "", "", nil)
+	manager := jobs.NewManager(event.Discard)
+	defer manager.Close()
+	ctx, cancel := context.WithTimeout(jobs.WithManager(testTaskContext(), manager), 5*time.Second)
+	defer cancel()
+	first, err := task.Execute(ctx, []byte(`{"prompt":"first"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := subagentRefFromOutput(t, first)
+	block := &collaborationBlockingProvider{started: make(chan struct{}), finish: make(chan struct{})}
+	task.prov = block
+	_, err = task.Execute(ctx, []byte(`{"prompt":"cancel me","continue_from":"`+ref+`","run_in_background":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-block.started:
+	case <-ctx.Done():
+		t.Fatal("continuation did not start")
+	}
+	running := manager.Running()
+	if len(running) != 1 || !manager.Kill(running[0].ID) {
+		t.Fatal("cannot cancel background continuation")
+	}
+	result := manager.Wait(ctx, []string{running[0].ID}, 0)
+	if len(result) != 1 || result[0].Status != jobs.Killed || !strings.Contains(result[0].Output, ref) ||
+		strings.Contains(result[0].Output, FormatSubagentResult("", ref, true)) {
+		t.Fatalf("incorrect recovery reference: %+v", result)
+	}
+	task.prov = sub
+	if _, err := task.Execute(ctx, []byte(`{"prompt":"inspect","continue_from":"`+ref+`"}`)); err != nil {
+		t.Fatalf("could not resume after kill: %v", err)
+	}
+	if msgs := sub.lastReq.Messages; len(msgs) != 4 || msgs[2].Content != "stable" || msgs[3].Content != "inspect" {
+		t.Fatalf("cancelled work was carried into retry: %+v", msgs)
 	}
 }
 

@@ -20,14 +20,14 @@ import {
 import { useToast } from "./lib/toast";
 import { asArray } from "./lib/array";
 import { syncWhaleCatalog } from "./lib/whaleCatalogSync";
-import { registerPathHandlers } from "./lib/pathActions";
+import { PathActions, type PathHandlers } from "./lib/pathActions";
 import { BackgroundJobsPanel } from "./components/OverviewDock";
 import { modelDisplayLabel } from "./lib/modelCatalog";
 import type { ModelInfo } from "./lib/types";
 import { clearLegacyLangPref, normalizeLangPref, readLegacyLangPref, useI18n, useT } from "./lib/i18n";
 import type { BrowserState } from "./lib/bridge";
 import { useController, type Item, type LiveStream } from "./lib/useController";
-import { app, onProjectTreeChanged, openExternal } from "./lib/bridge";
+import { app, onProjectTreeChanged, onSessionRotated, openExternal } from "./lib/bridge";
 import { useInstallerShutdown } from "./lib/useInstallerShutdown";
 import { Transcript } from "./components/Transcript";
 import { Composer } from "./components/Composer";
@@ -126,11 +126,23 @@ const RIGHT_DOCK_PREVIEW_MIN_WIDTH = 420;
 const RIGHT_DOCK_MIN_RENDER_WIDTH = 280;
 const RIGHT_DOCK_MAX_WIDTH = 860;
 
-type WorkspaceRevealRequest = { id: number; path: string };
-type WorkspaceFileListRequest = { id: number; paths: string[] };
 type WorkspaceChangeListEntry = { key: string; path: string; meta: string; time: string; detail: string };
-type WorkspaceChangeListRequest = { id: number; changes: WorkspaceChangeListEntry[] };
-type QueuedPrompt = { id: string; displayText: string; submitText: string; guided?: boolean };
+type DockTarget = { id: number } & (
+  | { kind: "file" | "change"; path: string }
+  | { kind: "files"; paths: string[] }
+  | { kind: "changes"; changes: WorkspaceChangeListEntry[] }
+);
+type ConversationDock = {
+  mode: RightDockMode;
+  open: boolean;
+  maximized: boolean;
+  preview: boolean;
+  target?: DockTarget;
+  revealedTaskId?: string;
+};
+const defaultDock: ConversationDock = { mode: "context", open: true, maximized: false, preview: false };
+type QueuedPrompt = { id: string; displayText: string; submitText: string; status?: "guiding" | "submitted" | "failed" };
+type QueueDispatch = { id: string; phase: "preparing" | "withdrawn" | "submitted" };
 const INDEPENDENT_WORKSPACE_TITLE = "独立工作区";
 type HistoryScopeFilter = { scope: "global" | "project"; workspaceRoot: string };
 type DesktopPlatform = "darwin" | "windows" | "linux";
@@ -490,6 +502,7 @@ export default function App() {
   const {
     state,
     activeTabId,
+    isCurrentTab,
     send,
     runShell,
     steer,
@@ -525,6 +538,7 @@ export default function App() {
     openGlobalTab,
     openAutomationTab,
     syncActiveTab,
+    rotateSession,
     ensureBlankTab,
     closeTab,
   } = useController();
@@ -570,26 +584,45 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [sidebarResizing, setSidebarResizing] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window === "undefined" ? 1440 : window.innerWidth));
-  const [workspacePanelOpen, setWorkspacePanelOpen] = useState(true);
+  const activeTab = useMemo(
+    () => activeTabId ? tabMetas.find((tab) => tab.id === activeTabId) : tabMetas.find((tab) => tab.active),
+    [activeTabId, tabMetas],
+  );
+  const browserOwnerTabId = activeTabId || activeTab?.id || "";
+  // Resolve synchronously: resetting a global mode in an effect would already
+  // have mounted a visible BrowserPanel and started a tab for the new owner.
+  const [docks, setDocks] = useState<Map<string, ConversationDock>>(() => new Map());
+  const { mode: rightDockMode, open: workspacePanelOpen, maximized: workspacePanelMaximized,
+    preview: workspacePreviewActive, target: dockTarget } = docks.get(browserOwnerTabId) ?? defaultDock;
+  const updateDock = useCallback((update: (current: ConversationDock) => ConversationDock) => {
+    if (!browserOwnerTabId) return;
+    setDocks(all => {
+      const current = all.get(browserOwnerTabId) ?? defaultDock;
+      const next = update(current);
+      return current === next ? all : new Map(all).set(browserOwnerTabId, next);
+    });
+  }, [browserOwnerTabId]);
+  useEffect(() => {
+    const open = new Set(tabMetas.map(tab => tab.id));
+    open.add(browserOwnerTabId);
+    setDocks(all => {
+      if (Array.from(all.keys()).every(id => open.has(id))) return all;
+      return new Map(Array.from(all).filter(([id]) => open.has(id)));
+    });
+  }, [browserOwnerTabId, tabMetas]);
   const [responsiveLayoutCompact, setResponsiveLayoutCompact] = useState(false);
   const [rightDockTreeWidth, setRightDockTreeWidth] = useState(loadRightDockTreeWidth);
   const [rightDockPreviewWidth, setRightDockPreviewWidth] = useState(loadRightDockPreviewWidth);
-  const [workspacePreviewActive, setWorkspacePreviewActive] = useState(false);
   const [workspacePanelResizing, setWorkspacePanelResizing] = useState(false);
-  const [workspacePanelMaximized, setWorkspacePanelMaximized] = useState(false);
-  const [rightDockMode, setRightDockMode] = useState<RightDockMode>("context");
   const [browserAvailable, setBrowserAvailable] = useState(false);
   const [betaCapabilities, setBetaCapabilities] = useState<BetaCapabilities>(NO_BETA);
   const [betaConnectionsOpen, setBetaConnectionsOpen] = useState(false);
   const [accountCatalogRevision, setAccountCatalogRevision] = useState(0);
   const betaConnectionsAvailable = betaCapabilities.enabled && (betaCapabilities.account || betaCapabilities.web);
   const [betaAccountSummary, setBetaAccountSummary] = useState<BetaAccountSummary>(UNKNOWN_ACCOUNT_SUMMARY);
-  const [browserTaskState, setBrowserTaskState] = useState("");
-  const [browserActivity, setBrowserActivity] = useState<"idle" | "background" | "attention">("idle");
-  const [workspaceRevealRequest, setWorkspaceRevealRequest] = useState<WorkspaceRevealRequest | null>(null);
-  const [workspaceChangeRevealRequest, setWorkspaceChangeRevealRequest] = useState<WorkspaceRevealRequest | null>(null);
-  const [workspaceFileListRequest, setWorkspaceFileListRequest] = useState<WorkspaceFileListRequest | null>(null);
-  const [workspaceChangeListRequest, setWorkspaceChangeListRequest] = useState<WorkspaceChangeListRequest | null>(null);
+  const [browserStatus, setBrowserStatus] = useState<{ owner: string; task: string; taskId?: string; activity: "idle" | "background" | "attention" }>();
+  const browserTaskState = browserStatus?.owner === browserOwnerTabId ? browserStatus.task : "";
+  const browserActivity = browserStatus?.owner === browserOwnerTabId ? browserStatus.activity : "idle";
   const [dockRefreshKey, setDockRefreshKey] = useState(0);
   const [projectRevision, setProjectRevision] = useState(0);
   const [composerInsertRequest, setComposerInsertRequest] = useState<ComposerInsertRequest | null>(null);
@@ -615,7 +648,7 @@ export default function App() {
   const topicRenameCommitHandledRef = useRef(false);
   const nextQueuedPromptIdRef = useRef(1);
   const guidingQueuedPromptsRef = useRef(new Set<string>());
-  const queuedPromptDispatchingRef = useRef(false);
+  const queuedPromptDispatchingRef = useRef(new Map<string, QueueDispatch>());
   const tabMetasSignatureRef = useRef("");
   const promptModeSwitchingRef = useRef<Record<string, boolean>>({});
   const pendingModelSwitchRef = useRef<Record<string, Promise<void>>>({});
@@ -888,7 +921,7 @@ export default function App() {
     const compact = viewportWidth < 1120;
     setResponsiveLayoutCompact((current) => (current === compact ? current : compact));
   }, [viewportWidth]);
-  const [pendingPlanRevision, setPendingPlanRevision] = useState<string | null>(null);
+  const [pendingPlanRevision, setPendingPlanRevision] = useState<{ tabId: string; text: string } | null>(null);
   const [footerHeight, setFooterHeight] = useState(0);
   const footerHeightRef = useRef(0);
   const footerRef = useRef<HTMLElement>(null);
@@ -903,13 +936,18 @@ export default function App() {
   const preferredWorkspacePanelWidth = rightDockDetailActive ? rightDockPreviewWidth : rightDockTreeWidth;
   const workspacePanelMinWidth = rightDockDetailActive ? RIGHT_DOCK_PREVIEW_MIN_WIDTH : RIGHT_DOCK_TREE_MIN_WIDTH;
   const responsiveSidebarCollapsed = responsiveLayoutCompact || sidebarCollapsed;
-  const responsiveWorkspacePanelOpen = workspacePanelOpen && (!responsiveLayoutCompact || workspacePanelMaximized);
+  // The maximized dock hides the chat pane, including its decision shelf.
+  // Suspend presentation only; do not mutate the user's per-conversation dock.
+  const chatDecision = Boolean(state.approval || state.ask || state.messageAction || clearContextPending);
+  const responsiveWorkspacePanelOpen = workspacePanelOpen && (!responsiveLayoutCompact || workspacePanelMaximized)
+    && !(workspacePanelMaximized && chatDecision);
   const chatReservedWidth = responsiveWorkspacePanelOpen && !workspacePanelMaximized ? CHAT_COMFORT_MIN_WIDTH : CHAT_MIN_WIDTH;
   const workspacePanelAvailableWidth = availableWorkspacePanelWidth({
     viewportWidth,
     sidebarCollapsed: responsiveSidebarCollapsed,
     sidebarWidth,
-    chatMinWidth: chatReservedWidth,
+    // Decide whether split view will fit after opening, even from a collapsed dock.
+    chatMinWidth: CHAT_COMFORT_MIN_WIDTH,
     resizerWidth: WORKSPACE_RESIZER_WIDTH,
   });
 
@@ -925,24 +963,27 @@ export default function App() {
     responsiveWorkspacePanelOpen && (workspacePanelMaximized || resolvedWorkspacePanelWidth >= RIGHT_DOCK_MIN_RENDER_WIDTH);
   const workspacePanelGridOpen = workspacePanelRenderable && !workspacePanelMaximized;
   const workspacePanelRenderWidth = workspacePanelMaximized ? preferredWorkspacePanelWidth : resolvedWorkspacePanelWidth;
-  const activeTab = useMemo(
-    () => tabMetas.find((tab) => tab.id === activeTabId) ?? tabMetas.find((tab) => tab.active),
-    [activeTabId, tabMetas],
-  );
-  const browserOwnerTabId = activeTabId || activeTab?.id || tabMetas[0]?.id || "";
+  const needsFullDock = responsiveLayoutCompact || workspacePanelAvailableWidth < RIGHT_DOCK_MIN_RENDER_WIDTH;
   const browserOwnerRef = useRef(browserOwnerTabId);
   browserOwnerRef.current = browserOwnerTabId;
   const handleBrowserSnapshot = useCallback((snapshot: BrowserState) => {
     if (browserOwnerRef.current !== browserOwnerTabId) return;
     const running = browserTaskRunning(snapshot.taskState);
-    setBrowserTaskState(running ? snapshot.taskState ?? "" : "");
+    const id = snapshot.taskId;
+    if (id && running && snapshot.busy && snapshot.controlledTabId && snapshot.taskState !== "stopping") {
+      // Remember the first reveal across panel changes and conversation switches.
+      // Do not close an approval or dismiss an overlay to show a native page.
+      updateDock(current => current.revealedTaskId === id ? current : {
+        mode: "browser", open: true, preview: false, revealedTaskId: id,
+        maximized: needsFullDock || (current.open && current.maximized),
+      });
+    }
     const needsAttention = snapshot.approval || snapshot.downloads.some(item => item.requiresApproval) || snapshot.uploads.some(item => item.requiresApproval);
-    setBrowserActivity(needsAttention ? "attention" : snapshot.tabs.length || running ? "background" : "idle");
-  }, [browserOwnerTabId]);
-  useEffect(() => {
-    setBrowserTaskState("");
-    setBrowserActivity("idle");
-  }, [browserOwnerTabId]);
+    const task = running ? snapshot.taskState ?? "" : "";
+    const activity = needsAttention ? "attention" : snapshot.tabs.length || running ? "background" : "idle";
+    setBrowserStatus(prev => prev?.owner === browserOwnerTabId && prev.task === task && prev.activity === activity && prev.taskId === snapshot.taskId
+      ? prev : { owner: browserOwnerTabId, task, activity, taskId: snapshot.taskId });
+  }, [browserOwnerTabId, needsFullDock, updateDock]);
   const activeQueuedPrompts = activeTabId ? queuedPromptsByTab[activeTabId] ?? [] : [];
   const startupSplashHold = state.meta?.ready !== true && !state.meta?.startupErr;
   const legacyMode = activeTabId ? modesByTab[activeTabId] ?? "normal" : "normal";
@@ -979,6 +1020,7 @@ export default function App() {
       )
 	: "assistant";
   const promptModeSwitching = activeTabId ? Boolean(promptModeSwitchingByTab[activeTabId]) : false;
+  const pendingPromptMode = activeTabId ? pendingPromptModesByTab[activeTabId] : undefined;
   const promptModeSwitchFailed = activeTabId ? Boolean(promptModeSwitchFailedByTab[activeTabId]) : false;
   collaborationModeRef.current = collaborationMode;
   toolApprovalModeRef.current = toolApprovalMode;
@@ -1332,7 +1374,7 @@ export default function App() {
   }, [activeTabId, applyToolApprovalMode, toolApprovalMode]);
   const applyGoal = useCallback(
     async (nextGoal: string) => {
-      if (!activeTabId) return;
+      if (!activeTabId || !isCurrentTab()) return;
       const trimmed = nextGoal.trim();
       goalRef.current = trimmed;
       collaborationModeRef.current = trimmed ? "goal" : "normal";
@@ -1346,7 +1388,7 @@ export default function App() {
       if (trimmed) await setControllerGoal(trimmed);
       else await clearControllerGoal();
     },
-    [activeTabId, clearControllerGoal, setControllerGoal, setGoalDraftModeForTab, setMode, toolApprovalMode],
+    [activeTabId, clearControllerGoal, isCurrentTab, setControllerGoal, setGoalDraftModeForTab, setMode, toolApprovalMode],
   );
   // Shift+Tab toggles only the collaboration axis; Ctrl/Cmd+Y toggles YOLO on the
   // tool-permission axis while preserving the Ask/Auto base mode.
@@ -1357,22 +1399,27 @@ export default function App() {
   // Switching models rebuilds the controller, which starts in normal mode — so
   // re-apply the current mode, or the pill would say plan/YOLO while the fresh
   // controller silently uses normal gating.
+  // Refs mirror the visible composer. Never read one across an await without
+  // checking that it still belongs to these tab-bound controller callbacks.
+  const applyRuntimePrefs = useCallback(async (beforeSend = false) => {
+    if (!isCurrentTab()) return;
+    await setControllerCollaborationMode(controllerCollaborationMode({ collaborationMode: collaborationModeRef.current, goal: goalRef.current }));
+    if (!isCurrentTab()) return;
+    await setControllerToolApprovalMode(toolApprovalModeRef.current, beforeSend);
+    if (!isCurrentTab()) return;
+    await setControllerAskWorkflow(askWorkflowEnabledRef.current);
+    if (!isCurrentTab()) return;
+    await setControllerStepThinking(stepThinkingEnabledRef.current);
+    if (isCurrentTab() && goalRef.current.trim()) await setControllerGoal(goalRef.current);
+  }, [isCurrentTab, setControllerAskWorkflow, setControllerCollaborationMode, setControllerGoal, setControllerStepThinking, setControllerToolApprovalMode]);
+
   const switchModel = useCallback(
     async (name: string, displayLabel?: string) => {
-      if (!activeTabId) return;
+      if (!activeTabId || !isCurrentTab()) return;
       const pendingLabel = modelDisplayLabel(name, displayLabel);
       latestModelSwitchRef.current[activeTabId] = name;
       setPendingModelLabelsByTab((current) => (current[activeTabId] === pendingLabel ? current : { ...current, [activeTabId]: pendingLabel }));
       if (runningRef.current) return;
-      const applyRuntimePrefs = async () => {
-        const nextCollaborationMode = collaborationModeRef.current;
-        const nextGoal = goalRef.current;
-        await setControllerCollaborationMode(controllerCollaborationMode({ collaborationMode: nextCollaborationMode, goal: nextGoal }));
-        await setControllerToolApprovalMode(toolApprovalModeRef.current);
-        await setControllerAskWorkflow(askWorkflowEnabledRef.current);
-        await setControllerStepThinking(stepThinkingEnabledRef.current);
-        if (nextGoal.trim()) await setControllerGoal(nextGoal);
-      };
       const task = (async () => {
         try {
           await setModel(name);
@@ -1394,7 +1441,7 @@ export default function App() {
       pendingModelSwitchRef.current[activeTabId] = task;
       await task;
     },
-    [activeTabId, askWorkflowEnabled, collaborationMode, goal, refreshMeta, setControllerAskWorkflow, setControllerCollaborationMode, setControllerGoal, setControllerStepThinking, setControllerToolApprovalMode, setModel, stepThinkingEnabled, toolApprovalMode],
+    [activeTabId, applyRuntimePrefs, isCurrentTab, refreshMeta, setModel],
   );
 
   const switchEffort = useCallback(
@@ -1428,17 +1475,14 @@ export default function App() {
   );
 
   const applyPendingRuntimePrefs = useCallback(async (tabId: string) => {
+    if (tabId !== activeTabId || !isCurrentTab()) return;
     const pendingModel = latestModelSwitchRef.current[tabId];
     if (pendingModel && !pendingModelSwitchRef.current[tabId]) {
       latestModelSwitchRef.current[tabId] = pendingModel;
       const task = (async () => {
         try {
           await app.SetModelForTab(tabId, pendingModel);
-          await app.SetCollaborationModeForTab(tabId, controllerCollaborationMode({ collaborationMode: collaborationModeRef.current, goal: goalRef.current }));
-          await app.SetToolApprovalModeForTab(tabId, toolApprovalModeRef.current);
-          await app.SetAskWorkflowForTab(tabId, askWorkflowEnabledRef.current);
-          await app.SetStepThinkingForTab(tabId, stepThinkingEnabledRef.current);
-          if (goalRef.current.trim()) await app.SetGoalForTab(tabId, goalRef.current);
+          await applyRuntimePrefs(true);
           await refreshMeta();
         } finally {
           if (latestModelSwitchRef.current[tabId] === pendingModel) {
@@ -1456,6 +1500,7 @@ export default function App() {
       pendingModelSwitchRef.current[tabId] = task;
     }
     await pendingModelSwitchRef.current[tabId];
+    if (!isCurrentTab()) return;
     const pendingEffort = latestEffortSwitchRef.current[tabId] ?? pendingEffortsByTab[tabId];
     if (pendingEffort && !pendingEffortSwitchRef.current[tabId]) {
       latestEffortSwitchRef.current[tabId] = pendingEffort;
@@ -1479,6 +1524,7 @@ export default function App() {
       pendingEffortSwitchRef.current[tabId] = task;
     }
     await pendingEffortSwitchRef.current[tabId];
+    if (!isCurrentTab()) return;
     const hasPendingPromptMode = Object.prototype.hasOwnProperty.call(pendingPromptModesByTab, tabId);
     if (hasPendingPromptMode && !pendingPromptModeSwitchRef.current[tabId]) {
       const nextPromptMode = pendingPromptModesByTab[tabId];
@@ -1516,13 +1562,14 @@ export default function App() {
       pendingPromptModeSwitchRef.current[tabId] = task;
     }
     await pendingPromptModeSwitchRef.current[tabId];
-  }, [pendingEffortsByTab, pendingPromptModesByTab, refreshMeta, showToast]);
+  }, [activeTabId, applyRuntimePrefs, isCurrentTab, pendingEffortsByTab, pendingPromptModesByTab, refreshMeta, showToast]);
 
   useEffect(() => {
     if (!activeTabId || state.running) return;
     if (!Object.prototype.hasOwnProperty.call(pendingPromptModesByTab, activeTabId)) return;
-    if (pendingPromptModeSwitchRef.current[activeTabId]) return;
-    void applyPendingRuntimePrefs(activeTabId);
+    if (promptModeSwitchingRef.current[activeTabId] || pendingPromptModeSwitchRef.current[activeTabId]) return;
+    // Deferred mode changes already report failure and pause the queue.
+    void applyPendingRuntimePrefs(activeTabId).catch(() => {});
   }, [activeTabId, applyPendingRuntimePrefs, pendingPromptModesByTab, state.running]);
 
   const startGoal = useCallback(
@@ -1543,23 +1590,32 @@ export default function App() {
     [activeTabId, applyGoal, applyPendingRuntimePrefs, send],
   );
 
+  const setQueuedPromptStatus = useCallback((id: string, status?: QueuedPrompt["status"]) => {
+    if (!activeTabId) return;
+    setQueuedPromptsByTab(current => {
+      const queue = current[activeTabId];
+      if (!queue?.some(item => item.id === id)) return current;
+      return { ...current, [activeTabId]: queue.map(item => item.id === id ? { ...item, status } : item) };
+    });
+  }, [activeTabId]);
+
   const submitPromptToAgent = useCallback(
-    async (displayText: string, submitText = displayText) => {
+    async (displayText: string, submitText = displayText, queued?: QueueDispatch) => {
       const trimmed = displayText.trim();
       if (!trimmed) return;
       if (activeTabId) {
         await applyPendingRuntimePrefs(activeTabId);
       }
-      const nextCollaborationMode = collaborationModeRef.current;
-      const nextGoal = goalRef.current;
-      await setControllerCollaborationMode(controllerCollaborationMode({ collaborationMode: nextCollaborationMode, goal: nextGoal }));
-      await setControllerToolApprovalMode(toolApprovalModeRef.current);
-      await setControllerAskWorkflow(askWorkflowEnabledRef.current);
-      await setControllerStepThinking(stepThinkingEnabledRef.current);
-      if (nextGoal.trim()) await setControllerGoal(nextGoal);
+      await applyRuntimePrefs(true);
+      if (queued) {
+        // Last synchronous boundary before send hands this item to the bridge.
+        if (queued.phase === "withdrawn" || !isCurrentTab()) return;
+        queued.phase = "submitted";
+        setQueuedPromptStatus(queued.id, "submitted");
+      }
       await send(trimmed, submitText.trim());
     },
-    [activeTabId, applyPendingRuntimePrefs, askWorkflowEnabled, collaborationMode, goal, send, setControllerAskWorkflow, setControllerCollaborationMode, setControllerGoal, setControllerStepThinking, setControllerToolApprovalMode, stepThinkingEnabled, toolApprovalMode],
+    [activeTabId, applyPendingRuntimePrefs, applyRuntimePrefs, isCurrentTab, send, setQueuedPromptStatus],
   );
 
   const queuePrompt = useCallback((displayText: string, submitText = displayText) => {
@@ -1580,6 +1636,11 @@ export default function App() {
 
   const removeQueuedPrompt = useCallback((id: string) => {
     if (!activeTabId) return;
+    const dispatch = queuedPromptDispatchingRef.current.get(activeTabId);
+    if (dispatch?.id === id) {
+      if (dispatch.phase === "submitted") return;
+      dispatch.phase = "withdrawn";
+    }
     setQueuedPromptsByTab((current) => {
       const nextQueue = (current[activeTabId] ?? []).filter((item) => item.id !== id);
       if (nextQueue.length === (current[activeTabId] ?? []).length) return current;
@@ -1592,16 +1653,16 @@ export default function App() {
 
   const guideQueuedPrompt = useCallback((prompt: QueuedPrompt) => {
     if (!activeTabId || guidingQueuedPromptsRef.current.has(prompt.id)) return;
-    const tabId = activeTabId;
+    if (queuedPromptDispatchingRef.current.get(activeTabId)?.id === prompt.id) return;
     guidingQueuedPromptsRef.current.add(prompt.id);
-    setQueuedPromptsByTab(current => ({ ...current, [tabId]: (current[tabId] ?? []).map(item => item.id === prompt.id ? { ...item, guided: true } : item) }));
+    setQueuedPromptStatus(prompt.id, "guiding");
     void steer(prompt.displayText, prompt.submitText).then(() => removeQueuedPrompt(prompt.id)).catch(error => {
-      setQueuedPromptsByTab(current => ({ ...current, [tabId]: (current[tabId] ?? []).map(item => item.id === prompt.id ? { ...item, guided: false } : item) }));
+      setQueuedPromptStatus(prompt.id);
       showToast(String(error), "warn");
     }).finally(() => {
       guidingQueuedPromptsRef.current.delete(prompt.id);
     });
-  }, [activeTabId, removeQueuedPrompt, showToast, steer]);
+  }, [activeTabId, removeQueuedPrompt, setQueuedPromptStatus, showToast, steer]);
 
   const handleGuide = useCallback((displayText: string, submitText = displayText) => {
     const text = (submitText || displayText).trim();
@@ -1702,11 +1763,11 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!pendingPlanRevision || state.running) return;
-    const text = pendingPlanRevision;
+    if (!pendingPlanRevision || pendingPlanRevision.tabId !== activeTabId || state.running) return;
+    const { text } = pendingPlanRevision;
     setPendingPlanRevision(null);
     void send(text).catch(() => {});
-  }, [pendingPlanRevision, send, state.running]);
+  }, [activeTabId, pendingPlanRevision, send, state.running]);
 
   useEffect(() => {
     setClearContextPending(false);
@@ -1741,7 +1802,16 @@ export default function App() {
   // resolves (a turn, or a listing Notice).
   const handleSend = useCallback(
     async (displayText: string, submitText = displayText) => {
+      if (!isCurrentTab()) throw new Error("Conversation changed before sending.");
       const trimmed = displayText.trim();
+      const shouldQueue = runningRef.current || Boolean(pendingPromptMode || (activeTabId && promptModeSwitchingRef.current[activeTabId]));
+      // /new can retire this tab ID. Never enqueue it or let it overtake the queue.
+      if (submitText.trim() === "/new" && (shouldQueue || activeQueuedPrompts.length ||
+          (activeTabId && queuedPromptDispatchingRef.current.has(activeTabId)))) {
+        throw new Error(locale === "zh"
+          ? "/new 不能排队。请等当前操作结束、待发送列表清空后再试。"
+          : "/new cannot be queued. Wait for the current operation to finish and the queue to empty, then try again.");
+      }
       // "!<cmd>" runs a shell command directly, bypassing the model.
       if (trimmed.startsWith("!")) {
         const cmd = trimmed.slice(1).trim();
@@ -1788,41 +1858,42 @@ export default function App() {
         await send(trimmed, `/goal ${submitText.trim()}`);
         return;
       }
-      if (runningRef.current || Boolean(activeTabId && promptModeSwitchingRef.current[activeTabId])) {
+      if (shouldQueue) {
         queuePrompt(trimmed, submitText.trim());
         return;
       }
       await submitPromptToAgent(trimmed, submitText.trim());
     },
-    [activeTabId, applyGoal, applyPendingRuntimePrefs, closeTransientOverlays, collaborationMode, goal, queuePrompt, runShell, notice, submitPromptToAgent, switchModel, t],
+    [activeTabId, activeQueuedPrompts.length, applyGoal, applyPendingRuntimePrefs, closeTransientOverlays, isCurrentTab, locale, pendingPromptMode, queuePrompt, runShell, notice, send, submitPromptToAgent, switchModel],
   );
 
   useEffect(() => {
-    if (state.running) queuedPromptDispatchingRef.current = false;
-  }, [state.running]);
-
-  useEffect(() => {
-    if (!activeTabId || state.running || promptModeSwitching || promptModeSwitchFailed || state.approval || state.ask || state.messageAction) return;
-    if (queuedPromptDispatchingRef.current) return;
+    if (!activeTabId || !controllerReady || state.running || state.newSessionPending || pendingPromptMode || promptModeSwitching || promptModeSwitchFailed || state.approval || state.ask || state.messageAction) return;
+    if (queuedPromptDispatchingRef.current.has(activeTabId)) return;
     const nextPrompt = queuedPromptsByTab[activeTabId]?.[0];
-    if (nextPrompt?.guided || (nextPrompt && guidingQueuedPromptsRef.current.has(nextPrompt.id))) return;
-    if (!nextPrompt) return;
-    queuedPromptDispatchingRef.current = true;
-    void submitPromptToAgent(nextPrompt.displayText, nextPrompt.submitText).then(() => {
-      setQueuedPromptsByTab((current) => {
-        const queue = current[activeTabId] ?? [];
-        if (queue[0]?.id !== nextPrompt.id) return current;
-        const rest = queue.slice(1);
-        const next = { ...current };
-        if (rest.length > 0) next[activeTabId] = rest;
-        else delete next[activeTabId];
-        return next;
-      });
-      queuedPromptDispatchingRef.current = false;
-    }).catch(() => {
-      queuedPromptDispatchingRef.current = false;
-    });
-  }, [activeTabId, promptModeSwitchFailed, promptModeSwitching, queuedPromptsByTab, state.approval, state.ask, state.messageAction, state.running, submitPromptToAgent]);
+    if (!nextPrompt || nextPrompt.status || guidingQueuedPromptsRef.current.has(nextPrompt.id)) return;
+    const dispatch: QueueDispatch = { id: nextPrompt.id, phase: "preparing" };
+    queuedPromptDispatchingRef.current.set(activeTabId, dispatch);
+    void (async () => {
+      try {
+        await submitPromptToAgent(nextPrompt.displayText, nextPrompt.submitText, dispatch);
+      } catch {
+        // A rejected or lost acknowledgement is not permission to replay.
+        if (dispatch.phase === "submitted" || (dispatch.phase === "preparing" && isCurrentTab())) {
+          setQueuedPromptStatus(dispatch.id, "failed");
+          return;
+        }
+      } finally {
+        queuedPromptDispatchingRef.current.delete(activeTabId);
+      }
+      if (dispatch.phase === "submitted") {
+        removeQueuedPrompt(dispatch.id);
+      } else if (dispatch.phase === "withdrawn" || !isCurrentTab()) {
+        // Removal or switching back may have raced the previous dispatch lock.
+        setQueuedPromptsByTab(current => current[activeTabId]?.length ? { ...current } : current);
+      }
+    })();
+  }, [activeTabId, controllerReady, isCurrentTab, pendingPromptMode, promptModeSwitchFailed, promptModeSwitching, queuedPromptsByTab, removeQueuedPrompt, setQueuedPromptStatus, state.approval, state.ask, state.messageAction, state.newSessionPending, state.running, submitPromptToAgent]);
 
   const refreshTabMetas = useCallback(async (): Promise<TabMeta[]> => {
     const tabs = asArray(await app.ListTabs().catch(() => [] as TabMeta[]));
@@ -1853,6 +1924,18 @@ export default function App() {
     setProjectRevision((value) => value + 1);
     await refreshTabMetas();
   }, [ensureBlankTab, refreshTabMetas]);
+
+  useEffect(() => onSessionRotated(({ oldTabId, newTabId, active }) => {
+    rotateSession(oldTabId, newTabId, active);
+    setDocks(current => {
+      if (!current.has(oldTabId)) return current;
+      const next = new Map(current);
+      next.delete(oldTabId);
+      return next;
+    });
+    setProjectRevision(value => value + 1);
+    void refreshTabMetas();
+  }), [refreshTabMetas, rotateSession]);
 
   useEffect(() => {
     void refreshTabMetas();
@@ -2059,27 +2142,29 @@ export default function App() {
   );
 
   const openWorkspacePanel = useCallback(
-    (mode: RightDockMode = rightDockMode) => {
+    (mode?: RightDockMode, target?: DockTarget) => {
       closeTransientOverlays();
-      if (mode === "context" || mode !== rightDockMode) {
-        setWorkspacePreviewActive(false);
-      }
-      setRightDockMode(mode);
-      setWorkspacePanelMaximized(responsiveLayoutCompact || workspacePanelAvailableWidth < RIGHT_DOCK_MIN_RENDER_WIDTH ||
-        (workspacePanelOpen && workspacePanelMaximized));
-      setWorkspacePanelOpen(true);
+      updateDock(current => ({
+        ...current,
+        mode: mode ?? current.mode,
+        open: true,
+        maximized: needsFullDock || (current.open && current.maximized),
+        preview: (!mode || (mode === current.mode && mode !== "context")) && current.preview,
+        target: mode ? target : current.target,
+      }));
     },
-    [closeTransientOverlays, responsiveLayoutCompact, rightDockMode, workspacePanelAvailableWidth, workspacePanelMaximized, workspacePanelOpen],
+    [closeTransientOverlays, needsFullDock, updateDock],
   );
 
   const closeWorkspacePanel = useCallback(() => {
     closeTransientOverlays();
-    if (!workspacePanelOpen) {
-      return;
-    }
-    setWorkspacePanelMaximized(false);
-    setWorkspacePanelOpen(false);
-  }, [closeTransientOverlays, workspacePanelOpen]);
+    updateDock(current => ({ ...current, maximized: false, open: false }));
+  }, [closeTransientOverlays, updateDock]);
+
+  const toggleDockMaximized = useCallback(() => {
+    closeTransientOverlays();
+    updateDock(current => ({ ...current, maximized: !current.maximized }));
+  }, [closeTransientOverlays, updateDock]);
 
   const toggleWorkspacePanel = useCallback(() => {
     pulseWorkspaceToggle();
@@ -2090,58 +2175,20 @@ export default function App() {
     openWorkspacePanel();
   }, [closeWorkspacePanel, openWorkspacePanel, pulseWorkspaceToggle, workspacePanelRenderable]);
 
-  const openRightDockMode = useCallback(
-    (mode: RightDockMode) => {
-      setWorkspaceRevealRequest(null);
-      setWorkspaceChangeRevealRequest(null);
-      setWorkspaceFileListRequest(null);
-      setWorkspaceChangeListRequest(null);
-      openWorkspacePanel(mode);
-    },
-    [openWorkspacePanel],
-  );
+  const openRightDockMode = useCallback((mode: RightDockMode) => openWorkspacePanel(mode), [openWorkspacePanel]);
+  const dockRequest = useRef(0);
+  const openRightDockFile = useCallback((path: string) => {
+    if (path.trim()) openWorkspacePanel("files", { id: ++dockRequest.current, kind: "file", path: path.trim() });
+  }, [openWorkspacePanel]);
 
-  const openRightDockFile = useCallback(
-    (path: string) => {
-      const nextPath = path.trim();
-      if (!nextPath) return;
-      setWorkspaceFileListRequest(null);
-      setWorkspaceChangeListRequest(null);
-      setWorkspaceChangeRevealRequest(null);
-      setWorkspaceRevealRequest((current) => ({ id: (current?.id ?? 0) + 1, path: nextPath }));
-      openWorkspacePanel("files");
-    },
-    [openWorkspacePanel],
-  );
+  const openRightDockFileList = useCallback((paths: string[]) => {
+    const normalized = Array.from(new Set(paths.map(path => path.trim()).filter(Boolean)));
+    openWorkspacePanel("files", normalized.length ? { id: ++dockRequest.current, kind: "files", paths: normalized } : undefined);
+  }, [openWorkspacePanel]);
 
-  const openRightDockFileList = useCallback(
-    (paths: string[]) => {
-      const normalized = Array.from(new Set(paths.map((path) => path.trim()).filter(Boolean)));
-      setWorkspaceRevealRequest(null);
-      setWorkspaceChangeRevealRequest(null);
-      setWorkspaceChangeListRequest(null);
-      setWorkspaceFileListRequest((current) =>
-        normalized.length > 0
-          ? { id: (current?.id ?? 0) + 1, paths: normalized }
-          : null,
-      );
-      openWorkspacePanel("files");
-    },
-    [openWorkspacePanel],
-  );
-
-  const openRightDockChangeFile = useCallback(
-    (path: string) => {
-      const nextPath = path.trim();
-      if (!nextPath) return;
-      setWorkspaceRevealRequest(null);
-      setWorkspaceFileListRequest(null);
-      setWorkspaceChangeListRequest(null);
-      setWorkspaceChangeRevealRequest((current) => ({ id: (current?.id ?? 0) + 1, path: nextPath }));
-      openWorkspacePanel("changed");
-    },
-    [openWorkspacePanel],
-  );
+  const openRightDockChangeFile = useCallback((path: string) => {
+    if (path.trim()) openWorkspacePanel("changed", { id: ++dockRequest.current, kind: "change", path: path.trim() });
+  }, [openWorkspacePanel]);
 
   const openRightDockChangeList = useCallback(
     (changes: WorkspaceChangeListEntry[]) => {
@@ -2153,15 +2200,7 @@ export default function App() {
           seen.add(change.path);
           return true;
       });
-      setWorkspaceRevealRequest(null);
-      setWorkspaceChangeRevealRequest(null);
-      setWorkspaceFileListRequest(null);
-      setWorkspaceChangeListRequest((current) =>
-        normalized.length > 0
-          ? { id: (current?.id ?? 0) + 1, changes: normalized }
-          : null,
-      );
-      openWorkspacePanel("changed");
+      openWorkspacePanel("changed", normalized.length ? { id: ++dockRequest.current, kind: "changes", changes: normalized } : undefined);
     },
     [openWorkspacePanel],
   );
@@ -2170,9 +2209,9 @@ export default function App() {
     (active: boolean) => {
       if (workspacePreviewActive === active) return;
       closeTransientOverlays();
-      setWorkspacePreviewActive(active);
+      updateDock(current => ({ ...current, preview: active }));
     },
-    [closeTransientOverlays, workspacePreviewActive],
+    [closeTransientOverlays, updateDock, workspacePreviewActive],
   );
 
   const layoutStyle = useMemo(
@@ -2198,17 +2237,17 @@ export default function App() {
     setComposerInsertRequest({ id: Date.now(), text });
   }, []);
 
-  // File actions for paths the model prints. Registered once so the markdown
-  // renderer can act on a link without threading callbacks through every row.
-  useEffect(() => {
-    registerPathHandlers({
-      open: (path) => { void app.OpenPath(path).catch(() => undefined); },
-      reveal: (path) => { void app.RevealPath(path).catch(() => undefined); },
-      openWith: (path) => { void app.OpenPathWith(path).catch(() => undefined); },
-      addToChat: (path) => setComposerInsertRequest({ id: Date.now(), text: path }),
-    });
-    return () => registerPathHandlers(null);
-  }, []);
+  const fileActions = useMemo<PathHandlers | null>(() => {
+    if (!activeTabId || !controllerReady) return null;
+    const failed = () => {
+      if (isCurrentTab()) showToast(t("delivery.unavailable"), "warn");
+    };
+    return {
+      open: path => { void app.OpenWorkspacePath(activeTabId, path).catch(failed); },
+      reveal: path => { void app.RevealWorkspacePath(activeTabId, path).catch(failed); },
+      addToChat: path => setComposerInsertRequest({ id: Date.now(), text: path }),
+    };
+  }, [activeTabId, controllerReady, isCurrentTab, showToast, t]);
 
   // The account capsule lives in the chrome, outside the settings surface, so it
   // asks for the settings panel through an event rather than a prop chain.
@@ -2517,7 +2556,7 @@ export default function App() {
   const sidebarToggleTitle = responsiveSidebarCollapsed
       ? t("sidebar.expand")
       : t("sidebar.collapse");
-  const sidebarNavTooltipDisabled = !responsiveSidebarCollapsed;
+  const sidebarNavTooltipDisabled = !responsiveSidebarCollapsed && !workMonitorOpen;
   const browserPreviewChrome = typeof window !== "undefined" && !window.runtime;
   useEffect(() => {
     let current = true;
@@ -2670,6 +2709,7 @@ export default function App() {
 
   return (
     <ShellExpandProvider>
+    <PathActions.Provider value={fileActions}>
     <ShellHotkeys />
     <TextSizeHotkeys />
     <div
@@ -2702,8 +2742,11 @@ export default function App() {
           browserActivity={workspacePanelRenderable && rightDockMode === "browser" ? "idle" : browserActivity}
           onStopBrowserTask={() => {
             const owner = browserOwnerTabId;
-            if (!owner) return;
-            void app.BrowserCommand(owner, { op: "cancelTask" }).then(() => { if (browserOwnerRef.current === owner) setBrowserTaskState(""); }).catch((e: unknown) => showToast(e instanceof Error ? e.message : String(e), "error"));
+            if (!owner || browserStatus?.owner !== owner || !browserStatus.taskId) return;
+            const taskId = browserStatus.taskId;
+            void app.BrowserCommand(owner, { op: "cancelTask", taskId }).then(next => {
+              if (browserOwnerRef.current === owner && next.taskId === taskId) handleBrowserSnapshot(next);
+            }).catch((e: unknown) => showToast(e instanceof Error ? e.message : String(e), "error"));
           }}
           sidebarTogglePressed={sidebarTogglePressed}
           sidebarExpandBlocked={sidebarExpandBlocked}
@@ -3007,7 +3050,7 @@ export default function App() {
                 paused={Boolean(state.meta?.paused)}
                 activityNotice={state.cancelRequested ? t("composer.stopping")
                   : state.approval ? t("activity.waiting")
-                  : state.ask ? t("activity.reply")
+                  : state.ask && !state.ask.async ? t("activity.reply")
                   : state.retry ? t("status.retrying", state.retry)
                   : browserTaskState === "awaiting_approval" || browserTaskState === "awaiting_upload"
                     ? browserTaskLabel(t, browserTaskState) : undefined}
@@ -3046,10 +3089,16 @@ export default function App() {
                     <div className="queued-prompts__item" key={prompt.id}>
                       <span className="queued-prompts__text" title={prompt.displayText}>{prompt.displayText}</span>
                       <div className="queued-prompts__actions">
-                        <button type="button" className="queued-prompts__guide" disabled={prompt.guided} aria-busy={prompt.guided} onClick={() => guideQueuedPrompt(prompt)}>
-                          {t("queuedPrompts.guide")}
-                        </button>
-                        <button type="button" className="queued-prompts__remove" disabled={prompt.guided} aria-label={t("queuedPrompts.remove")} onClick={() => removeQueuedPrompt(prompt.id)}>
+                        {prompt.status === "failed" ? (
+                          <button type="button" className="queued-prompts__guide" disabled={state.running} onClick={() => setQueuedPromptStatus(prompt.id)}>
+                            {locale === "zh" ? "重试发送" : "Retry send"}
+                          </button>
+                        ) : (
+                          <button type="button" className="queued-prompts__guide" disabled={!state.running || Boolean(prompt.status)} aria-busy={prompt.status === "guiding"} onClick={() => guideQueuedPrompt(prompt)}>
+                            {t("queuedPrompts.guide")}
+                          </button>
+                        )}
+                        <button type="button" className="queued-prompts__remove" disabled={prompt.status === "guiding" || prompt.status === "submitted"} aria-label={t("queuedPrompts.remove")} onClick={() => removeQueuedPrompt(prompt.id)}>
                           <Trash2 size={13} />
                         </button>
                       </div>
@@ -3068,7 +3117,7 @@ export default function App() {
                   approve(state.approval!.id, allow, session, persist);
                 }}
                 onRevisePlan={(text) => {
-                  setPendingPlanRevision(text);
+                  if (activeTabId) setPendingPlanRevision({ tabId: activeTabId, text });
                   approve(state.approval!.id, false, false, false);
                 }}
                 onExitPlan={() => {
@@ -3077,7 +3126,7 @@ export default function App() {
                 }}
                 />
               )}
-              {state.ask && (
+              {state.ask && !state.approval && (
                 <AskCard
                 ask={state.ask}
                 onAnswer={answerQuestion}
@@ -3142,8 +3191,8 @@ export default function App() {
               }}
               insertRequest={composerInsertRequest}
               pasteRequest={composerPasteRequest}
-              disabled={state.effortPending || Boolean(activeTabId && pendingEffortsByTab[activeTabId]) || state.meta?.ready === false || state.meta?.readOnly === true || state.messageAction != null || state.approval != null || state.ask != null || clearContextPending}
-              decisionPending={state.messageAction != null || state.approval != null || state.ask != null || clearContextPending}
+              disabled={state.newSessionPending || state.effortPending || Boolean(activeTabId && pendingEffortsByTab[activeTabId]) || state.meta?.ready === false || state.meta?.readOnly === true || state.messageAction != null || state.approval != null || (state.ask != null && !state.ask.async) || clearContextPending}
+              decisionPending={state.messageAction != null || state.approval != null || (state.ask != null && !state.ask.async) || clearContextPending}
               ready={state.meta?.ready === true}
               turnStartAt={state.turnStartAt}
               turnTokens={state.turnTokens}
@@ -3198,15 +3247,12 @@ export default function App() {
           visible={workspacePanelRenderable}
           browserAvailable={browserAvailable}
           maximized={workspacePanelMaximized}
-          narrow={responsiveLayoutCompact || workspacePanelAvailableWidth < RIGHT_DOCK_MIN_RENDER_WIDTH}
+          narrow={needsFullDock}
           obstructed={betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}
           onBrowserState={handleBrowserSnapshot}
           onSelect={openRightDockMode}
           onCollapse={closeWorkspacePanel}
-          onMaximize={() => {
-            closeTransientOverlays();
-            setWorkspacePanelMaximized(value => !value);
-          }}
+          onMaximize={toggleDockMaximized}
         >
           {rightDockMode === "context" && (
             <ContextPanel
@@ -3232,19 +3278,16 @@ export default function App() {
               maximized={workspacePanelMaximized}
               panelWidth={workspacePanelRenderWidth}
               onClose={() => setWorkspacePanel(false)}
-              onToggleMaximized={() => {
-                closeTransientOverlays();
-                setWorkspacePanelMaximized((value) => !value);
-              }}
+              onToggleMaximized={toggleDockMaximized}
               onPreviewModeChange={handleWorkspacePreviewModeChange}
               onAddToChat={addWorkspaceTextToComposer}
               onRequestPanelWidth={ensureWorkspacePanelWidth}
               refreshKey={dockRefreshKey}
               initialViewMode={rightDockMode === "changed" ? "changed" : "files"}
-              revealPathRequest={workspaceRevealRequest}
-              changeRevealRequest={workspaceChangeRevealRequest}
-              fileListRequest={workspaceFileListRequest}
-              changeListRequest={workspaceChangeListRequest}
+              revealPathRequest={dockTarget?.kind === "file" ? dockTarget : null}
+              changeRevealRequest={dockTarget?.kind === "change" ? dockTarget : null}
+              fileListRequest={dockTarget?.kind === "files" ? dockTarget : null}
+              changeListRequest={dockTarget?.kind === "changes" ? dockTarget : null}
               showViewTabs={false}
             />
           )}
@@ -3345,6 +3388,7 @@ export default function App() {
         ariaLabel={t("common.copy")}
       />
     </div>
+    </PathActions.Provider>
     </ShellExpandProvider>
   );
 }

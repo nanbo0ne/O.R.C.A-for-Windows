@@ -78,7 +78,7 @@ func startGuidanceTestTurn(t *testing.T, root string, p provider.Provider, reg *
 	executor := agent.New(p, reg, agent.NewSession(""), agent.Options{ImageLoader: func(ctx context.Context, image provider.ImageContent) (provider.ImageContent, error) {
 		return LoadImageContent(ctx, root, image)
 	}}, sink)
-	c := New(Options{Runner: executor, Executor: executor, WorkspaceRoot: root, VisionEnabled: vision, VisionMode: "auto", Policy: permission.New("allow", []string{"read_file", "image_send"}, nil, nil)})
+	c := New(Options{Runner: executor, Executor: executor, Sink: sink, WorkspaceRoot: root, VisionEnabled: vision, VisionMode: "auto", Policy: permission.New("allow", []string{"read_file", "image_send"}, nil, nil)})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
@@ -190,12 +190,32 @@ func TestGuidanceImagesReachProductionTaskResolver(t *testing.T) {
 	reg := tool.NewRegistry()
 	reg.Add(controllerImageTask(t, root, vision))
 	p := &guidanceProvider{waitForGuidance: true, taskImage: true}
-	c, turn, done := startGuidanceTestTurn(t, root, p, reg, false, nil)
+	approval := make(chan event.Approval, 1)
+	c, turn, done := startGuidanceTestTurn(t, root, p, reg, false, func(e event.Event) {
+		if e.Kind == event.ApprovalRequest {
+			approval <- e.Approval
+		}
+	})
 	if err := c.SteerDisplay("Inspect @.orca/attachments/guide.png", "Inspect @[guide.png](.orca/attachments/guide.png)", turn, "task-guide"); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	requests := 0
+waiting:
+	for {
+		select {
+		case a := <-approval:
+			requests++
+			ok := requests == 1 && a.ID != "" && a.Tool == "image_send" && a.Subject == "selected/vision" && len(vision.requests) == 0
+			c.Approve(a.ID, ok, false, false)
+			if !ok {
+				t.Errorf("unexpected guidance image approval #%d: %+v", requests, a)
+			}
+		case err := <-done:
+			if err != nil || requests != 1 {
+				t.Fatalf("guidance turn err=%v image approvals=%d, want one", err, requests)
+			}
+			break waiting
+		}
 	}
 	if len(vision.requests) != 1 {
 		t.Fatalf("guidance did not reach the task resolver: %d child requests", len(vision.requests))

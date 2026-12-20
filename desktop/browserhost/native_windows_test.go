@@ -19,6 +19,26 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// WebView2 can flush BrowserMetrics after the controller and STA exit. Only
+// retry removal of this test's own profile, before testing cleans its root.
+func nativeTestProfile(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if err := os.RemoveAll(dir); err == nil {
+				return
+			} else if time.Now().After(deadline) {
+				t.Errorf("WebView2 profile still in use after shutdown: %v", err)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	return dir
+}
+
 func TestPartialBrowserInputNeverReportsRetryableStale(t *testing.T) {
 	if errors.Is(uncertainBrowserInput(ErrStaleObservation), ErrStaleObservation) {
 		t.Fatal("partial input may not be replayed as a rejected stale observation")
@@ -61,7 +81,7 @@ func TestNativeIsolatedBrowser(t *testing.T) {
 		_ = h.call(context.Background(), func() error { win.DestroyWindow(win.HWND(h.parent)); return nil })
 		h.Shutdown()
 	}()
-	profile := t.TempDir()
+	profile := nativeTestProfile(t)
 	if err := h.Create(ctx, profile, "test", server.URL); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,7 @@ type automationSegment struct {
 	Path      string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	info      os.FileInfo // Only model queries pin a candidate's original identity.
 }
 
 func automationTopicSegments(topicID string) []automationSegment {
@@ -47,6 +49,11 @@ func automationTopicSegments(topicID string) []automationSegment {
 		}
 		segments = append(segments, automationSegment{Path: path, CreatedAt: created, UpdatedAt: updated})
 	}
+	sortAutomationSegments(segments)
+	return segments
+}
+
+func sortAutomationSegments(segments []automationSegment) {
 	sort.SliceStable(segments, func(i, j int) bool {
 		ai, aj := segments[i].CreatedAt, segments[j].CreatedAt
 		if ai.Equal(aj) {
@@ -54,7 +61,6 @@ func automationTopicSegments(topicID string) []automationSegment {
 		}
 		return ai.Before(aj)
 	})
-	return segments
 }
 
 type automationHistoryTool struct {
@@ -70,38 +76,38 @@ func (automationHistoryTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Optional words to search in earlier user and assistant messages."},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}`)
 }
 func (automationHistoryTool) ReadOnly() bool { return true }
-func (t automationHistoryTool) Execute(_ context.Context, args json.RawMessage) (string, error) {
-	var input struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
+func (t automationHistoryTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	_ = json.Unmarshal(args, &input)
-	if input.Limit <= 0 || input.Limit > 20 {
-		input.Limit = 8
+	var search string
+	limit := 8
+	if len(args) != 0 && (!decodeHistoryFields(args, map[string]any{"query": &search, "limit": &limit}, false) || limit < 1 || limit > 20) {
+		return "", errors.New("invalid automation_history arguments")
 	}
-	query := strings.ToLower(strings.TrimSpace(input.Query))
+	history, err := t.openHistory()
+	if err != nil {
+		return "", err
+	}
+	defer history.dir.Close()
+	segments, err := history.earlierSegments(ctx)
+	if err != nil {
+		return "", err
+	}
+	query := strings.ToLower(strings.TrimSpace(search))
 	type result struct {
 		Segment   int    `json:"segment"`
 		UpdatedAt string `json:"updatedAt,omitempty"`
 		Role      string `json:"role"`
 		Content   string `json:"content"`
 	}
-	results := make([]result, 0, input.Limit)
-	segments := automationTopicSegments(t.topicID)
-	currentPath := ""
-	if t.currentPath != nil {
-		currentPath = canonicalBotSessionPath(t.currentPath())
-	}
-	for segmentIndex := len(segments) - 1; segmentIndex >= 0 && len(results) < input.Limit; segmentIndex-- {
-		if currentPath != "" && canonicalBotSessionPath(segments[segmentIndex].Path) == currentPath {
-			continue
+	results := make([]result, 0, limit)
+	for segmentIndex := len(segments) - 1; segmentIndex >= 0 && len(results) < limit; segmentIndex-- {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-		session, err := agent.LoadSession(segments[segmentIndex].Path)
-		if err != nil {
-			continue
-		}
-		messages := session.Snapshot()
-		for messageIndex := len(messages) - 1; messageIndex >= 0 && len(results) < input.Limit; messageIndex-- {
+		messages := history.messages(ctx, segments[segmentIndex])
+		for messageIndex := len(messages) - 1; messageIndex >= 0 && len(results) < limit; messageIndex-- {
 			message := messages[messageIndex]
 			if message.Role != provider.RoleUser && message.Role != provider.RoleAssistant {
 				continue
@@ -116,6 +122,12 @@ func (t automationHistoryTool) Execute(_ context.Context, args json.RawMessage) 
 			results = append(results, result{Segment: segmentIndex + 1, UpdatedAt: segments[segmentIndex].UpdatedAt.Format(time.RFC3339), Role: string(message.Role), Content: content})
 		}
 	}
-	payload, err := json.MarshalIndent(map[string]any{"query": input.Query, "results": results}, "", "  ")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !history.stillCurrent(t.currentPath()) {
+		return "", errAutomationHistoryScope
+	}
+	payload, err := json.MarshalIndent(map[string]any{"query": search, "results": results}, "", "  ")
 	return string(payload), err
 }

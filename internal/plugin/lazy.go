@@ -94,7 +94,9 @@ func (s *lazySpawn) run() {
 	if err != nil {
 		s.state = spawnFailed
 		s.spawnErr = err
-		s.host.RecordFailure(s.spec, err)
+		if s.ctx.Err() == nil {
+			s.host.RecordFailure(s.spec, err)
+		}
 		return
 	}
 	s.real = make(map[string]tool.Tool, len(real))
@@ -109,6 +111,13 @@ func (s *lazySpawn) run() {
 // swap hasn't happened. Caller must hold s.mu.
 func (s *lazySpawn) trySwap() {
 	if s.swapped || s.state != spawnReady {
+		return
+	}
+	// Order this publication against Remove: either it happens before
+	// prefix removal, or cancellation wins and no tools are installed.
+	s.host.mu.RLock()
+	defer s.host.mu.RUnlock()
+	if s.host.closed || s.ctx.Err() != nil {
 		return
 	}
 	if s.removePrefix != "" {
@@ -150,6 +159,10 @@ func (lt *lazyTool) Schema() json.RawMessage {
 func (lt *lazyTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	sp := lt.shared
 	sp.mu.Lock()
+	if err := sp.ctx.Err(); err != nil {
+		sp.mu.Unlock()
+		return "", err
+	}
 
 	// Catch up on a background spawn that finished while we were idle.
 	if sp.state == spawnReady && !sp.swapped {
@@ -204,7 +217,9 @@ func (lt *lazyTool) Execute(ctx context.Context, args json.RawMessage) (string, 
 		if err != nil {
 			sp.state = spawnFailed
 			sp.spawnErr = err
-			sp.host.RecordFailure(sp.spec, err)
+			if sp.ctx.Err() == nil {
+				sp.host.RecordFailure(sp.spec, err)
+			}
 			return "", fmt.Errorf("MCP server %q failed to start: %w", sp.spec.Name, err)
 		}
 		sp.real = make(map[string]tool.Tool, len(real))
@@ -241,7 +256,7 @@ func (lt *lazyTool) Execute(ctx context.Context, args json.RawMessage) (string, 
 // kill the stdio child between turns.
 func LazyToolset(spec Spec, cs *CachedSchema, host *Host, reg *tool.Registry, sessionCtx context.Context, kick bool) []tool.Tool {
 	spawnCtx, cancel := context.WithCancel(sessionCtx)
-	host.registerDeferredCancel(cancel)
+	host.registerDeferredCancel(spec.Name, cancel)
 	shared := &lazySpawn{
 		spec: spec,
 		host: host,

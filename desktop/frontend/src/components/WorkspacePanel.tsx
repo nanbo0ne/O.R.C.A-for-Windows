@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { app } from "../lib/bridge";
+import { PathActions } from "../lib/pathActions";
 import { useT } from "../lib/i18n";
 import { loadLayoutSize, saveLayoutSize } from "../lib/layoutPreferences";
 import type { DirEntry, FilePreview, GitCommitView, GitCommitDetailView } from "../lib/types";
@@ -217,6 +218,7 @@ export function WorkspacePanel({
   showViewTabs?: boolean;
 }) {
   const t = useT();
+  const fileActions = useContext(PathActions);
   const panelRef = useRef<HTMLElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
@@ -848,7 +850,7 @@ export function WorkspacePanel({
   const revealInFileManager = () => {
     if (!treeMenu) return;
     setTreeMenu(null);
-    void app.RevealWorkspacePath(treeMenu.path);
+    fileActions?.reveal(treeMenu.path);
   };
 
   const renderRows = (dir: string, depth: number): ReactElement[] => {

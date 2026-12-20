@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -62,6 +63,84 @@ func TestWithoutRequestReplayPreservesSingleAdmission(t *testing.T) {
 	}
 	if RequestReplayDisabled(context.Background()) {
 		t.Fatal("ordinary API requests unexpectedly lost retries")
+	}
+}
+
+func TestWithoutRequestReplayBlocksRedirects(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		for _, body := range []string{"", "synthetic image"} {
+			t.Run(fmt.Sprintf("%d/%d", code, len(body)), func(t *testing.T) {
+				var requests, redirects atomic.Int32
+				client := &http.Client{
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						redirects.Add(1)
+						return nil
+					},
+					Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
+						requests.Add(1)
+						if RequestReplayDisabled(r.Context()) && (r.URL.Host != "first.invalid" || r.GetBody != nil) {
+							t.Error("non-replayable request was redirected or rewindable")
+						}
+						if r.Body != nil {
+							r.Body.Close()
+						}
+						if r.URL.Host == "first.invalid" {
+							return statusResp(code, map[string]string{"Location": "https://second.invalid/private"}), nil
+						}
+						return statusResp(200, nil), nil
+					}),
+				}
+				newRequest := func(ctx context.Context) (*http.Request, error) {
+					return http.NewRequestWithContext(ctx, "POST", "https://first.invalid/upload", strings.NewReader(body))
+				}
+				ctx := WithoutRequestReplay(context.Background())
+				_, err := SendWithRetry(ctx, client, "test", "", newRequest)
+				var apiErr *APIError
+				if !ReplayForbidden(err) || !errors.As(err, &apiErr) || apiErr.Status != code || strings.Contains(err.Error(), "private") ||
+					requests.Load() != 1 || redirects.Load() != 0 {
+					t.Fatalf("err=%v requests=%d redirects=%d", err, requests.Load(), redirects.Load())
+				}
+				resp, err := SendWithRetry(context.Background(), client, "test", "", newRequest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if requests.Load() != 3 || redirects.Load() != 1 {
+					t.Fatal("normal request lost the shared client's original redirect policy")
+				}
+			})
+		}
+	}
+}
+
+func TestWithoutRequestReplayConcurrentSharedClient(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	client := &http.Client{Transport: rtFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/ok" {
+			return statusResp(http.StatusOK, nil), nil
+		}
+		if RequestReplayDisabled(req.Context()) {
+			close(entered)
+			<-resume
+		}
+		return statusResp(http.StatusFound, map[string]string{"Location": "/ok"}), nil
+	})}
+	result := make(chan error, 1)
+	go func() {
+		resp, err := SendWithRetry(WithoutRequestReplay(t.Context()), client, "test", "", newDummyReq)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		result <- err
+	}()
+	<-entered
+	resp, err := SendWithRetry(t.Context(), client, "test", "", newDummyReq)
+	close(resume)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if blocked := <-result; !ReplayForbidden(blocked) || err != nil {
+		t.Fatalf("blocked request err=%v, normal request err=%v", blocked, err)
 	}
 }
 

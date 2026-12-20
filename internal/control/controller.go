@@ -61,6 +61,9 @@ type Controller struct {
 	sink     event.Sink
 	policy   permission.Policy
 
+	permissionMu sync.Mutex // idle permission changes vs turn admission
+	gateMu       sync.Mutex // serialize interactive gate installation
+
 	label          string
 	systemPrompt   string
 	sessionDir     string
@@ -132,6 +135,10 @@ type Controller struct {
 	// the blocking wait, so it must never be taken by the Approve/Answer paths.
 	promptMu sync.Mutex
 
+	// Replays register under mu while the prompt is pending. Once removed,
+	// promptMu prevents any new approval until its resolution has been sent.
+	approvalReplays sync.WaitGroup
+
 	// mu guards the run state and approval bookkeeping; every critical section
 	// under it is short and non-blocking.
 	mu              sync.Mutex
@@ -168,7 +175,8 @@ type Controller struct {
 	// calls. "ask" prompts by default, "auto" lets the policy auto-approve the
 	// writer fallback while preserving ask/deny rules, and "yolo" skips every
 	// tool approval prompt except plan approval. It never answers AskRequest.
-	toolApprovalMode string
+	toolApprovalMode       string
+	interactiveGateEnabled bool
 	// trustedAutomationAccess is a persisted, automation-only grant. Unlike the
 	// regular yolo mode it also clears the plan gate, while AskRequest remains a
 	// separate user decision and deny rules still run before approval handling.
@@ -215,10 +223,11 @@ type approvalReply struct {
 }
 
 type pendingApproval struct {
-	tool      string
-	subject   string
-	autoDrain bool
-	reply     chan approvalReply
+	tool         string
+	subject      string
+	autoDrain    bool
+	manualReview bool
+	reply        chan approvalReply
 }
 
 func (c *Controller) pauseState() (bool, chan struct{}) {
@@ -287,6 +296,8 @@ func (c *Controller) Paused() bool {
 type pendingAsk struct {
 	questions []event.AskQuestion
 	reply     chan []event.AskAnswer
+	turn      string
+	format    func([]event.AskAnswer) string
 }
 
 // promptSequence is shared by every Controller in the process. Prompt IDs
@@ -403,7 +414,7 @@ func New(opts Options) *Controller {
 		runner:                     opts.Runner,
 		executor:                   opts.Executor,
 		sink:                       sink,
-		policy:                     opts.Policy,
+		policy:                     opts.Policy.WithUpdates(),
 		label:                      opts.Label,
 		systemPrompt:               opts.SystemPrompt,
 		sessionDir:                 opts.SessionDir,
@@ -567,7 +578,7 @@ func (c *Controller) refreshCheckpointEpochLocked() {
 // it finishes (Err set on failure; nil also for a user Cancel). A no-op if a
 // turn is already in flight.
 func (c *Controller) runGuarded(body func(ctx context.Context) error) {
-	c.mu.Lock()
+	c.lockTurnStart()
 	if c.retired {
 		c.mu.Unlock()
 		c.notice(ErrControllerRetired.Error())
@@ -675,7 +686,7 @@ func (c *Controller) RunTurn(ctx context.Context, input string) (err error) {
 	ctx, endTurn := agent.WithParentTurn(ctx)
 	ctx = c.workMonitorContext(ctx)
 	defer endTurn()
-	c.mu.Lock()
+	c.lockTurnStart()
 	if c.retired {
 		c.mu.Unlock()
 		cancel()
@@ -759,6 +770,25 @@ func (c *Controller) acquireTurnLease(ctx context.Context) (func(), error) {
 	return c.turnLease(ctx, path)
 }
 
+func (c *Controller) resetPlanner(sessionChanged bool) {
+	if sessionChanged {
+		// A pending approval holds the old map. Never let its late reply
+		// grant access to a successor session, even without a planner.
+		c.mu.Lock()
+		c.granted = make(map[string]bool)
+		c.mu.Unlock()
+	}
+	if coordinator, ok := c.runner.(*agent.Coordinator); ok {
+		coordinator.ResetPlanner()
+	}
+}
+
+func (c *Controller) setExecutorSession(s *agent.Session) {
+	changed := s == nil || c.SessionIdentity() != s.ConversationID()
+	c.executor.SetSession(s)
+	c.resetPlanner(changed)
+}
+
 func (c *Controller) refreshSessionFromDisk() {
 	if c.executor == nil {
 		return
@@ -776,9 +806,13 @@ func (c *Controller) refreshSessionFromDisk() {
 	disk := loaded.Snapshot()
 	current := c.executor.Session().Snapshot()
 	if len(disk) == len(current) && (len(disk) == 0 || sameMessageBoundary(disk[len(disk)-1], current[len(current)-1])) {
-		return
+		// A background controller can replace a conversation at the same
+		// path with an equally long transcript and identical final answer.
+		if loaded.ConversationID() == c.SessionIdentity() {
+			return
+		}
 	}
-	c.executor.SetSession(loaded)
+	c.setExecutorSession(c.resumedContext(loaded))
 }
 
 func sameMessageBoundary(a, b provider.Message) bool {
@@ -1496,7 +1530,20 @@ func (c *Controller) Approve(id string, allow, session, persist bool) {
 // silent gate and a nil asker from setup.
 func (c *Controller) EnableInteractiveApproval() {
 	if c.executor != nil {
-		c.executor.SetGate(c.newInteractiveGate())
+		c.mu.Lock()
+		enabled := c.interactiveGateEnabled
+		c.interactiveGateEnabled = true
+		c.mu.Unlock()
+		if !enabled {
+			c.refreshInteractiveGate(false)
+		}
+		if c.reg != nil {
+			_, ask := c.reg.Get("ask")
+			_, registered := c.reg.Get("request_user_input_async")
+			if ask && !registered {
+				agent.RegisterInteractiveTools(c.reg)
+			}
+		}
 		c.executor.SetAsker(c)
 	}
 }
@@ -1513,21 +1560,24 @@ func normalizeToolApprovalMode(mode string) string {
 }
 
 func (c *Controller) newInteractiveGate() *permission.Gate {
-	policy := c.policy
+	policy := c.policy.Snapshot()
 	c.mu.Lock()
 	mode := normalizeToolApprovalMode(c.toolApprovalMode)
 	c.mu.Unlock()
-	switch mode {
-	case ToolApprovalAuto, ToolApprovalYolo:
-		policy.Mode = permission.Allow
-	default:
-		policy.Mode = permission.Ask
+	if policy.Mode != permission.Deny {
+		switch mode {
+		case ToolApprovalAuto, ToolApprovalYolo:
+			policy.Mode = permission.Allow
+		default:
+			policy.Mode = permission.Ask
+		}
 	}
 	gate := permission.NewGate(policy, gateApprover{c})
 	if mode == ToolApprovalAuto {
 		gate.AutoReviewer = c
+		gate.Approver = autoGateApprover{gateApprover{c}, policy}
 	}
-	if mode == ToolApprovalYolo {
+	if mode == ToolApprovalYolo && policy.Mode != permission.Deny {
 		gate.Bypass = true
 	}
 	gate.OnRemember = func(rule string) {
@@ -1538,10 +1588,22 @@ func (c *Controller) newInteractiveGate() *permission.Gate {
 	return gate
 }
 
-func (c *Controller) refreshInteractiveGate() {
+func (c *Controller) refreshInteractiveGate(revokeGrants bool) {
+	c.gateMu.Lock()
+	defer c.gateMu.Unlock()
+	c.applyInteractiveGateLocked(revokeGrants, false)
+}
+
+func (c *Controller) applyInteractiveGateLocked(revokeGrants, relaxing bool) {
 	if c.executor != nil {
-		c.executor.SetGate(c.newInteractiveGate())
+		gate := c.newInteractiveGate()
+		if relaxing {
+			c.executor.RelaxApproval(gate)
+		} else {
+			c.executor.SetGate(gate)
+		}
 	}
+	c.resetPlanner(revokeGrants)
 }
 
 // Steer queues mid-turn guidance without interrupting the in-flight request.
@@ -1593,6 +1655,10 @@ func (c *Controller) Ask(ctx context.Context, questions []event.AskQuestion) ([]
 	defer c.promptMu.Unlock()
 
 	c.mu.Lock()
+	if len(c.asks) > 0 {
+		c.mu.Unlock()
+		return nil, errors.New("an optional question is pending; wait for the user before asking another")
+	}
 	id := nextPromptID()
 	reply := make(chan []event.AskAnswer, 1)
 	c.asks[id] = pendingAsk{questions: questions, reply: reply}
@@ -1617,6 +1683,16 @@ func (c *Controller) AnswerQuestion(id string, answers []event.AskAnswer) {
 	c.mu.Lock()
 	pending, ok := c.asks[id]
 	delete(c.asks, id)
+	if ok && pending.format != nil {
+		active := c.running && !c.cancelRequested && c.activeTurnID == pending.turn && c.activeContext != nil && c.activeContext.Err() == nil
+		if active && len(answers) > 0 && c.executor != nil {
+			text := pending.format(answers)
+			// Admission and the end-of-turn seal share the executor's steer lock.
+			c.executor.TrySteerRich(agent.RichInput{Text: text}, text, nil, id)
+		}
+		c.mu.Unlock()
+		return
+	}
 	c.mu.Unlock()
 	if ok {
 		pending.reply <- answers // buffered, never blocks
@@ -1627,22 +1703,23 @@ func (c *Controller) AnswerQuestion(id string, answers []event.AskAnswer) {
 // prompt currently blocking the run loop. A frontend that reconnected or reloaded
 // after the original event has no way to rebuild its approval/ask modal otherwise,
 // so the blocked gate goroutine stays stuck forever while the session shows a
-// "waiting" status with no actionable prompt. promptMu serialises Ask and
-// requestApproval, so in practice at most one prompt is outstanding; the loops
-// stay general so a future concurrent prompt would still replay correctly.
+// "waiting" status with no actionable prompt. Optional questions can coexist
+// with an approval; the client prioritizes the permission decision.
 func (c *Controller) ReplayPendingPrompts() {
 	c.mu.Lock()
 	approvals := make([]event.Approval, 0, len(c.approvals))
 	for id, p := range c.approvals {
+		c.approvalReplays.Add(1)
 		approvals = append(approvals, event.Approval{ID: id, Tool: p.tool, Subject: p.subject})
 	}
 	asks := make([]event.Ask, 0, len(c.asks))
 	for id, p := range c.asks {
-		asks = append(asks, event.Ask{ID: id, Questions: p.questions})
+		asks = append(asks, event.Ask{ID: id, Async: p.format != nil, Questions: p.questions})
 	}
 	c.mu.Unlock()
 	for _, a := range approvals {
 		c.sink.Emit(event.Event{Kind: event.ApprovalRequest, Approval: a})
+		c.approvalReplays.Done()
 	}
 	for _, a := range asks {
 		c.sink.Emit(event.Event{Kind: event.AskRequest, Ask: a})
@@ -1769,7 +1846,7 @@ func (c *Controller) Compact(ctx context.Context, instructions string) (err erro
 	ctx, endTurn := agent.WithParentTurn(ctx)
 	ctx = c.workMonitorContext(ctx)
 	defer endTurn()
-	c.mu.Lock()
+	c.lockTurnStart()
 	if c.retired {
 		c.mu.Unlock()
 		cancel()
@@ -1842,7 +1919,7 @@ func (c *Controller) NewSession() error {
 		c.sessionPath = agent.NewSessionPath(c.sessionDir, c.label)
 		c.mu.Unlock()
 	}
-	c.executor.SetSession(agent.NewSession(c.systemPrompt))
+	c.setExecutorSession(agent.NewSession(c.systemPrompt))
 	c.rebindCheckpoints(c.SessionPath())
 	c.mu.Lock()
 	c.planMode = false
@@ -1881,7 +1958,7 @@ func (c *Controller) ClearSession() error {
 		c.sessionPath = agent.NewSessionPath(c.sessionDir, c.label)
 		c.mu.Unlock()
 	}
-	c.executor.SetSession(agent.NewSession(c.systemPrompt))
+	c.setExecutorSession(agent.NewSession(c.systemPrompt))
 	c.rebindCheckpoints(c.SessionPath())
 	c.mu.Lock()
 	c.startedOnce = true
@@ -1981,7 +2058,7 @@ func (c *Controller) Rewind(turn int, scope RewindScope) error {
 		if boundary > len(s.Messages) {
 			return c.rewindFail(fmt.Errorf("conversation rewind unavailable for turn %d: the conversation was compacted past this point", turn))
 		}
-		c.executor.SetSession(s.ClonePrefix(boundary))
+		c.setExecutorSession(s.ClonePrefix(boundary))
 		c.mu.Lock()
 		c.cpTurn = turn // renumber future turns from here; later turns are gone
 		for k := range c.cpBound {
@@ -2064,7 +2141,7 @@ func (c *Controller) forkNamed(turn int, name string, switchToFork bool) (string
 		return "", c.rewindFail(err)
 	}
 	if switchToFork {
-		c.executor.SetSession(sess)
+		c.setExecutorSession(sess)
 		c.mu.Lock()
 		c.sessionPath = newPath
 		c.mu.Unlock()
@@ -2121,7 +2198,7 @@ func (c *Controller) Branch(name string) (string, error) {
 	}); err != nil {
 		return "", c.rewindFail(err)
 	}
-	c.executor.SetSession(sess)
+	c.setExecutorSession(sess)
 	c.mu.Lock()
 	c.sessionPath = newPath
 	c.mu.Unlock()
@@ -2166,7 +2243,7 @@ func (c *Controller) SwitchBranch(ref string) (agent.BranchInfo, error) {
 		return agent.BranchInfo{}, c.rewindFail(err)
 	}
 	if c.executor != nil {
-		c.executor.SetSession(loaded)
+		c.setExecutorSession(c.resumedContext(loaded))
 	}
 	c.mu.Lock()
 	c.sessionPath = match.Path
@@ -2261,11 +2338,27 @@ func (c *Controller) summarizeAt(ctx context.Context, turn int, from bool) error
 	return nil
 }
 
+// The leading system message belongs to the host that assembled the tools.
+// Replace it only in model context, never in the user's display or usage log.
+func (c *Controller) resumedContext(s *agent.Session) *agent.Session {
+	if s == nil || strings.TrimSpace(c.systemPrompt) == "" {
+		return s
+	}
+	msgs := s.Snapshot()
+	// Legacy files without a system entry have checkpoints indexed from
+	// their first user message. Supply the prefix on the wire only.
+	if len(msgs) == 0 || msgs[0].Role != provider.RoleSystem || msgs[0].Content == c.systemPrompt {
+		return s
+	}
+	msgs[0] = provider.Message{Role: provider.RoleSystem, Content: c.systemPrompt}
+	return s.WithContext(msgs)
+}
+
 // Resume seeds the session from a loaded transcript and pins the active file to
 // its path so auto-save keeps appending there.
 func (c *Controller) Resume(s *agent.Session, path string) {
 	if c.executor != nil {
-		c.executor.SetSession(s)
+		c.setExecutorSession(c.resumedContext(s))
 	}
 	c.mu.Lock()
 	c.sessionPath = path
@@ -2398,8 +2491,13 @@ func (c *Controller) snapshotActivityIfChanged(startMessages int) {
 // caller when no resume path applies).
 func (c *Controller) SetSessionPath(p string) {
 	c.mu.Lock()
+	changed := c.sessionPath != p
 	c.sessionPath = p
 	c.mu.Unlock()
+	if changed && c.executor != nil {
+		c.executor.ResetToolState()
+		c.resetPlanner(true)
+	}
 	c.rebindCheckpoints(p)
 }
 
@@ -2932,6 +3030,7 @@ func (c *Controller) Close() {
 	if c.jobs != nil {
 		c.jobs.Close() // cancel any still-running background jobs
 	}
+	c.resetPlanner(true)
 	if c.cleanup != nil {
 		c.cleanup()
 	}
@@ -2952,7 +3051,14 @@ func (c *Controller) SetToolApprovalMode(mode string) {
 	mode = normalizeToolApprovalMode(mode)
 	var pending []chan approvalReply
 
+	// Commit the comparison and the gate swap in the same order on every
+	// goroutine. Never mistake a concurrent downgrade for a relaxation.
+	c.gateMu.Lock()
 	c.mu.Lock()
+	previous := normalizeToolApprovalMode(c.toolApprovalMode)
+	refresh := !c.interactiveGateEnabled || previous != mode
+	relaxing := c.interactiveGateEnabled && (previous == ToolApprovalAsk || mode == ToolApprovalYolo)
+	c.interactiveGateEnabled = true
 	c.toolApprovalMode = mode
 	c.autoApproveTools = mode == ToolApprovalYolo
 	switch mode {
@@ -2963,7 +3069,10 @@ func (c *Controller) SetToolApprovalMode(mode string) {
 	}
 	c.mu.Unlock()
 
-	c.refreshInteractiveGate()
+	if refresh {
+		c.applyInteractiveGateLocked(false, relaxing)
+	}
+	c.gateMu.Unlock()
 	for _, reply := range pending {
 		reply <- approvalReply{allow: true}
 	}
@@ -2997,6 +3106,9 @@ func (c *Controller) SetTrustedAutomationAccess(on bool) {
 	pending := make([]chan approvalReply, 0, len(c.approvals))
 	if on {
 		for id, approval := range c.approvals {
+			if approval.manualReview || permission.RequiresExplicitApproval(approval.tool) {
+				continue
+			}
 			delete(c.approvals, id)
 			pending = append(pending, approval.reply)
 		}
@@ -3036,12 +3148,12 @@ func (c *Controller) SetMode(plan, autoApproveTools bool) {
 	}
 }
 
-// drainApprovalsLocked removes every pending approval gate and returns their
-// reply channels; caller holds c.mu and sends {allow:true} after unlocking.
+// drainApprovalsLocked returns only prompts the new mode can answer. The
+// caller holds c.mu and sends {allow:true} after unlocking.
 func (c *Controller) drainApprovalsLocked(includeExplicitAsk bool) []chan approvalReply {
 	pending := make([]chan approvalReply, 0, len(c.approvals))
 	for id, approval := range c.approvals {
-		if approval.tool == planApprovalTool {
+		if approval.manualReview || approval.tool == planApprovalTool || permission.RequiresExplicitApproval(approval.tool) {
 			continue
 		}
 		if !includeExplicitAsk && !approval.autoDrain {
@@ -3183,17 +3295,46 @@ func (c *Controller) refreshMemoryLocked() {
 // from the public Approve command (different signature, different direction).
 type gateApprover struct{ c *Controller }
 
+// In Auto, a fallback allow reaches the approver only when the reviewer
+// escalated it. Use the originating gate's snapshot, not the mode after a
+// tab switch. Explicit ask rules retain their existing mode semantics.
+type autoGateApprover struct {
+	gateApprover
+	policy permission.Policy
+}
+
+func (g autoGateApprover) Approve(ctx context.Context, tool, subject string, _ json.RawMessage) (bool, bool, error) {
+	decision, source := g.policy.DecideSubjectDetailed(tool, false, subject)
+	return g.approve(ctx, tool, subject, decision == permission.Allow && source == permission.DecisionFallback)
+}
+
 func (g gateApprover) Approve(ctx context.Context, tool, subject string, args json.RawMessage) (bool, bool, error) {
+	return g.approve(ctx, tool, subject, false)
+}
+
+func (g gateApprover) approve(ctx context.Context, tool, subject string, manualReview bool) (bool, bool, error) {
 	// Auto-allow without prompting while executing a just-approved plan (the plan
 	// was the approval) or while YOLO/full-access tool auto-approval is on. Deny
 	// rules already bit before this point, so they still block.
 	g.c.mu.Lock()
-	auto := g.c.approvalBypassAllowsLocked(tool)
+	auto := !manualReview && g.c.approvalBypassAllowsLocked(tool)
 	g.c.mu.Unlock()
 	if auto {
 		return true, false, nil
 	}
-	return g.c.requestApproval(ctx, tool, subject)
+	// A background task may keep doing already-permitted work, but cannot
+	// move an approval dialog into a later, unrelated user turn.
+	if _, origin := agent.ParentTurn(ctx); origin != nil {
+		if origin.Err() != nil {
+			return false, false, nil
+		}
+		promptCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(origin, cancel)
+		defer stop()
+		defer cancel()
+		ctx = promptCtx
+	}
+	return g.c.requestApprovalWithReview(ctx, tool, subject, manualReview)
 }
 
 const riskReviewTimeout = 3 * time.Second
@@ -3204,14 +3345,26 @@ func (c *Controller) Review(ctx context.Context, tool, subject string, args json
 	model := c.riskModel
 	c.mu.Unlock()
 	started := time.Now()
-	if nilutil.IsNil(classifier) {
-		err := fmt.Errorf("risk classifier is not configured")
+	input := permission.RedactedRiskInput(tool, subject, args, readOnly)
+	if input.ManualReview {
+		c.recordRiskReview(permission.RiskAssessment{Level: permission.RiskHigh}, model, started, "manual_review", nil)
+		return false, nil
+	}
+	failure := func(err error) (bool, error) {
+		if permission.IsFileMutationTool(tool) && ctx.Err() == nil {
+			// Gate treats a review error as the legacy automatic fallback.
+			// A write with undisclosed content must go to a human instead.
+			c.recordRiskReview(permission.RiskAssessment{}, model, started, "manual_review", err)
+			return false, nil
+		}
 		c.recordRiskReview(permission.RiskAssessment{}, model, started, "fallback_allow", err)
 		return false, err
 	}
+	if nilutil.IsNil(classifier) {
+		return failure(fmt.Errorf("risk classifier is not configured"))
+	}
 	reviewCtx, cancel := context.WithTimeout(ctx, riskReviewTimeout)
 	defer cancel()
-	input := permission.RedactedRiskInput(tool, subject, args, readOnly)
 	var assessment permission.RiskAssessment
 	var err error
 	if attributed, ok := classifier.(interface {
@@ -3223,8 +3376,7 @@ func (c *Controller) Review(ctx context.Context, tool, subject string, args json
 		assessment, err = classifier.Assess(reviewCtx, input)
 	}
 	if err != nil {
-		c.recordRiskReview(permission.RiskAssessment{}, model, started, "fallback_allow", err)
-		return false, err
+		return failure(err)
 	}
 	result := "auto_allow"
 	autoAllow := assessment.Level == permission.RiskLow || assessment.Level == permission.RiskMedium
@@ -3246,7 +3398,7 @@ func (c *Controller) recordRiskReview(assessment permission.RiskAssessment, mode
 		Result:     result,
 		ErrorType:  errorType,
 	})
-	if err != nil {
+	if err != nil && result == "fallback_allow" {
 		c.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: fmt.Sprintf("Automatic risk review failed; preserving the existing auto-approval fallback (%s).", errorType)})
 	}
 }
@@ -3469,6 +3621,10 @@ func parseRewind(args string, cps []checkpoint.Meta) (int, RewindScope, error) {
 // answers or ctx is cancelled. A prior session grant for the same approval scope
 // short-circuits. promptMu serialises outstanding prompts.
 func (c *Controller) requestApproval(ctx context.Context, tool, subject string) (bool, bool, error) {
+	return c.requestApprovalWithReview(ctx, tool, subject, false)
+}
+
+func (c *Controller) requestApprovalWithReview(ctx context.Context, tool, subject string, manualReview bool) (bool, bool, error) {
 	c.mu.Lock()
 	if c.trustedAutomationConfigured && !c.trustedAutomationAccess {
 		notify := c.automationAccessNoticeTurn != c.turn
@@ -3482,7 +3638,7 @@ func (c *Controller) requestApproval(ctx context.Context, tool, subject string) 
 	// YOLO/full access and the just-approved-plan execution window auto-allow
 	// approval-gated tools without prompting. Plan approval is a user decision,
 	// not a tool permission, so it deliberately stays interactive.
-	if c.approvalBypassAllowsLocked(tool) || c.sessionGrantAllowsLocked(tool, subject) {
+	if !manualReview && (c.approvalBypassAllowsLocked(tool) || c.sessionGrantAllowsLocked(tool, subject)) {
 		c.mu.Unlock()
 		return true, false, nil
 	}
@@ -3495,17 +3651,31 @@ func (c *Controller) requestApproval(ctx context.Context, tool, subject string) 
 
 	// Re-check the grant: a session grant may have landed while we queued behind
 	// another prompt for the same subject.
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
 	c.mu.Lock()
-	if c.approvalBypassAllowsLocked(tool) || c.sessionGrantAllowsLocked(tool, subject) {
+	if !manualReview && (c.approvalBypassAllowsLocked(tool) || c.sessionGrantAllowsLocked(tool, subject)) {
 		c.mu.Unlock()
 		return true, false, nil
 	}
 	id := nextPromptID()
 	reply := make(chan approvalReply, 1)
-	c.approvals[id] = pendingApproval{tool: tool, subject: subject, autoDrain: c.autoApprovalWouldAllowLocked(tool, subject), reply: reply}
+	// A late reply belongs to the session that created the prompt.
+	grants := c.granted
+	c.approvals[id] = pendingApproval{
+		tool: tool, subject: subject, reply: reply, manualReview: manualReview,
+		autoDrain: !manualReview && c.autoApprovalWouldAllowLocked(tool, subject),
+	}
 	c.mu.Unlock()
 
 	c.sink.Emit(event.Event{Kind: event.ApprovalRequest, Approval: event.Approval{ID: id, Tool: tool, Subject: subject}})
+	// Complete after the actual reply (including mode drains) or cancellation,
+	// before releasing promptMu to the next request. Never emit under c.mu.
+	defer func() {
+		c.approvalReplays.Wait()
+		c.sink.Emit(event.Event{Kind: event.ApprovalResolved, Approval: event.Approval{ID: id}})
+	}()
 	// The agent now needs the user's attention; a Notification hook can ping an
 	// external channel (desktop notice, phone) while the run blocks on the reply.
 	if subject != "" {
@@ -3519,13 +3689,16 @@ func (c *Controller) requestApproval(ctx context.Context, tool, subject string) 
 		// Plan approvals are one-shot — never persist a session grant for them, or
 		// every future plan would auto-approve.
 		if r.allow && r.session && tool != planApprovalTool {
-			rule := permission.SessionGrantRuleForScope(tool, subject)
-			c.mu.Lock()
-			c.granted[rule] = true
-			c.mu.Unlock()
+			if rule := permission.SessionGrantRuleForScope(tool, subject); rule != "" {
+				c.mu.Lock()
+				grants[rule] = true
+				c.mu.Unlock()
+			}
 		}
 		if r.allow && r.persist && tool != planApprovalTool && c.onRemember != nil {
-			c.emitRememberResult(c.onRemember(permission.RememberRuleForScope(tool, subject)))
+			if rule := permission.RememberRuleForScope(tool, subject); rule != "" {
+				c.emitRememberResult(c.onRemember(rule))
+			}
 		}
 		return r.allow, false, nil
 	case <-ctx.Done():
@@ -3537,6 +3710,9 @@ func (c *Controller) requestApproval(ctx context.Context, tool, subject string) 
 }
 
 func (c *Controller) approvalBypassAllowsLocked(tool string) bool {
+	if permission.RequiresExplicitApproval(tool) {
+		return false
+	}
 	computerUseApproved := c.trustedComputerUseAccess && strings.HasPrefix(tool, "computer_")
 	return c.trustedAutomationAccess || computerUseApproved || (tool != planApprovalTool && (c.toolApprovalMode == ToolApprovalYolo || c.approvedPlanAutoApproveTools))
 }
@@ -3550,7 +3726,7 @@ func (c *Controller) SetTrustedComputerUseAccess(on bool) {
 	pending := make([]chan approvalReply, 0)
 	if on {
 		for id, approval := range c.approvals {
-			if strings.HasPrefix(approval.tool, "computer_") {
+			if !approval.manualReview && strings.HasPrefix(approval.tool, "computer_") {
 				delete(c.approvals, id)
 				pending = append(pending, approval.reply)
 			}
@@ -3566,8 +3742,10 @@ func (c *Controller) autoApprovalWouldAllowLocked(tool, subject string) bool {
 	if tool == planApprovalTool {
 		return false
 	}
-	policy := c.policy
-	policy.Mode = permission.Allow
+	policy := c.policy.Snapshot()
+	if policy.Mode != permission.Deny {
+		policy.Mode = permission.Allow
+	}
 	return policy.DecideSubject(tool, false, subject) == permission.Allow
 }
 

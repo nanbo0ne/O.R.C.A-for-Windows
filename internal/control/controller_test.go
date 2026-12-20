@@ -495,6 +495,53 @@ func TestApprovalSessionGrantKeepsPolicyDenyPrecedence(t *testing.T) {
 
 // TestApprovalCtxCancel ensures a cancelled turn unblocks the gate with an error
 // (rather than hanging) when no one answers.
+func TestApprovalBoundToOriginatingTurn(t *testing.T) {
+	c, ids, prompts := approvalIDs()
+	parent, end := agent.WithParentTurn(t.Context())
+	defer end()
+	// A job runs on an independent context after dispatch.
+	bg, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	done := make(chan bool, 1)
+	ask := func() {
+		allow, _, _ := (gateApprover{c}).Approve(bg, "bash", "echo synthetic", nil)
+		done <- allow
+	}
+	go ask()
+	var oldID string
+	select {
+	case oldID = <-ids:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no prompt in original turn")
+	}
+	end()
+	select {
+	case allowed := <-done:
+		if allowed {
+			t.Fatal("orphaned request granted")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending approval outlived original turn")
+	}
+	c.Approve(oldID, true, true, false)
+	go ask()
+	select {
+	case allowed := <-done:
+		if allowed || *prompts != 1 {
+			t.Fatal("stale approval or repeated prompt from a former turn")
+		}
+	case <-ids:
+		t.Fatal("former turn prompted the user again")
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired parent remained blocked")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.approvals) != 0 || len(c.granted) != 0 {
+		t.Fatal("expired approval leaked into the next turn")
+	}
+}
+
 func TestApprovalCtxCancel(t *testing.T) {
 	c := New(Options{Sink: event.Discard})
 	ctx, cancel := context.WithCancel(context.Background())

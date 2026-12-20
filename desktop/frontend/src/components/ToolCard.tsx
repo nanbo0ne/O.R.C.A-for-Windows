@@ -3,7 +3,7 @@ import { CodeViewer } from "./CodeViewer";
 import { DiffView } from "./DiffView";
 import { ProcessCard, ProcessStatusIcon, type ProcessState, type ProcessTone } from "./ProcessCard";
 import { useT } from "../lib/i18n";
-import { diffsFor, subjectOf, summarize } from "../lib/tools";
+import { diffsFor, subjectOf, summarize, toolArgsForDisplay } from "../lib/tools";
 import { useShellExpand } from "../lib/shellExpand";
 import type { Item } from "../lib/useController";
 
@@ -77,7 +77,8 @@ export const ToolCard = memo(function ToolCard({ item, subcalls, livePulse = fal
   // single chevron now collapses the whole subagent tree to one line.  Open by
   // default while the sub-agent is still running so the user can watch it
   // progress; closed by default once it settles.
-  const hasArgsOrOutput = diffs.length === 0 && (!!item.args || !!item.output);
+  const displayArgs = toolArgsForDisplay(item.name, item.args || "");
+  const hasArgsOrOutput = diffs.length === 0 && (!!displayArgs || !!item.output);
   const [open, setOpen] = useState(() => {
     if (hasNested) return item.status === "running";
     return false;
@@ -161,7 +162,7 @@ export const ToolCard = memo(function ToolCard({ item, subcalls, livePulse = fal
       {/* Non-shell body: args + output, gated by open */}
       {!shellPreview && hasArgsOrOutput && (
         <div className="tool__body" data-ui-surface="content">
-          {item.args && <CodeViewer value={pretty(item.args)} language="json" maxHeight={180} />}
+          {displayArgs && <CodeViewer value={pretty(displayArgs)} language="json" maxHeight={180} />}
           {item.output && (
             <>
               <CodeViewer value={item.output} maxHeight={280} />

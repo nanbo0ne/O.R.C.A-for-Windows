@@ -197,7 +197,11 @@ func resolveTaskImages(ctx context.Context, workspace string, names []string, mo
 		raw, _ := base64.StdEncoding.DecodeString(image.Data)
 		manifest = append(manifest, map[string]any{"path": image.Path, "bytes": image.Size, "sha256": fmt.Sprintf("%x", sha256.Sum256(raw))})
 	}
-	if err := checkTaskImagePermission(ctx, gate, "image_send", map[string]any{"path": model, "destination_model": model, "images": manifest}); err != nil {
+	args, err := agent.TaskImageSendArgs(ctx, model, manifest)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := checkTaskImagePermission(ctx, gate, "image_send", args); err != nil {
 		return nil, 0, err
 	}
 	// Snapshot the exact approved bytes, never reopen their source after approval.

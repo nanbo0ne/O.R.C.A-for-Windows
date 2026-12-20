@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/proxy"
 
@@ -267,9 +268,22 @@ func (wf webFetch) Execute(ctx context.Context, args json.RawMessage) (string, e
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, webFetchMaxRead))
+	return webFetchText(resp)
+}
+
+func webFetchText(resp *http.Response) (string, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, webFetchMaxRead+1))
 	if err != nil {
 		return "", fmt.Errorf("read body: %w", err)
+	}
+	var warning string
+	if len(body) > webFetchMaxRead {
+		n := webFetchMaxRead
+		for webFetchMaxRead-n < utf8.UTFMax-1 && !utf8.RuneStart(body[n]) {
+			n--
+		}
+		body = body[:n]
+		warning = "\n\n[web_fetch response truncated at 1 MiB before extraction; use a more specific URL or a paginated endpoint]"
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -279,10 +293,10 @@ func (wf webFetch) Execute(ctx context.Context, args json.RawMessage) (string, e
 	}
 	out = strings.TrimSpace(out)
 	if out == "" {
-		return fmt.Sprintf("(empty body — status %s)", resp.Status), nil
+		return fmt.Sprintf("(empty body — status %s)", resp.Status) + warning, nil
 	}
 	header := fmt.Sprintf("status %s · %s · %d bytes\n\n", resp.Status, contentTypeShort(ct), len(body))
-	return header + out, nil
+	return header + out + warning, nil
 }
 
 // looksLikeHTML lets servers that misreport Content-Type still hit the HTML
@@ -297,8 +311,9 @@ func looksLikeHTML(s string) bool {
 }
 
 var (
-	scriptStyle = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(?:script|style)>`)
-	htmlComment = regexp.MustCompile(`(?s)<!--.*?-->`)
+	// A truncated page may have lost its closing tag or comment delimiter.
+	scriptStyle = regexp.MustCompile(`(?is)<(script|style)\b[^>]*>.*?(?:</(?:script|style)>|\z)`)
+	htmlComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)`)
 	anyTag      = regexp.MustCompile(`(?s)<[^>]+>`)
 	multiBlank  = regexp.MustCompile(`\n[\t ]*\n([\t ]*\n)+`)
 	trailingWS  = regexp.MustCompile(`[\t ]+\n`)

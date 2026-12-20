@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ArrowDown, Info, X } from "lucide-react";
-import { app } from "../lib/bridge";
+import { app, waitForDesktopTab } from "../lib/bridge";
 import { useI18n } from "../lib/i18n";
 import { clampMonitorHeight, emptyMonitor, monitorChange, monitorTimeline, monitorViewportFits, nearEnd, observedLanes, reduceMonitor } from "../lib/workMonitor";
 import { workMonitorLabels, workMonitorPhase } from "../lib/workMonitorLabels";
@@ -8,6 +8,16 @@ import type { MonitorEntry } from "../lib/workMonitor";
 import { PhaseDrum } from "./PhaseDrum";
 import { phaseSector } from "../lib/phaseDrum";
 import "./work-monitor.css";
+
+// Older bridges may send raw, malformed or truncated stdin and echo it in
+// output. Do not put either string in React state, even in closed details.
+function safeToolEntry(entry: MonitorEntry): MonitorEntry {
+  if (entry.kind !== "tool") return entry;
+  const tool = entry.data as {name?: string; id?: string; kind?: string; failed?: boolean; partial?: boolean} | undefined;
+  if (typeof tool?.name !== "string" || tool.name.toLowerCase() !== "write_stdin") return entry;
+  const {id, name, kind, failed, partial} = tool;
+  return {...entry, incomplete: true, data: {id, name, kind, failed, partial}};
+}
 
 function useMonitor(tabId: string) {
   const [state, setState] = useState(emptyMonitor);
@@ -32,14 +42,20 @@ function useMonitor(tabId: string) {
         if (stopped || document.hidden) return;
         if (snapshot.expired) { setError("expired"); void unsubscribe(generation); return; }
         cursor = snapshot.cursor;
-        setState(previous => reduceMonitor(previous, snapshot, tabId));
+        const safe = {...snapshot, entries: (snapshot.entries ?? []).map(safeToolEntry)};
+        setState(previous => reduceMonitor(previous, safe, tabId));
         timer = setTimeout(() => void poll(), 250);
       } catch {
         if (!stopped) setError("failed");
         void unsubscribe(generation);
       }
     };
-    void monitorChange(() => app.MonitorSubscribe!(tabId)).then(snapshot => {
+    void monitorChange(async () => {
+      await waitForDesktopTab();
+      if (stopped || document.hidden) return;
+      return app.MonitorSubscribe!(tabId);
+    }).then(snapshot => {
+      if (!snapshot) return;
       generation = snapshot.generation;
       if (stopped || document.hidden) { void unsubscribe(generation); return; }
       setState(emptyMonitor(generation)); void poll();
@@ -62,9 +78,16 @@ function Payload({ data }: { data: unknown }) {
 function Entry({ entry, locale }: { entry: MonitorEntry; locale: string }) {
   const l = workMonitorLabels(locale);
   const data = entry.data as { channel?: string; text?: string } | undefined;
+  const tool = entry.kind === "tool" && entry.data && typeof entry.data === "object"
+    ? entry.data as Record<string, unknown> : undefined;
+  const {args, output, ...metadata} = tool ?? {};
   return <section className="work-monitor__entry">
     <header title={entry.requestId || l.turnLevel}>#{entry.seq}{entry.seqEnd ? `-${entry.seqEnd}` : ""} {data?.channel ? workMonitorPhase(data.channel, locale) : entry.kind} {entry.incomplete && <strong>{l.partial}</strong>}</header>
-    {entry.kind === "response" ? <pre>{data?.text}</pre> : <Payload data={entry.data} />}
+    {entry.kind === "response" ? <pre>{data?.text}</pre> : <Payload data={tool ? metadata : entry.data} />}
+    {tool && Boolean(args || output) && <details>
+      <summary>{l.details}</summary>
+      <Payload data={{args, output}} />
+    </details>}
   </section>;
 }
 
@@ -89,6 +112,9 @@ function WorkMonitorPane({ tabId, onClose }: WorkMonitorProps) {
   const { state, error } = useMonitor(tabId);
   const [selected, setSelected] = useState(0);
   const [height, setHeight] = useState(() => clampMonitorHeight(320, window.innerHeight));
+  const paneRef = useRef<HTMLElement>(null);
+  const [limit, setLimit] = useState(() => clampMonitorHeight(620, window.innerHeight));
+  const shownHeight = Math.min(height, limit);
   const [follow, setFollow] = useState(true);
   const drag = useRef<{ y: number; height: number } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -105,18 +131,31 @@ function WorkMonitorPane({ tabId, onClose }: WorkMonitorProps) {
   const incomplete = loss > 0 || state.entries.some(e => e.incomplete);
   const requestData = request?.data as { body?: Record<string, unknown> } | undefined;
   useEffect(() => {
-    const resized = () => setHeight(h => clampMonitorHeight(h, window.innerHeight));
-    window.addEventListener("resize", resized); return () => window.removeEventListener("resize", resized);
+    const pane = paneRef.current;
+    const tree = pane?.parentElement?.querySelector<HTMLElement>(".sidebar__section--projects");
+    if (!pane || !tree) return;
+    const measure = () => {
+      // Flex shrink can cap the pane before 65vh. Base keyboard/drag input on its real limit.
+      const minTree = parseFloat(getComputedStyle(tree).minHeight) || 0;
+      const available = pane.getBoundingClientRect().height + tree.getBoundingClientRect().height - minTree;
+      setLimit(clampMonitorHeight(Math.floor(available), window.innerHeight));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(tree);
+    observer.observe(pane);
+    measure();
+    return () => observer.disconnect();
   }, []);
+  const resizeTo = (value: number) => setHeight(Math.min(limit, clampMonitorHeight(value, window.innerHeight)));
   useEffect(() => { if (follow && contentRef.current) contentRef.current.scrollTop = contentRef.current.scrollHeight; }, [state.cursor, follow]);
-  return <section className="work-monitor" style={{ height }} aria-label={l.name}>
+  return <section className="work-monitor" ref={paneRef} style={{ height: shownHeight }} aria-label={l.name}>
     <div className="work-monitor__resize" role="separator" aria-label={l.resize} aria-orientation="horizontal" tabIndex={0}
-      aria-valuemin={140} aria-valuemax={clampMonitorHeight(620, window.innerHeight)} aria-valuenow={height}
-      onPointerDown={e => { e.preventDefault(); drag.current = { y: e.clientY, height }; e.currentTarget.setPointerCapture(e.pointerId); }}
-      onPointerMove={e => { if (drag.current) setHeight(clampMonitorHeight(drag.current.height + drag.current.y - e.clientY, window.innerHeight)); }}
+      aria-valuemin={140} aria-valuemax={limit} aria-valuenow={shownHeight}
+      onPointerDown={e => { e.preventDefault(); drag.current = { y: e.clientY, height: shownHeight }; e.currentTarget.setPointerCapture(e.pointerId); }}
+      onPointerMove={e => { if (drag.current) resizeTo(drag.current.height + drag.current.y - e.clientY); }}
       onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
       onDoubleClick={() => setHeight(clampMonitorHeight(320, window.innerHeight))}
-      onKeyDown={e => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); setHeight(h => clampMonitorHeight(h + (e.key === "ArrowUp" ? 16 : -16), window.innerHeight)); } }} />
+      onKeyDown={e => { if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); resizeTo(shownHeight + (e.key === "ArrowUp" ? 16 : -16)); } }} />
     <header className="work-monitor__heading"><Activity size={14} /><span>{l.name}</span>
       <span className="work-monitor__badge" title={`${l.limits}\n${l.observed}: ${lanes.tools} ${l.tools}, ${lanes.children} ${l.children}`}>{incomplete ? l.partial : l.filtered}</span>
       <button type="button" title={l.close} aria-label={l.close} onClick={onClose}><X size={14} /></button>
