@@ -428,7 +428,9 @@ func (s *Session) UsageStats() SessionStats {
 	v.LatestTurn = s.usage.latestPerformance()
 	var ttft, decode float64
 	var output, reasoningKnown, promptKnown, completionKnown, cacheKnown, totalKnown int
-	for _, r := range s.usage.Requests {
+	// Sum fractional timings in receipt order so clones and reloads agree bit for bit.
+	for _, id := range s.usage.Order {
+		r := s.usage.Requests[id]
 		if r.DurationMs != nil {
 			v.ModelDurationMs += *r.DurationMs
 			v.ModelDurationSampleCount++

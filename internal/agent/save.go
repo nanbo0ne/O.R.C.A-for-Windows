@@ -112,6 +112,7 @@ func LoadSession(path string) (*Session, error) {
 		}
 		if len(s.Messages) == 0 && m.Usage != nil {
 			s.usage = *m.Usage
+			s.usage.restoreReceiptOrder()
 		}
 		if len(s.Messages) == 0 && m.Display != nil {
 			if m.Display.Version != 1 {
@@ -125,6 +126,27 @@ func LoadSession(path string) (*Session, error) {
 		return nil, fmt.Errorf("display history/context length mismatch")
 	}
 	return s, nil
+}
+
+// Keep the recorded order authoritative, but account for each stored receipt
+// exactly once even if the index is incomplete. Preserve the known latest ID.
+func (u *sessionUsage) restoreReceiptOrder() {
+	seen := make(map[string]bool, len(u.Requests))
+	order := u.Order[:0]
+	for _, id := range u.Order {
+		if _, ok := u.Requests[id]; ok && !seen[id] {
+			seen[id] = true
+			order = append(order, id)
+		}
+	}
+	var missing []string
+	for id := range u.Requests {
+		if !seen[id] {
+			missing = append(missing, id)
+		}
+	}
+	sort.Strings(missing)
+	u.Order = append(missing, order...)
 }
 
 // SessionInfo summarises a saved session for the --resume picker: where it is on

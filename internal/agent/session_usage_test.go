@@ -465,6 +465,32 @@ func TestSessionUsageCancellationDiagnosticRestoreAndNewRequestID(t *testing.T) 
 	}
 }
 
+func TestSessionUsageRestoresIncompleteReceiptOrder(t *testing.T) {
+	u := sessionUsage{
+		Requests: map[string]RequestReceipt{"a": {}, "b": {}, "c": {}},
+		Order:    []string{"c", "invalid", "c"},
+	}
+	u.restoreReceiptOrder()
+	if !slices.Equal(u.Order, []string{"a", "b", "c"}) {
+		t.Fatalf("restored order: %v", u.Order)
+	}
+}
+
+func TestSessionUsageStableReceiptOrder(t *testing.T) {
+	s := NewSession("fixture")
+	var sum float64
+	for i, ms := range []float64{0.1, 0.2, 0.3} {
+		sum += ms
+		s.RecordRequest(RequestReceipt{ID: fmt.Sprint(i), DurationMs: measured(ms), TTFTMs: measured(ms)})
+	}
+	for range 64 {
+		v := s.UsageStats()
+		if v.ModelDurationMs != sum || v.AverageTTFTMs == nil || *v.AverageTTFTMs != sum/3 {
+			t.Fatalf("receipt order changed: duration %.17g, want %.17g", v.ModelDurationMs, sum)
+		}
+	}
+}
+
 func TestSessionUsageBranchPrefixesAndHistoryDoNotShareOrLoseReceipts(t *testing.T) {
 	p := testutil.NewMock("fixture",
 		testutil.Turn{ToolCalls: []provider.ToolCall{{ID: "fixture-tool", Name: "echo", Arguments: `{"text":"fixture"}`}}, Usage: &provider.Usage{PromptTokens: 3, CompletionTokens: 6}},
