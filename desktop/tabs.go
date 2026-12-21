@@ -863,6 +863,7 @@ func (s *tabEventSink) RecordRiskReviewAudit(audit event.RiskReviewAudit) {
 func (s *tabEventSink) Emit(e event.Event) {
 	var sourceID string
 	var wireCtx context.Context
+	var composition *agent.ContextComposition
 	if s.app != nil {
 		s.app.mu.RLock()
 		wireCtx = s.ctx
@@ -925,6 +926,9 @@ func (s *tabEventSink) Emit(e event.Event) {
 		case event.TurnStarted:
 			s.recordTurnStarted()
 		case event.Usage:
+			if e.RequestID != "" {
+				composition = ctrl.ContextComposition(e.RequestID)
+			}
 			s.recordUsageTelemetry(e)
 		case event.TurnDone:
 			s.recordTurnDone()
@@ -935,6 +939,9 @@ func (s *tabEventSink) Emit(e event.Event) {
 	}
 	if wireCtx != nil {
 		wire := toWireTab(e, s.tabID)
+		if wire.Usage != nil {
+			wire.Usage.Composition = composition
+		}
 		if tab != nil && e.Kind == event.Usage && tab.anyCostBlocked() {
 			wire = hideWireUsageCost(wire)
 		}
@@ -4955,39 +4962,40 @@ func topicSummaryKey(scope, workspaceRoot, topicID string) string {
 
 // ContextPanelInfo is the right-side panel's data for one tab.
 type ContextPanelInfo struct {
-	SessionStats                    agent.SessionStats `json:"sessionStats"`
-	ContextUsedAvailable            bool               `json:"contextUsedAvailable"`
-	ContextUsedSource               string             `json:"contextUsedSource"`
-	UsedTokens                      int                `json:"usedTokens"`
-	WindowTokens                    int                `json:"windowTokens"`
-	WindowConfirmed                 bool               `json:"windowConfirmed"`
-	WindowSource                    string             `json:"windowSource,omitempty"`
-	ModelRef                        string             `json:"modelRef,omitempty"`
-	PromptTokens                    int                `json:"promptTokens"`
-	CompletionTokens                int                `json:"completionTokens"`
-	TotalTokens                     int                `json:"totalTokens"`
-	ReasoningTokens                 int                `json:"reasoningTokens"`
-	ReasoningTokensAvailable        bool               `json:"reasoningTokensAvailable,omitempty"`
-	LastRequestAvailable            bool               `json:"lastRequestAvailable,omitempty"`
-	LastRequestTotalTokens          int                `json:"lastRequestTotalTokens,omitempty"`
-	CacheHitTokens                  int                `json:"cacheHitTokens"`
-	CacheMissTokens                 int                `json:"cacheMissTokens"`
-	SessionPromptTokens             int                `json:"sessionPromptTokens,omitempty"`
-	SessionCompletionTokens         int                `json:"sessionCompletionTokens,omitempty"`
-	SessionReasoningTokens          int                `json:"sessionReasoningTokens,omitempty"`
-	SessionReasoningTokensAvailable bool               `json:"sessionReasoningTokensAvailable,omitempty"`
-	SessionReasoningTokensPartial   bool               `json:"sessionReasoningTokensPartial,omitempty"`
-	SessionCacheHitTokens           int                `json:"sessionCacheHitTokens,omitempty"`
-	SessionCacheMissTokens          int                `json:"sessionCacheMissTokens,omitempty"`
-	RequestCount                    int                `json:"requestCount"`
-	ElapsedMs                       int64              `json:"elapsedMs"`
-	SessionCost                     float64            `json:"sessionCost"`
-	CostAvailable                   bool               `json:"costAvailable"`
-	SessionCurrency                 string             `json:"sessionCurrency,omitempty"`
-	SessionCostUsd                  float64            `json:"sessionCostUsd,omitempty"`
-	Mock                            bool               `json:"mock,omitempty"`
-	ReadFiles                       []readFileRecord   `json:"readFiles"`
-	ChangedFiles                    []ChangedFileInfo  `json:"changedFiles"`
+	Composition                     *agent.ContextComposition `json:"composition,omitempty"`
+	SessionStats                    agent.SessionStats        `json:"sessionStats"`
+	ContextUsedAvailable            bool                      `json:"contextUsedAvailable"`
+	ContextUsedSource               string                    `json:"contextUsedSource"`
+	UsedTokens                      int                       `json:"usedTokens"`
+	WindowTokens                    int                       `json:"windowTokens"`
+	WindowConfirmed                 bool                      `json:"windowConfirmed"`
+	WindowSource                    string                    `json:"windowSource,omitempty"`
+	ModelRef                        string                    `json:"modelRef,omitempty"`
+	PromptTokens                    int                       `json:"promptTokens"`
+	CompletionTokens                int                       `json:"completionTokens"`
+	TotalTokens                     int                       `json:"totalTokens"`
+	ReasoningTokens                 int                       `json:"reasoningTokens"`
+	ReasoningTokensAvailable        bool                      `json:"reasoningTokensAvailable,omitempty"`
+	LastRequestAvailable            bool                      `json:"lastRequestAvailable,omitempty"`
+	LastRequestTotalTokens          int                       `json:"lastRequestTotalTokens,omitempty"`
+	CacheHitTokens                  int                       `json:"cacheHitTokens"`
+	CacheMissTokens                 int                       `json:"cacheMissTokens"`
+	SessionPromptTokens             int                       `json:"sessionPromptTokens,omitempty"`
+	SessionCompletionTokens         int                       `json:"sessionCompletionTokens,omitempty"`
+	SessionReasoningTokens          int                       `json:"sessionReasoningTokens,omitempty"`
+	SessionReasoningTokensAvailable bool                      `json:"sessionReasoningTokensAvailable,omitempty"`
+	SessionReasoningTokensPartial   bool                      `json:"sessionReasoningTokensPartial,omitempty"`
+	SessionCacheHitTokens           int                       `json:"sessionCacheHitTokens,omitempty"`
+	SessionCacheMissTokens          int                       `json:"sessionCacheMissTokens,omitempty"`
+	RequestCount                    int                       `json:"requestCount"`
+	ElapsedMs                       int64                     `json:"elapsedMs"`
+	SessionCost                     float64                   `json:"sessionCost"`
+	CostAvailable                   bool                      `json:"costAvailable"`
+	SessionCurrency                 string                    `json:"sessionCurrency,omitempty"`
+	SessionCostUsd                  float64                   `json:"sessionCostUsd,omitempty"`
+	Mock                            bool                      `json:"mock,omitempty"`
+	ReadFiles                       []readFileRecord          `json:"readFiles"`
+	ChangedFiles                    []ChangedFileInfo         `json:"changedFiles"`
 }
 
 type ChangedFileInfo struct {
@@ -5057,6 +5065,7 @@ func (a *App) ContextPanel(tabID string) ContextPanelInfo {
 	}
 	stats, usage := sessionStatistics(ctrl, telemetry)
 	info.SessionStats = stats
+	info.Composition = ctrl.ContextComposition("")
 	info.UsedTokens, info.ContextUsedAvailable, info.ContextUsedSource = contextUsageView(ctrl, telemetry, info.UsedTokens)
 	info.TotalTokens = usage.TotalTokens
 	info.SessionPromptTokens = usage.PromptTokens

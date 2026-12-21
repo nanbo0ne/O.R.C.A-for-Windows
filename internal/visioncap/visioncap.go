@@ -19,6 +19,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/billing"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/modelmeta"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 )
@@ -130,6 +131,9 @@ func (s *Store) Get(e *config.ProviderEntry) Capability {
 // Callers that update or clear the override need this underlying value.
 func (s *Store) Stored(e *config.ProviderEntry) Capability {
 	k := Key(e)
+	if status, _, live := modelmeta.LiveVision(e); live {
+		return Capability{ModelRef: ModelRef(e), Key: k, Status: status, AutomaticStatus: status, Source: SourceMetadata, Override: OverrideAuto}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c, ok := s.Items[k]; ok {

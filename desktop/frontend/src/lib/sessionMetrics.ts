@@ -53,7 +53,7 @@ export function occupancy(context?: ContextInfo, panel?: ContextPanelInfo | null
   const pct = ratio === undefined ? undefined : 100 * ratio;
   const label = pct === undefined ? "" : pct > 0 && pct < 0.1 ? "<0.1%" : (Math.round(pct * 10) / 10) + "%";
   const lastMeasured = current?.contextUsedSource === "historical_input_estimate";
-  return { used, window, available, label, pct, estimated, lastMeasured };
+  return { used, window, available, label, pct, estimated, lastMeasured, composition: current?.composition };
 }
 
 // Tracked receipts are a subset of a conversation after an upgrade or source

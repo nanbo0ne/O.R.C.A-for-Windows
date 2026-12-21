@@ -81,7 +81,6 @@ export function ContextPanel({
   tabId,
   context,
   usage,
-  sessionTokens,
   sessionCost,
   sessionCurrency,
   refreshKey,
@@ -138,15 +137,21 @@ export function ContextPanel({
 
   const info = infoState && infoState.tabId === tabId ? infoState.info : null;
   const metrics = sessionMetrics(context, info);
-  const { total, prompt, reasoning, partialReasoning, hasReasoning, output, residual, requests, cachePercent } = metrics;
+  const { requests, cachePercent } = metrics;
   const windowUsage = occupancy(context, info);
   const unavailable = t("stats.unavailable");
-  const outputLabel = !hasReasoning ? "context.outputIncludesReasoning" : partialReasoning ? "stats.outputPartial" : "context.output";
-  const shares: Record<string, number> = metrics.split ? { prompt, completion: output, reasoning, other: residual } : { other: 1 };
-  const shareLabels = { prompt: t("stats.input"), completion: t(outputLabel), reasoning: t("stats.reasoning"), other: t("stats.other") };
-  const segments = Object.entries(shares).filter(([, value]) => value > 0);
-  const breakdown = metrics.split ? t("context.cumulativeUsage") + ": " + segments.map(([key, value]) =>
-    shareLabels[key as keyof typeof shareLabels] + " " + (100 * value / total).toLocaleString(undefined, { maximumSignificantDigits: 4 }) + "%"
+  const labels = {
+    system: t("context.system"), tools: t("context.tools"), reasoning: t("context.thinkingSource"),
+    assistant: t("context.assistant"), user: t("context.user"), tool: t("context.tool"), other: t("context.unclassified"),
+  };
+  const shares = windowUsage.available ? windowUsage.composition : undefined;
+  const segments = (Object.keys(labels) as (keyof typeof labels)[])
+    .map(key => ({ key, value: shares?.[key] ?? 0 }))
+    .filter(({ value }) => Number.isFinite(value) && value > 0);
+  const total = segments.reduce((sum, item) => sum + item.value, 0);
+  const percent = (n: number) => (100 * n / total).toLocaleString(undefined, { maximumSignificantDigits: 3 }) + "%";
+  const breakdown = total ? t("context.sources") + ": " + segments.map(({key, value}) =>
+    labels[key] + " " + percent(value)
   ).join(" · ") : unavailable;
   const compactPct = context?.compactRatio ? Math.round(context.compactRatio * 100) : 0;
   const readFiles = asArray(info?.readFiles);
@@ -155,8 +160,6 @@ export function ContextPanel({
   const cost = context?.costAvailable ? context.sessionCost ?? context.sessionCostUsd ?? sessionCost
     : info?.costAvailable ? info.sessionCost ?? info.sessionCostUsd : undefined;
   const elapsed = context?.elapsedMs ?? info?.elapsedMs ?? 0;
-  const totalKnown = metrics.totalKnown;
-  const fullTotal = metrics.stats ? total : total || (context?.sessionTokens ?? sessionTokens ?? info?.totalTokens ?? 0);
   const readRows = readFiles.map((f, i) => ({
     key: `${f.path}-${i}`,
     path: f.path,
@@ -187,7 +190,8 @@ export function ContextPanel({
               {windowUsage.window > 0 && (
                 <div className="context-panel__usage-track" title={breakdown} role="img" aria-label={windowUsage.label + " · " + breakdown}>
                   <span className="context-panel__usage-fill" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }}>
-                    {segments.map(([key, value]) => (
+                    {!total && <span className="context-panel__usage-segment context-panel__usage-segment--other" style={{ flex: 1 }} />}
+                    {segments.map(({key, value}) => (
                       <span key={key} className={`context-panel__usage-segment context-panel__usage-segment--${key}`} style={{ flex: value + " 1 0%" }} />
                     ))}
                   </span>
@@ -200,16 +204,12 @@ export function ContextPanel({
               </div>
             </div>
           </section>
-          <section className="context-panel__section" aria-label={t("context.cumulativeUsage")}>
+          <section className="context-panel__section" aria-label={t("context.sources")}>
+            <SectionHeading title={t("context.sources")} meta={total ? "" : unavailable} />
             <div className="context-panel__breakdown">
-              <TokenLegend label={t("stats.input")} value={metrics.promptKnown ? prompt : unavailable} color="prompt" />
-              <TokenLegend label={t(outputLabel)} value={metrics.completionKnown ? output : unavailable} color="completion" />
-              <TokenLegend label={t("stats.reasoning")} value={hasReasoning ? reasoning.toLocaleString() + (partialReasoning ? " · " + t("context.reasoningPartial") : "") : t("context.reasoningNotProvided")} color="reasoning" />
-              {residual > 0 && metrics.split && <TokenLegend label={t("stats.other")} value={residual} color="other" />}
-              <div className="context-panel__total">
-                <span>{t("context.total")}</span>
-                <strong>{totalKnown || fullTotal > 0 ? fullTotal.toLocaleString() : unavailable}</strong>
-              </div>
+              {segments.map(({key, value}) => (
+                <TokenLegend key={key} label={labels[key]} value={percent(value)} color={key} />
+              ))}
             </div>
             <div className="context-panel__stats">
               {cachePercent != null && <MetricCard label={t("context.cacheHit")} value={cachePercent + "%"} tone="accent" />}

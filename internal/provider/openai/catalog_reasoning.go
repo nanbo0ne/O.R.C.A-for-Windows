@@ -12,6 +12,7 @@ import (
 // CatalogReasoning is declared by the serving slot, not inferred from its name.
 // A boolean true alone does not tell us which levels the server accepts.
 type CatalogReasoning struct {
+	Vision        *bool
 	Efforts       []string
 	Default       string
 	Disabled      bool
@@ -23,6 +24,7 @@ type CatalogReasoning struct {
 // CatalogCapabilities is the authenticated model-card representation. The
 // gateway's "reasoning" object is used only in the absence of a relay policy.
 type CatalogCapabilities struct {
+	Vision   *bool             `json:"vision"`
 	Status   string            `json:"reasoning_status"`
 	Efforts  []string          `json:"reasoning_efforts"`
 	Distinct []string          `json:"reasoning_distinct_efforts"`
@@ -42,6 +44,7 @@ func (c CatalogCapabilities) Resolve(r CatalogReasoning, id, weight string, gene
 		}
 	}
 	r = r.ForLens(id, weight, generation)
+	r.Vision = c.Vision
 	if id != "lens-main" || generation <= 0 {
 		return r
 	}
@@ -182,9 +185,17 @@ func PublishReasoning(name, base, key string, models map[string]CatalogReasoning
 	for id, spec := range models {
 		spec.Efforts = slices.Clone(spec.Efforts)
 		spec.Aliases = maps.Clone(spec.Aliases)
+		spec.Vision = cloneVision(spec.Vision)
 		frozen[id] = spec
 	}
 	liveReasoning.byProvider[name] = catalogSnapshot{reasoningOwner(base, key), frozen}
+}
+
+func cloneVision(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	return boolPtr(*v)
 }
 
 func LiveReasoning(name, base, key, model string) CatalogReasoning {
@@ -192,6 +203,7 @@ func LiveReasoning(name, base, key, model string) CatalogReasoning {
 	defer liveReasoning.RUnlock()
 	if snapshot, ok := liveReasoning.byProvider[name]; ok && snapshot.owner == reasoningOwner(base, key) {
 		spec := snapshot.models[model]
+		spec.Vision = cloneVision(spec.Vision)
 		spec.Efforts = slices.Clone(spec.Efforts)
 		spec.Aliases = maps.Clone(spec.Aliases)
 		return spec

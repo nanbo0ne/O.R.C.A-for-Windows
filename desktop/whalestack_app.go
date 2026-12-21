@@ -247,6 +247,9 @@ func publishWhaleCatalog(url, key string, c whaleCatalog) {
 		if weight == "" {
 			weight = m.Display
 		}
+		if m.Vision != nil {
+			m.Capabilities.Vision = m.Vision
+		}
 		reasoning[m.ID] = m.Capabilities.Resolve(m.Reasoning, m.ID, weight, m.Generation, m.Context)
 	}
 	openai.PublishReasoning(whaleStackProvider, url, key, reasoning)

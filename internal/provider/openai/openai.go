@@ -191,6 +191,14 @@ var bufPool = sync.Pool{
 }
 
 func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	for _, msg := range req.Messages {
+		if msg.Role == provider.RoleUser && len(msg.Images) > 0 {
+			if live := LiveReasoning(c.name, c.baseURL, c.apiKey, c.model); live.Vision != nil && !*live.Vision {
+				return nil, fmt.Errorf("%s: model %q does not support image input; no image sent", c.name, c.model)
+			}
+			break
+		}
+	}
 	ctx = provider.WithHTTPReceiptRequest(ctx, req)
 	ctx = monitor.WithRequest(ctx, req.RequestID, string(req.Purpose))
 	// A missing reasoning field does not establish that reasoning was lost:
@@ -198,9 +206,13 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	// Replay captured reasoning and let the provider validate unknown history.
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	if err := json.NewEncoder(buf).Encode(c.buildRequest(req)); err != nil {
+	wire := c.buildRequest(req)
+	if err := json.NewEncoder(buf).Encode(wire); err != nil {
 		bufPool.Put(buf)
 		return nil, fmt.Errorf("%s: marshal request: %w", c.name, err)
+	}
+	if req.PromptBytes != nil {
+		*req.PromptBytes = wire.promptBytes()
 	}
 	body := make([]byte, buf.Len())
 	copy(body, buf.Bytes())
@@ -285,6 +297,28 @@ func (c *client) streamWithReconnect(ctx context.Context, resp *http.Response, n
 		}
 		resp = next
 	}
+}
+
+func (r chatRequest) promptBytes() provider.PromptBytes {
+	p := provider.PromptBytes{Tools: provider.SchemaBytes(r.Tools)}
+	for _, m := range r.Messages {
+		switch v := m.Content.(type) {
+		case string:
+			p.AddText(m.Role, v)
+		case []chatContentPart:
+			for _, part := range v {
+				p.AddText(m.Role, part.Text)
+			}
+		}
+		if m.ReasoningContent != nil {
+			p.Reasoning += len(*m.ReasoningContent)
+		}
+		p.Tool += len(m.ToolCallID) + len(m.Name)
+		for _, call := range m.ToolCalls {
+			p.Tool += len(call.ID) + len(call.Function.Name) + len(call.Function.Arguments)
+		}
+	}
+	return p
 }
 
 func protocolReasoning(m provider.Message) *string {

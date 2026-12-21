@@ -2740,16 +2740,17 @@ func firstNonEmpty(values ...string) string {
 // ContextInfo is the prompt-vs-window gauge payload plus session totals. Used
 // and Window both zero means no context-window data yet.
 type ContextInfo struct {
-	SessionStats         agent.SessionStats `json:"sessionStats"`
-	ContextUsedAvailable bool               `json:"contextUsedAvailable"`
-	ContextUsedSource    string             `json:"contextUsedSource"`
-	Used                 int                `json:"used"`
-	Window               int                `json:"window"`
-	WindowConfirmed      bool               `json:"windowConfirmed"`
-	WindowSource         string             `json:"windowSource,omitempty"`
-	ModelRef             string             `json:"modelRef,omitempty"`
-	SessionTokens        int                `json:"sessionTokens"`
-	CompactRatio         float64            `json:"compactRatio,omitempty"`
+	Composition          *agent.ContextComposition `json:"composition,omitempty"`
+	SessionStats         agent.SessionStats        `json:"sessionStats"`
+	ContextUsedAvailable bool                      `json:"contextUsedAvailable"`
+	ContextUsedSource    string                    `json:"contextUsedSource"`
+	Used                 int                       `json:"used"`
+	Window               int                       `json:"window"`
+	WindowConfirmed      bool                      `json:"windowConfirmed"`
+	WindowSource         string                    `json:"windowSource,omitempty"`
+	ModelRef             string                    `json:"modelRef,omitempty"`
+	SessionTokens        int                       `json:"sessionTokens"`
+	CompactRatio         float64                   `json:"compactRatio,omitempty"`
 
 	PromptTokens             int  `json:"promptTokens,omitempty"`
 	CompletionTokens         int  `json:"completionTokens,omitempty"`
@@ -2789,6 +2790,7 @@ func (a *App) ContextUsageForTab(tabID string) ContextInfo {
 	a.mu.RUnlock()
 
 	var info ContextInfo
+	info.Composition = ctrl.ContextComposition("")
 	var telemetry tabTelemetrySnapshot
 	if tab != nil {
 		telemetry = compatibleSessionTelemetry(ctrl, tab.telemetrySnapshot())
@@ -4819,14 +4821,6 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 					info.ContextWindowConfirmed = row.Context > 0
 					info.ContextWindow = row.Context
 					info.ContextSource = "gateway"
-					info.Vision = "unknown"
-					if row.Vision != nil {
-						if *row.Vision {
-							info.Vision = "supported"
-						} else {
-							info.Vision = "unsupported"
-						}
-					}
 					info.ToolUse = "unknown"
 					info.StructuredOutput = "unknown"
 				}

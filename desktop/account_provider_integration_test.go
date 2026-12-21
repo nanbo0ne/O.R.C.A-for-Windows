@@ -61,6 +61,7 @@ type accountStreamFixture struct {
 	mu                sync.Mutex
 	proof             url.Values
 	catalogHook       func(*http.Request) (*http.Response, error)
+	inferenceHook     func(*http.Request) (*http.Response, error)
 	expectedRequestID string
 	browsers          atomic.Int32
 	exchanges         atomic.Int32
@@ -292,6 +293,12 @@ func (f *accountStreamFixture) inference(r *http.Request) (*http.Response, error
 	if r.Method != http.MethodPost || r.URL.Path != path || r.Header.Get("Authorization") != "Bearer "+integrationKey ||
 		r.Header.Get("Idempotency-Key") != requestID || r.Header.Get("X-Api-Key") != "" || r.Header.Get("Cookie") != "" {
 		return f.reject("adapter request escaped its protocol, scoped credential, or idempotency binding")
+	}
+	f.mu.Lock()
+	hook := f.inferenceHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(r)
 	}
 	var body struct {
 		Model    string          `json:"model"`

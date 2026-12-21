@@ -60,6 +60,60 @@ func mediaTask(prov provider.Provider) *TaskTool {
 		WithVision("auto", func(ref string) string { return "supported" }, nil)
 }
 
+func TestMediaImageDirectLoop(t *testing.T) {
+	img := mediaTestImage(t)
+	for _, mode := range []string{"direct", "denied", "other-instance"} {
+		t.Run(mode, func(t *testing.T) {
+			main := testutil.NewMock("local",
+				testutil.Turn{ToolCalls: []provider.ToolCall{{ID: "inspect", Name: "view_image", Arguments: `{"path":"sample.png"}`}}},
+				testutil.Turn{Text: "done"}, testutil.Turn{Text: "later"},
+				testutil.Turn{Text: "reviewed"}, testutil.Turn{Text: "reviewed again"})
+			other := testutil.NewMock("local", testutil.Turn{Text: "isolated"})
+			task := mediaTask(main).WithProviderEndpoint("https://local.invalid")
+			if mode == "other-instance" {
+				task.prov = other
+			}
+			reg := tool.NewRegistry()
+			reg.Add(NewViewImageTool(task))
+			a := New(main, reg, NewSession(""), Options{ProviderEndpoint: task.providerEndpoint}, nil)
+			approvals := 0
+			ctx := WithTaskImageResolver(context.Background(), func(call context.Context, names []string, dest string) ([]provider.ImageContent, error) {
+				model, endpoint, fallback := MediaImageDestination(call)
+				if model != "local/base" || dest != model || !strings.HasPrefix(endpoint, "sha256:") || fallback != "" {
+					return nil, errors.New("unexpected destination")
+				}
+				approvals++
+				if mode == "denied" {
+					return nil, errors.New("denied")
+				}
+				return []provider.ImageContent{img}, nil
+			})
+			for _, input := range []string{"inspect", "next"} {
+				if err := a.Run(ctx, input); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reqs := main.Requests()
+			wantOther := 0
+			if mode == "other-instance" {
+				wantOther = 1
+			}
+			if approvals != 1 || len(reqs) < 3 || (mode != "denied" && len(reqs) != 3) || len(other.Requests()) != wantOther {
+				t.Fatalf("approvals=%d main=%d isolated=%d", approvals, len(reqs), len(other.Requests()))
+			}
+			for i, req := range reqs {
+				for j, msg := range req.Messages {
+					want := mode == "direct" && i == 1 && j == len(req.Messages)-1
+					if strings.Contains(msg.Content, img.Data) || (len(msg.Images) != 0) != want ||
+						(want && (msg.Role != provider.RoleUser || msg.Images[0].Data != img.Data || req.Messages[j-1].Role != provider.RoleTool)) {
+						t.Fatalf("unexpected image delivery at request %d message %d", i, j)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestMediaImageIsolatedVisionAndUsage(t *testing.T) {
 	img := mediaTestImage(t)
 	ctx, cancel := WithParentTurn(context.Background())

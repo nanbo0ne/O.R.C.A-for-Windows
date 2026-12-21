@@ -140,9 +140,13 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 	ctx = monitor.WithRequest(ctx, req.RequestID, string(req.Purpose))
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	if err := json.NewEncoder(buf).Encode(c.buildRequest(req)); err != nil {
+	wire := c.buildRequest(req)
+	if err := json.NewEncoder(buf).Encode(wire); err != nil {
 		bufPool.Put(buf)
 		return nil, fmt.Errorf("%s: marshal request: %w", c.name, err)
+	}
+	if req.PromptBytes != nil {
+		*req.PromptBytes = wire.promptBytes()
 	}
 	body := make([]byte, buf.Len())
 	copy(body, buf.Bytes())
@@ -545,6 +549,30 @@ type anthMessage struct {
 // contentBlock is the union of the block kinds we emit in a request: text,
 // tool_use (echoing a prior assistant call), and tool_result. Unused fields are
 // omitted so each block serialises to its canonical shape.
+func (r anthRequest) promptBytes() provider.PromptBytes {
+	p := provider.PromptBytes{Tools: provider.SchemaBytes(r.Tools)}
+	for _, block := range r.System {
+		p.System += len(block.Text)
+	}
+	for _, m := range r.Messages {
+		for _, b := range m.Content {
+			switch b.Type {
+			case "text":
+				p.AddText(m.Role, b.Text)
+			case "thinking":
+				p.Reasoning += len(b.Thinking)
+				p.Other += len(b.Signature)
+			case "tool_use":
+				input, _ := json.Marshal(b.Input)
+				p.Tool += len(b.ID) + len(b.Name) + len(input)
+			case "tool_result":
+				p.Tool += len(b.ToolUseID) + len(b.Content)
+			}
+		}
+	}
+	return p
+}
+
 type contentBlock struct {
 	Type         string          `json:"type"`
 	Text         string          `json:"text,omitempty"`        // text

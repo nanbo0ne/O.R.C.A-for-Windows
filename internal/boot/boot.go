@@ -236,10 +236,8 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	codingMode := runtimeProfile == RuntimeProfileCoding
 	assistantMode := runtimeProfile == RuntimeProfileAssistant
 	orcaMode := runtimeProfile == RuntimeProfileOrca
-	// Every model is treated as accepting image input. The capability probe
-	// and the per-model vision store are no longer consulted.
 	visionMode := config.VisionModeOn
-	mainVisionEnabled := true
+	mainVisionEnabled := mainMetadata.Vision != modelmeta.CapabilityUnsupported
 
 	if migErr != nil {
 		sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: "legacy V2 config migration failed: " + migErr.Error()})
@@ -682,15 +680,20 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	imageLoader := func(ctx context.Context, image provider.ImageContent) (provider.ImageContent, error) {
 		return control.LoadImageContent(ctx, root, image)
 	}
-	// No vision capability probing: every configured chat model is offered.
-	visionStatus := func(string) string { return "supported" }
+	visionStatus := func(ref string) string {
+		target, ok := cfg.ResolveModel(ref)
+		if !ok {
+			return modelmeta.CapabilityUnknown
+		}
+		return modelmeta.Resolve(target, metadataStore).Vision
+	}
 	visionModels := func() []string {
 		models := make([]string, 0)
 		seen := map[string]bool{}
 		for i := range cfg.Providers {
 			for _, model := range cfg.Providers[i].ChatModelList() {
 				ref := cfg.Providers[i].Name + "/" + model
-				if seen[ref] {
+				if seen[ref] || visionStatus(ref) != modelmeta.CapabilitySupported {
 					continue
 				}
 				seen[ref] = true
@@ -698,6 +701,11 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			}
 		}
 		return models
+	}
+	// Unknown models may try their own attachments, never a different provider.
+	imageFallback := ""
+	if route, err := resolveMediaRoute(cfg, metadataStore, modelmeta.ModelRef(entry)); err == nil {
+		imageFallback = route.Model
 	}
 	taskTool := agent.NewTaskTool(execProv, entry.Price, reg, maxSteps,
 		entry.ContextWindow, cfg.Agent.SoftCompactRatio, cfg.Agent.CompactRatio, cfg.Agent.CompactForceRatio,
@@ -708,7 +716,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		WithProviderEndpoint(entry.BaseURL).
 		WithProviderEndpointResolver(resolveSubagentEndpoint).
 		WithVisionDefault(cfg.Agent.SubagentModels[config.VisionSubagentRole]).
-		WithVisionFallback(cfg.ResolveVisionModelRef()).
+		WithVisionFallback(imageFallback).
 		WithVision(visionMode, visionStatus, imageLoader)
 	for _, t := range agent.NewCollaborationTools(taskTool, cfg) {
 		reg.Add(t)

@@ -132,4 +132,16 @@ func TestMediaRouteVersionedSlotDoesNotInheritVision(t *testing.T) {
 	if _, err := resolveMediaRoute(cfg, store, cfg.DefaultModel); err == nil {
 		t.Fatal("used stale metadata to authorize a different provider")
 	}
+	for _, allowed := range []bool{true, false} {
+		openai.PublishReasoning(entry.Name, entry.BaseURL, "", map[string]openai.CatalogReasoning{
+			entry.Model: {Generation: 8, Vision: &allowed},
+		})
+		got, err := resolveMediaRoute(cfg, store, cfg.DefaultModel)
+		if allowed && (err != nil || got.Generation != 8 || got.Capability != "supported") {
+			t.Fatalf("live support lost: %+v, %v", got, err)
+		}
+		if !allowed && (err == nil || !strings.Contains(err.Error(), "text-only")) {
+			t.Fatalf("live rejection lost: %+v, %v", got, err)
+		}
+	}
 }

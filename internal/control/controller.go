@@ -2583,6 +2583,13 @@ func (c *Controller) SessionStats() agent.SessionStats {
 	return c.executor.Session().UsageStats()
 }
 
+func (c *Controller) ContextComposition(requestID string) *agent.ContextComposition {
+	if c == nil || c.executor == nil {
+		return nil
+	}
+	return c.executor.Session().ContextComposition(requestID)
+}
+
 func (c *Controller) SessionIdentity() string {
 	if c == nil || c.executor == nil {
 		return ""

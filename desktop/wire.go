@@ -1,6 +1,9 @@
 package main
 
-import "github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+import (
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+)
 
 // wireEvent is the JSON shape an event.Event takes when emitted to the webview.
 // It mirrors the serve transport's SSE wire form field-for-field on purpose: both
@@ -88,15 +91,16 @@ type wireProfile struct {
 }
 
 type wireUsage struct {
-	RequestID                string                `json:"requestId,omitempty"`
-	PromptTokens             int                   `json:"promptTokens"`
-	CompletionTokens         int                   `json:"completionTokens"`
-	TotalTokens              int                   `json:"totalTokens"`
-	CacheHitTokens           int                   `json:"cacheHitTokens"`
-	CacheMissTokens          int                   `json:"cacheMissTokens"`
-	ReasoningTokens          int                   `json:"reasoningTokens,omitempty"`
-	ReasoningTokensAvailable bool                  `json:"reasoningTokensAvailable,omitempty"`
-	CacheDiagnostics         *wireCacheDiagnostics `json:"cacheDiagnostics,omitempty"`
+	Composition              *agent.ContextComposition `json:"composition,omitempty"`
+	RequestID                string                    `json:"requestId,omitempty"`
+	PromptTokens             int                       `json:"promptTokens"`
+	CompletionTokens         int                       `json:"completionTokens"`
+	TotalTokens              int                       `json:"totalTokens"`
+	CacheHitTokens           int                       `json:"cacheHitTokens"`
+	CacheMissTokens          int                       `json:"cacheMissTokens"`
+	ReasoningTokens          int                       `json:"reasoningTokens,omitempty"`
+	ReasoningTokensAvailable bool                      `json:"reasoningTokensAvailable,omitempty"`
+	CacheDiagnostics         *wireCacheDiagnostics     `json:"cacheDiagnostics,omitempty"`
 	// Session-cumulative cache tokens — the status line shows the aggregate
 	// hit-rate Σhit/Σ(hit+miss), steadier than the single-turn CacheHitTokens.
 	SessionCacheHitTokens  int     `json:"sessionCacheHitTokens"`

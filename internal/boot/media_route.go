@@ -8,19 +8,22 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/billing"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/modelmeta"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
 
-// mediaImageTool deliberately leaves ordinary attachments and task.WithVision
-// alone. The selected chat model is not necessarily cfg.DefaultModel.
+// The selected chat model is not necessarily cfg.DefaultModel.
 func mediaImageTool(cfg *config.Config, task *agent.TaskTool) *agent.ViewImageTool {
 	if cfg == nil || task == nil {
 		return agent.NewViewImageTool(nil)
 	}
 	store := modelmeta.Load("")
 	return agent.NewViewImageTool(task).WithMediaRoute(func(base string) (agent.MediaRoute, error) {
-		return resolveMediaRoute(cfg, store, base)
+		return ResolveImageRoute(cfg, store, base)
 	})
+}
+
+// ResolveImageRoute selects the view_image destination using current account grants.
+func ResolveImageRoute(cfg *config.Config, store *modelmeta.Store, base string) (agent.MediaRoute, error) {
+	return resolveMediaRoute(cfg, store, base)
 }
 
 func resolveMediaRoute(cfg *config.Config, store *modelmeta.Store, base string) (agent.MediaRoute, error) {
@@ -89,13 +92,6 @@ func exactMediaTarget(cfg *config.Config, ref string) (*config.ProviderEntry, bo
 func mediaTargetRoute(entry *config.ProviderEntry, store *modelmeta.Store) agent.MediaRoute {
 	meta := modelmeta.Resolve(entry, store)
 	route := agent.MediaRoute{Model: meta.ModelRef, Endpoint: strings.TrimSpace(entry.BaseURL), Capability: meta.Vision}
-	if entry.Model == "lens-main" {
-		// Boot can see the live slot generation, but the desktop's live vision
-		// bit is not part of LiveReasoning. A prior slot's cache is not proof.
-		route.Generation = openai.LiveReasoning(entry.Name, entry.BaseURL, entry.APIKey(), entry.Model).Generation
-		if route.Generation > 0 {
-			route.Capability = modelmeta.CapabilityUnknown
-		}
-	}
+	route.Generation = meta.VisionGeneration
 	return route
 }

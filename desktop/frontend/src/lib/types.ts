@@ -58,6 +58,7 @@ export interface WireTool {
 }
 
 export interface WireUsage {
+  composition?: ContextComposition;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -254,7 +255,10 @@ export interface SessionStats {
   missing: string[] | null;
 }
 
+export type ContextComposition = Partial<Record<"system" | "tools" | "reasoning" | "assistant" | "user" | "tool" | "other", number>>;
+
 export interface ContextPanelInfo {
+  composition?: ContextComposition;
   sessionStats?: SessionStats;
   contextUsedAvailable?: boolean;
   contextUsedSource?: string;
@@ -399,6 +403,7 @@ export interface WorkspaceView {
 }
 
 export interface ContextInfo {
+  composition?: ContextComposition;
   sessionStats?: SessionStats;
   contextUsedAvailable?: boolean;
   contextUsedSource?: string;

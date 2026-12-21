@@ -31,6 +31,7 @@ async function sessionFixture(mock) {
     ...await oldContext(id), window: 262144, windowConfirmed: true, used: 15474,
     contextUsedAvailable: true, contextUsedSource: 'last_request', modelRef: ref,
     promptTokens: 15357, completionTokens: 117, reasoningTokens: 30, totalTokens: 15474,
+    composition: {system: 100, tools: 200, reasoning: 300, assistant: 150, user: 50, tool: 200},
     sessionTokens: 189000, sessionStats: {
       promptTokens: 180000, completionTokens: 9000, totalTokens: 189000, reasoningTokens: 3120,
       reasoningTokensAvailable: true, reasoningTokensPartial: false, cacheHitTokens: 152000, cacheMissTokens: 28000,
@@ -288,10 +289,10 @@ async function scenario(browser, url, report, output, style, language, width) {
     const totals = await panel.locator('.context-panel__breakdown').innerText();
     const used = await occupancy.innerText();
     qa.check(report, used.includes('15,474') && used.includes('1,048,576'), name + ' current occupancy and live limit', {used});
-    qa.check(report, ['180,000','5,880','3,120','189,000'].every(s=>totals.includes(s)), name + ' lifetime totals', {totals});
+    qa.check(report, ['10%','20%','30%','15%','5%'].every(s=>totals.includes(s)) && !totals.includes('180,000'), name + ' current sources only', {totals});
     qa.check(report, !await panel.locator('.session-distribution').count() && !await panel.getByText(zh?'累计用量':'Cumulative session usage',{exact:true}).count(),name+' no duplicate heading or distribution');
     const colors = await panel.locator('.context-panel__legend-dot').evaluateAll(els => els.map(s=>getComputedStyle(s).backgroundColor));
-    qa.check(report, new Set(colors).size === 3 && !colors.includes('rgba(0, 0, 0, 0)'), name + ' accounting colors', {colors});
+    qa.check(report, new Set(colors).size === 6 && !colors.includes('rgba(0, 0, 0, 0)'), name + ' accounting colors', {colors});
     const gauge = await panel.locator('.context-panel__usage-fill').evaluate(fill => ({
       length: fill.offsetWidth / fill.parentElement.offsetWidth,
       colors: [...fill.children].map(el => getComputedStyle(el).backgroundColor),
@@ -299,7 +300,7 @@ async function scenario(browser, url, report, output, style, language, width) {
       weights: [...fill.children].map(el => +getComputedStyle(el).flexGrow),
     }));
     qa.check(report, Math.abs(gauge.length - 15474 / 1048576) < .005 && gauge.visible &&
-      gauge.colors.join() === colors.join() && gauge.weights.join() === '180000,5880,3120',
+      gauge.colors.join() === colors.join() && gauge.weights.join() === '100,200,300,150,50,200',
       name + ' window length, visible nonzero shares and no double-counted reasoning', gauge);
     qa.check(report, !await panel.getByRole('tab').count(), name + ' standalone overview');
     if (zh || width === 1024) await capture('overview');

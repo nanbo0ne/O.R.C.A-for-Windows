@@ -15,6 +15,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
 
 const (
@@ -45,6 +46,7 @@ type Metadata struct {
 }
 
 type Resolved struct {
+	VisionGeneration int64
 	ModelRef         string
 	ContextWindow    int
 	ContextConfirmed bool
@@ -201,6 +203,9 @@ func Resolve(entry *config.ProviderEntry, store *Store) Resolved {
 	resolved.ToolUse = nonEmpty(stored.ToolUse, CapabilityUnknown)
 	resolved.StructuredOutput = nonEmpty(stored.StructuredOutput, CapabilityUnknown)
 	resolved.MetadataSource = stored.MetadataSource
+	if status, generation, live := LiveVision(entry); live {
+		resolved.Vision, resolved.VisionGeneration = status, generation
+	}
 	officialModel := ""
 	if strings.EqualFold(strings.TrimSpace(entry.Kind), "openai") {
 		officialModel = billing.OfficialDeepSeekModel(entry.Name, entry.BaseURL, entry.Model)
@@ -277,6 +282,29 @@ func MetadataFromDiscovery(entry *config.ProviderEntry, contextWindow int, conte
 		StructuredOutput: nonEmpty(structuredOutput, CapabilityUnknown), Pricing: pricing, PricingSource: SourceProviderMetadata,
 		MetadataSource: SourceProviderMetadata, CheckedAt: time.Now().UnixMilli(),
 	}
+}
+
+// AccountVision is installed at desktop startup. Account grants must never
+// inherit persisted metadata from another group at the same endpoint.
+var AccountVision func(name, model string) *bool
+
+func LiveVision(e *config.ProviderEntry) (string, int64, bool) {
+	if e == nil {
+		return "", 0, false
+	}
+	switch e.Kind {
+	case "orca-account":
+		if AccountVision != nil {
+			return Status(AccountVision(e.Name, e.Model)), 0, true
+		}
+		return CapabilityUnknown, 0, true
+	case "openai":
+		spec := openai.LiveReasoning(e.Name, e.BaseURL, e.APIKey(), e.Model)
+		if spec.Vision != nil || e.Model == "lens-main" {
+			return Status(spec.Vision), spec.Generation, true
+		}
+	}
+	return "", 0, false
 }
 
 func Status(value *bool) string {

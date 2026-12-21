@@ -552,7 +552,7 @@
   background: var(--desk-line);
 }
 .context-panel__usage-fill { display: flex; height: 100%; overflow: hidden; border-radius: inherit; }
-.context-panel__usage-fill .context-panel__usage-segment { min-width: min(1px, 25%); border-radius: 0; }
+.context-panel__usage-fill .context-panel__usage-segment { min-width: 0; border-radius: 0; }
 .workbench-dock .context-panel__compact-marker { width: 2px; background: var(--fg-dim); }
 .workbench-dock .context-panel__breakdown { gap: 9px; }
 .workbench-dock .context-panel__legend-row { grid-template-columns: 8px minmax(0, 1fr) minmax(0, max-content); font-size: 13px; }
@@ -578,14 +578,13 @@
 }
 .workbench-dock .context-panel__preview-head { min-height: 22px; flex-wrap: wrap; gap: 4px 8px; }
 .workbench-dock .context-panel__preview + .context-panel__preview { margin-top: 0; }
-.workbench-dock .context-panel__usage-segment--prompt,
-.workbench-dock .context-panel__legend-dot--prompt { background: #139993; }
-.workbench-dock .context-panel__usage-segment--completion,
-.workbench-dock .context-panel__legend-dot--completion { background: #3771dc; }
-.workbench-dock .context-panel__usage-segment--reasoning,
-.workbench-dock .context-panel__legend-dot--reasoning { background: #ed862d; }
-.workbench-dock .context-panel__usage-segment--other,
-.workbench-dock .context-panel__legend-dot--other { background: var(--fg-faint); }
+.context-panel :is(.context-panel__usage-segment--system, .context-panel__legend-dot--system) { background: #ed862d; }
+.context-panel :is(.context-panel__usage-segment--tools, .context-panel__legend-dot--tools) { background: #9863df; }
+.context-panel :is(.context-panel__usage-segment--reasoning, .context-panel__legend-dot--reasoning) { background: #306beb; }
+.context-panel :is(.context-panel__usage-segment--assistant, .context-panel__legend-dot--assistant) { background: #02adc9; }
+.context-panel :is(.context-panel__usage-segment--user, .context-panel__legend-dot--user) { background: #24aa64; }
+.context-panel :is(.context-panel__usage-segment--tool, .context-panel__legend-dot--tool) { background: #dc5985; }
+.context-panel :is(.context-panel__usage-segment--other, .context-panel__legend-dot--other) { background: var(--fg-faint); }
 
 .browser-panel__notice { padding: 6px 10px; font-size: 12px; color: var(--fg-dim); background: var(--desk-line); }
 

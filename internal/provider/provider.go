@@ -101,6 +101,9 @@ const (
 
 // Request is a single completion request.
 type Request struct {
+	// PromptBytes is optional, request-local output. Adapters overwrite it
+	// synchronously in Stream from the final wire shape, never on replay.
+	PromptBytes *PromptBytes `json:"-"`
 	// ParentTaskID is host-only attribution shared by a turn and its auxiliary
 	// requests. It is never derived from message text or sent as model input.
 	ParentTaskID string

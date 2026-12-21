@@ -54,6 +54,38 @@ func TestRuntimeShellGuidanceMatchesRegistry(t *testing.T) {
 	}
 }
 
+type searchDecoy struct{ runtimeFixtureTool }
+
+func (searchDecoy) Description() string {
+	return "See other tools for 批量解压ZIP, 搜索文件名, 查找内容, extract archives and search files."
+}
+
+func TestRuntimeSearchRanksIndexedOperations(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Add(searchDecoy{runtimeFixtureTool{name: "aaa"}})
+	for _, name := range []string{"exec_command", "glob", "grep", "workflow"} {
+		reg.Add(runtimeFixtureTool{name: name})
+	}
+	search := NewToolSearch(reg)
+	for query, want := range map[string]string{
+		"批量解压ZIP": "exec_command", "extract archives": "exec_command",
+		"搜索文件名": "glob", "search files": "glob", "查找内容": "grep",
+		"aaa": "aaa", "search missing": "",
+	} {
+		got, err := search.Execute(t.Context(), json.RawMessage(fmt.Sprintf(`{"query":%q,"limit":1}`, query)))
+		var result struct{ Tools []struct{ Name string } }
+		if err != nil || json.Unmarshal([]byte(got), &result) != nil {
+			t.Fatalf("%q: %s %v", query, got, err)
+		}
+		if want == "" && len(result.Tools) == 0 {
+			continue
+		}
+		if len(result.Tools) != 1 || result.Tools[0].Name != want {
+			t.Errorf("%q: want %q first, got %s", query, want, got)
+		}
+	}
+}
+
 func TestRuntimeChineseToolDiscovery(t *testing.T) {
 	reg := tool.NewRegistry()
 	for _, name := range []string{"workflow", "exec_command", "view_image", "browser_task", "present"} {

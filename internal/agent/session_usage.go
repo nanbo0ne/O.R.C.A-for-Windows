@@ -168,19 +168,20 @@ func (m *requestMeasurement) receipt() RequestReceipt {
 // RequestReceipt contains measurements, never transcript text. Nil measurements
 // distinguish missing telemetry from an observed zero.
 type RequestReceipt struct {
-	ID              string          `json:"id"`
-	MainTurnID      string          `json:"mainTurnId,omitempty"`
-	Usage           *provider.Usage `json:"usage,omitempty"`
-	DurationMs      *float64        `json:"durationMs,omitempty"`
-	TTFTMs          *float64        `json:"ttftMs,omitempty"`
-	DecodeMs        *float64        `json:"decodeMs,omitempty"`
-	ReasoningMs     *float64        `json:"reasoningMs,omitempty"`
-	Context         bool            `json:"context,omitempty"`
-	HistoryBoundary *int            `json:"historyBoundary,omitempty"`
-	Runtime         RuntimeContext  `json:"runtime,omitempty"`
-	PromptChars     int             `json:"promptChars,omitempty"`
-	ContextEpoch    uint64          `json:"contextEpoch,omitempty"`
-	ModelIdentity   string          `json:"modelIdentity,omitempty"`
+	Composition     *ContextComposition `json:"composition,omitempty"`
+	ID              string              `json:"id"`
+	MainTurnID      string              `json:"mainTurnId,omitempty"`
+	Usage           *provider.Usage     `json:"usage,omitempty"`
+	DurationMs      *float64            `json:"durationMs,omitempty"`
+	TTFTMs          *float64            `json:"ttftMs,omitempty"`
+	DecodeMs        *float64            `json:"decodeMs,omitempty"`
+	ReasoningMs     *float64            `json:"reasoningMs,omitempty"`
+	Context         bool                `json:"context,omitempty"`
+	HistoryBoundary *int                `json:"historyBoundary,omitempty"`
+	Runtime         RuntimeContext      `json:"runtime,omitempty"`
+	PromptChars     int                 `json:"promptChars,omitempty"`
+	ContextEpoch    uint64              `json:"contextEpoch,omitempty"`
+	ModelIdentity   string              `json:"modelIdentity,omitempty"`
 }
 
 type sessionUsage struct {
@@ -276,6 +277,12 @@ func (s *Session) RecordRequest(r RequestReceipt) {
 		s.usage.Requests = map[string]RequestReceipt{}
 	}
 	old, exists := s.usage.Requests[r.ID]
+	if old.Composition != nil {
+		r.Composition = old.Composition
+	} else if r.Composition != nil {
+		c := *r.Composition
+		r.Composition = &c
+	}
 	if old.MainTurnID != "" {
 		r.MainTurnID = old.MainTurnID
 	}

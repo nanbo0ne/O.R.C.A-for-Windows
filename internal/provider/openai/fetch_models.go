@@ -164,6 +164,7 @@ func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoin
 		}
 		generation, _ := m["generation"].(float64)
 		reasoning = card.Resolve(reasoning, id, weight, int64(generation), contextWindow)
+		reasoning.Vision = vision
 		items = append(items, ModelMetadata{
 			Reasoning: reasoning,
 			ID:        id, ContextWindow: contextWindow, ContextWindowConfirmed: contextWindow > 0, ContextReason: contextReason,
@@ -295,6 +296,9 @@ func positiveInt(value any) int {
 }
 
 func modelVisionMetadata(raw map[string]any) (*bool, string) {
+	if value, ok := raw["vision"].(bool); ok {
+		return boolPtr(value), "vision"
+	}
 	for _, key := range []string{"input_modalities", "supported_input_modalities", "modalities"} {
 		if values, ok := stringList(raw[key]); ok {
 			return boolPtr(containsVisionModality(values)), key

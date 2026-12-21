@@ -97,12 +97,10 @@ func CompareShape(prev, cur PrefixShape, usage *provider.Usage) CacheDiagnostics
 // A proper tokenizer would be more accurate, but for diagnostic
 // purposes a byte-based estimate is sufficient and zero-alloc.
 func estimateTokens(s string) int {
-	// ~4 chars per token is a workable heuristic for code-heavy JSON.
-	if len(s) == 0 {
-		return 0
-	}
-	return len(s) / 4
+	return estimateTokensFromBytes(len(s))
 }
+
+func estimateTokensFromBytes(n int) int { return n / 4 }
 
 // SchemaTokenCosts returns per-tool token cost estimates for display.
 func SchemaTokenCosts(schemas []provider.ToolSchema) []ToolSchemaCost {

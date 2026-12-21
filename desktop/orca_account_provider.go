@@ -9,6 +9,7 @@ import (
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/modelmeta"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/orcaaccount"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/anthropic"
@@ -16,6 +17,17 @@ import (
 )
 
 func init() {
+	modelmeta.AccountVision = func(name, model string) *bool {
+		s := accountDesktopActive.Load()
+		if s == nil {
+			return nil
+		}
+		m, _, err := s.accountModelForRequest(name, model)
+		if err != nil || m.Capabilities == nil {
+			return nil
+		}
+		return m.Capabilities.Vision
+	}
 	provider.Register(accountProviderKind, func(cfg provider.Config) (provider.Provider, error) {
 		if !betaEnabled() || !strings.HasPrefix(cfg.Name, accountProviderPrefix) {
 			return nil, orcaaccount.ErrUnsupported
