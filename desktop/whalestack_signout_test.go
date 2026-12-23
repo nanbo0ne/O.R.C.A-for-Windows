@@ -20,7 +20,7 @@ func whaleSignOutFixture(t *testing.T) *App {
 	t.Setenv("OTHER_SIGNOUT_TEST_KEY", "synthetic-other")
 	cfg := config.Default()
 	cfg.Providers = []config.ProviderEntry{
-		{Name: whaleStackProvider, Kind: "openai", BaseURL: "https://whale.invalid/v1", Model: "model", APIKeyEnv: whaleStackKeyEnv},
+		{Name: whaleStackProvider, Kind: "openai", BaseURL: whaleTestBase, Model: "model", APIKeyEnv: whaleStackKeyEnv},
 		{Name: "other", Kind: "openai", BaseURL: "https://other.invalid/v1", Model: "other-model", APIKeyEnv: "OTHER_SIGNOUT_TEST_KEY"},
 	}
 	cfg.DefaultModel = whaleStackProvider + "/model"
@@ -35,7 +35,7 @@ func whaleSignOutFixture(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	rememberWhaleStackAccount(whaleStackLogin{Email: "synthetic@example.invalid"})
-	publishWhaleCatalog("https://whale.invalid/v1", "synthetic-whale", whaleCatalog{{ID: "model"}})
+	publishWhaleCatalog(whaleTestBase, "synthetic-whale", whaleCatalog{{ID: "model"}})
 	return &App{}
 }
 
@@ -76,7 +76,7 @@ func TestWhaleStackSignOutLocalOnlyAndIdempotent(t *testing.T) {
 	if got, err := os.ReadFile(session); err != nil || string(got) != body {
 		t.Fatal("session was modified")
 	}
-	if loadedWhaleCatalog("https://whale.invalid/v1", "synthetic-whale") != nil {
+	if loadedWhaleCatalog(whaleTestBase, "synthetic-whale") != nil {
 		t.Fatal("catalog survived")
 	}
 	if a.WhaleStackStatus().SignedIn {
@@ -173,7 +173,7 @@ func TestWhaleStackSignOutLateCatalogCannotRestoreAccount(t *testing.T) {
 	}
 	client := a.whaleSignInClient()
 	client.Transport = whaleTransport(func(*http.Request) (*http.Response, error) { return whaleResponse(`{"data":[{"id":"model"}]}`), nil })
-	if _, err := a.completeWhaleStackSignIn(old, client, whaleStackLogin{BaseURL: "https://whale.invalid/v1", APIKey: "synthetic-old"}); err == nil {
+	if _, err := a.completeWhaleStackSignIn(old, client, whaleStackLogin{BaseURL: whaleTestBase, APIKey: "synthetic-old"}); err == nil {
 		t.Fatal("old login restored")
 	}
 	if a.WhaleStackStatus().SignedIn {

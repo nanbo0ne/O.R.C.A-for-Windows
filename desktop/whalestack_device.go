@@ -31,6 +31,7 @@ type whaleSignInState struct {
 	current         *whaleSignInAttempt
 	latestRequest   uint64
 	catalogRevision uint64
+	startupCatalog  chan struct{}
 	// Test dependencies are per App; production always uses the fixed origin.
 	client  *http.Client
 	openURL func(string)

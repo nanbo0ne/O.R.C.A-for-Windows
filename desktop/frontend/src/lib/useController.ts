@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { asArray } from "./array";
 import { activateDesktopTab, app, onEvent, onReady, onRuntimeSwitchProgress, replyToApproval } from "./bridge";
+import { composerSubmission, flushComposerDrafts, isComposerDraftFlushError, loadComposerDraft } from "./composerDraftPersistence";
 import { createRafBatch } from "./rafBatch";
 import { cancelAndObserve, startTurnStatusPolling } from "./cancelTurn";
 import { t } from "./i18n";
@@ -222,6 +223,7 @@ function sameMeta(a?: Meta, b?: Meta): boolean {
     a.label === b.label &&
     a.ready === b.ready &&
     a.startupErr === b.startupErr &&
+    a.modelUnavailable === b.modelUnavailable &&
     a.eventChannel === b.eventChannel &&
     a.cwd === b.cwd &&
     a.autoApproveTools === b.autoApproveTools &&
@@ -903,6 +905,13 @@ export function reducer(s: State, a: Action): State {
 
 type TabStates = Map<string, State>;
 
+interface DraftStart {
+  epoch: number;
+  turnId?: string;
+  started?: string;
+  finish: (accepted: boolean) => void;
+}
+
 const CONTEXT_REFRESH_INTERVAL_MS = 4000;
 
 export function nextContextRefreshDelay(now: number, lastRefreshAt: number | undefined, intervalMs = CONTEXT_REFRESH_INTERVAL_MS): number {
@@ -968,10 +977,25 @@ async function refreshMetaForTab(tabId: string, dispatchTo: (tabId: string, acti
   }
 }
 
+async function protectedDraftIds(): Promise<string[]> {
+  try {
+    await flushComposerDrafts();
+  } catch (error) {
+    throw new Error(t(isComposerDraftFlushError(error) ? "newSession.attachmentsPending" : "newSession.saveFailed"));
+  }
+  return asArray(await app.ListTabs())
+    .filter(tab => tab.draft && (tab.goal?.trim() || loadComposerDraft(tab.id)))
+    .map(tab => tab.id);
+}
+
 export function useController() {
   const statesRef = useRef<TabStates>(new Map());
   const retired = useRef(new Set<string>());
   const pendingSends = useRef(new Map<string, Promise<void>>());
+  const draftStarts = useRef(new Map<string, DraftStart>());
+  useEffect(() => () => {
+    for (const receipt of draftStarts.current.values()) receipt.finish(false);
+  }, []);
   const statusRequests = useRef(new Map<string, { epoch: number | undefined; promise: Promise<TurnStatus> }>());
   const cancelRequests = useRef(new Map<string, object>());
   useEffect(() => () => { cancelRequests.current.clear(); }, []);
@@ -1002,7 +1026,37 @@ export function useController() {
     if (retired.current.has(tabId)) return;
     const states = statesRef.current;
     const prev = getOrCreateState(states, tabId);
+    const receipt = draftStarts.current.get(tabId);
+    if (receipt && action.type === "event" && action.e.kind === "turn_started" && action.e.tabId === tabId) {
+      const id = action.e.turnId;
+      if (id && ((receipt.turnId && id !== receipt.turnId) ||
+          prev.items.some(item => item.kind === "turn_stats" && item.turnId === id))) return;
+      if (id) receipt.started = id;
+      else {
+        // Older bridges omit the turn ID. Require independent proof that this
+        // exact draft was published, not just a running/queued status.
+        void app.ListTabs().then(tabs => {
+          if (draftStarts.current.get(tabId) === receipt) {
+            receipt.finish(asArray(tabs).some(tab => tab.id === tabId && !tab.draft));
+          }
+        }).catch(() => receipt.finish(false));
+      }
+    }
     const next = reducer(prev, action);
+    if (receipt) {
+      if (!receipt.turnId && action.type === "turn_status" && action.turnEpoch === receipt.epoch && next !== prev &&
+          action.status.turnId && !action.status.turnId.startsWith("queued-")) {
+        receipt.turnId = action.status.turnId;
+      }
+      if (next.turnEpoch !== receipt.epoch || next.cancelRequested || action.type === "send_failed") {
+        receipt.finish(false);
+      } else if (receipt.started && receipt.started === receipt.turnId) {
+        receipt.finish(true);
+      } else if (!next.running && (action.type === "turn_status" || action.type === "backend_status" ||
+                 action.type === "event" && action.e.kind === "turn_done" && !receipt.started)) {
+        receipt.finish(false);
+      }
+    }
     if (prev !== next) {
       states.set(tabId, next);
       bump();
@@ -1122,6 +1176,7 @@ export function useController() {
       const safe = <T,>(p: Promise<T>): Promise<T | undefined> => p.catch(() => undefined);
       if (reset) dispatchTo(tabId, { type: "reset" });
       const current = statesRef.current.get(tabId);
+      const historyEpoch = current?.turnEpoch ?? initialState.turnEpoch;
       dispatchTo(tabId, { type: "session_load_start", hydrating: reset || !current || current.items.length === 0 });
 
       // Meta and history are the only first-paint dependencies. Each is applied
@@ -1130,7 +1185,8 @@ export function useController() {
         if (meta && sessionLoadCurrent(tabId, seq)) dispatchTo(tabId, { type: "meta", meta });
       });
       const historyLoad = safe(app.HistoryForTab(tabId)).then((history) => {
-        if (history !== undefined && sessionLoadCurrent(tabId, seq)) {
+        // The composer can send as soon as meta is ready, before this snapshot arrives.
+        if (history !== undefined && sessionLoadCurrent(tabId, seq) && statesRef.current.get(tabId)?.turnEpoch === historyEpoch) {
           dispatchTo(tabId, { type: "history", messages: asArray(history) });
         }
       });
@@ -1207,7 +1263,7 @@ export function useController() {
     if (!tab) return;
     const local = statesRef.current.get(tabId);
     if (local?.turnEpoch !== epoch || pendingSends.current.has(tabId)) return;
-    const needsInitialLoad = !local?.meta?.ready;
+    const needsInitialLoad = !local?.meta?.ready || local.meta.startupErr !== tab.startupErr;
     const missedTurnDone = Boolean(local?.running && !tab.running);
     dispatchTo(tabId, { type: "backend_status", running: Boolean(tab.running) });
     if (needsInitialLoad || missedTurnDone) {
@@ -1268,10 +1324,10 @@ export function useController() {
     });
 
     const offReady = onReady(() => {
-      // The native ready signal has no owner. Only refresh tabs still waiting
-      // for a controller, not the live transcript of an unrelated active tab.
+      // A previously failed tab can become usable after a provider refresh.
+      // Do not reset a live transcript when some other tab finishes booting.
       for (const [tabId, local] of statesRef.current) {
-        if (!local.meta?.ready && !retired.current.has(tabId) &&
+        if ((!local.meta?.ready || local.meta.modelUnavailable) && !local.running && !retired.current.has(tabId) &&
             (local.meta || sessionLoads.current.has(tabId) || tabId === activeRef.current?.id)) {
           void loadSessionDataForTab(tabId, false, true);
         }
@@ -1320,16 +1376,49 @@ export function useController() {
 
   const send = useCallback(async (displayText: string, submitText = displayText): Promise<void> => {
     const submitForTab = async (tabId: string): Promise<void> => {
-      const seq = getOrCreateState(statesRef.current, tabId).seq;
+      const before = getOrCreateState(statesRef.current, tabId);
       const display = displayText.trim();
       const submit = submitText.trim();
+      const submission = composerSubmission(tabId, display);
+      // Local commands can succeed without starting an agent turn. Queues and
+      // guides do not own an editable first-send snapshot.
+      let draft = false;
+      const localCommand = /^(?:\/(?!\/)|!|#[ \t])/.test(submit) && !/^\/goal\s+(?!(?:status|clear|off|stop|done)$)/i.test(submit);
+      if (submission && !localCommand && !before.items.some(item => item.kind === "assistant")) {
+        const tab = asArray(await app.ListTabs()).find(item => item.id === tabId);
+        if (!tab || !isCurrentTab() || statesRef.current.get(tabId)?.turnEpoch !== before.turnEpoch) {
+          throw new Error("Conversation changed before sending.");
+        }
+        draft = Boolean(tab.draft);
+      }
+      const seq = getOrCreateState(statesRef.current, tabId).seq;
       dispatchTo(tabId, { type: "user", text: displayText, seq, newSession: submit === "/new" });
-      const epoch = statesRef.current.get(tabId)?.turnEpoch;
+      const epoch = getOrCreateState(statesRef.current, tabId).turnEpoch;
+      if (draft && submission) {
+        submission.confirmation = new Promise<boolean>(resolve => {
+          const receipt: DraftStart = {
+            epoch,
+            finish(accepted) {
+              if (draftStarts.current.get(tabId) === receipt) draftStarts.current.delete(tabId);
+              resolve(accepted);
+            },
+          };
+          draftStarts.current.set(tabId, receipt);
+        });
+      }
       let pending: Promise<void> | undefined;
       try {
         pending = display !== submit ? app.SubmitDisplayToTab(tabId, display, submit) : app.SubmitToTab(tabId, submit);
         pendingSends.current.set(tabId, pending);
         await pending;
+        // A start may have raced ahead of the bridge reply. Bind it to the
+        // controller's actual turn, never to a runtime queue placeholder.
+        if (draft) void readTurnStatus(tabId).then(status => {
+          const receipt = draftStarts.current.get(tabId);
+          if (!receipt || receipt.epoch !== epoch || receipt.turnId || !status.turnId || status.turnId.startsWith("queued-")) return;
+          receipt.turnId = status.turnId;
+          if (receipt.started === status.turnId) receipt.finish(true);
+        }).catch(() => {}); // The existing epoch-scoped status poll retries.
       } catch (error) {
         if (statesRef.current.get(tabId)?.turnEpoch === epoch) {
           dispatchTo(tabId, { type: "send_failed", error: `Send failed: ${error instanceof Error ? error.message : String(error)}` });
@@ -1342,7 +1431,7 @@ export function useController() {
     if (!active?.id) throw new Error("Cannot send: no active tab is available.");
     if (!isCurrentTab()) throw new Error("Conversation changed before sending.");
     await submitForTab(active.id);
-  }, [active, dispatchTo, isCurrentTab]);
+  }, [active, dispatchTo, isCurrentTab, readTurnStatus]);
 
   const runShell = useCallback((command: string) => {
     if (!activeTabId) return;
@@ -1509,18 +1598,29 @@ export function useController() {
   const listSessions = useCallback(async (): Promise<SessionMeta[]> => asArray<SessionMeta>(await app.ListSessions().catch(() => [])), []);
   const listTrashedSessions = useCallback(async (): Promise<SessionMeta[]> => asArray<SessionMeta>(await app.ListTrashedSessions().catch(() => [])), []);
   const resumeSession = useCallback(async (path: string, tabId?: string) => {
-    const targetTabId = tabId || activeTabId;
-    if (!targetTabId) return;
+    const targetTabId = tabId ?? activeTabId;
+    const owner = activeRef.current;
+    if (!targetTabId || owner?.id !== targetTabId || !path.trim()) throw new Error("Missing history target");
     if (tabId) await waitForTabReady(tabId);
-    const messages = asArray(
-      await (tabId ? app.ResumeSessionForTab(tabId, path) : app.ResumeSession(path)).catch(() => [] as HistoryMessage[]),
-    );
-    if (messages.length === 0) return;
+    if (activeRef.current !== owner || retired.current.has(targetTabId)) throw new Error("History target changed");
+    const messages = await app.ResumeSessionForTab(targetTabId, path);
+    if (!Array.isArray(messages) || retired.current.has(targetTabId) || !statesRef.current.has(targetTabId)) {
+      throw new Error("History selection unavailable");
+    }
+    // An empty branch is a successful replacement. Reject only bridge errors,
+    // and retire any older topic hydration before it can overwrite the branch.
+    const seq = bumpSessionLoadSeq(targetTabId);
     dispatchTo(targetTabId, { type: "reset" });
     dispatchTo(targetTabId, { type: "history", messages });
     void refreshContextForTab(targetTabId);
     void refreshCheckpoints(targetTabId);
-  }, [activeTabId, dispatchTo, refreshCheckpoints, refreshContextForTab, waitForTabReady]);
+    const meta = await app.MetaForTab(targetTabId).catch(() => undefined);
+    if (meta && sessionLoadCurrent(targetTabId, seq)) dispatchTo(targetTabId, { type: "meta", meta });
+    return {
+      current: activeRef.current === owner && !retired.current.has(targetTabId),
+      readOnly: statesRef.current.get(targetTabId)?.meta?.modelUnavailable === true,
+    };
+  }, [activeTabId, bumpSessionLoadSeq, dispatchTo, refreshCheckpoints, refreshContextForTab, sessionLoadCurrent, waitForTabReady]);
 
   const previewSession = useCallback(async (path: string): Promise<HistoryMessage[]> => asArray<HistoryMessage>(await app.PreviewSession(path).catch(() => [])), []);
   const deleteSession = useCallback((path: string) => app.DeleteSession(path).catch(() => {}), []);
@@ -1554,29 +1654,32 @@ export function useController() {
   }, [syncActiveTabFromBackend]);
 
   const pickWorkspace = useCallback(async (): Promise<string> => {
-    const path = await app.PickWorkspace().catch(() => "");
+    const keep = await protectedDraftIds();
+    const path = await (keep.length ? app.PickWorkspaceKeepingDrafts(keep) : app.PickWorkspace());
     return refreshWorkspaceState(path);
   }, [refreshWorkspaceState]);
   const switchWorkspace = useCallback(async (path: string): Promise<string> => {
-    const next = await app.SwitchWorkspace(path).catch(() => "");
+    const keep = await protectedDraftIds();
+    const next = await (keep.length ? app.SwitchWorkspaceKeepingDrafts(path, keep) : app.SwitchWorkspace(path));
     return refreshWorkspaceState(next);
   }, [refreshWorkspaceState]);
 
   const compact = useCallback(() => { app.Compact().catch(() => {}); }, []);
 
   const setModel = useCallback(async (name: string) => {
-    if (!activeTabId) return;
+    if (!activeTabId) return false;
     try {
       await app.SetModelForTab(activeTabId, name);
     } catch (err) {
       dispatchTo(activeTabId, { type: "local_notice", level: "warn", text: t("status.modelSwitchFailed", { err: errorMessage(err) }) });
-      return;
+      return false;
     }
     try {
       dispatchTo(activeTabId, { type: "meta", meta: await app.MetaForTab(activeTabId) });
       await refreshEffortForTab(activeTabId, dispatchTo);
       await refreshContextForTab(activeTabId);
     } catch { /* ignore */ }
+    return true;
   }, [activeTabId, dispatchTo, refreshContextForTab]);
 
   const setEffort = useCallback(async (level: string) => {
@@ -1690,7 +1793,10 @@ export function useController() {
   // Ensure a blank tab exists for the given scope — reuses an existing one
   // or creates a new tab, then loads its session data.
   const ensureBlankTab = useCallback(async (scope: string, workspaceRoot: string): Promise<TabMeta> => {
-    const meta = await app.EnsureBlankTab(scope, workspaceRoot);
+    const keep = await protectedDraftIds();
+    const meta = keep.length
+      ? await app.EnsureBlankTabKeepingDrafts(scope, workspaceRoot, keep)
+      : await app.EnsureBlankTab(scope, workspaceRoot);
     const reset = !statesRef.current.has(meta.id);
     dispatchTo(meta.id, { type: "session_load_start", hydrating: reset });
     setActiveTabId(meta.id);

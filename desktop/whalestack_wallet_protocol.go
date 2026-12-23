@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 )
 
 var whaleRelayID = regexp.MustCompile(`^request:([0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
@@ -70,8 +72,7 @@ type WhaleStackWalletView struct {
 }
 
 func trustedWhaleRelay(base string) bool {
-	u, err := url.Parse(base)
-	return err == nil && u.Scheme == "https" && u.Host == "router.aichat.diy" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && strings.TrimRight(u.Path, "/") == "/v1"
+	return config.TrustedWhaleRelay(base)
 }
 
 // Only fixed public categories escape this boundary, never raw transport/body errors.

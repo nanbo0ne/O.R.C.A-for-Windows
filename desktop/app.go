@@ -364,11 +364,11 @@ func (a *App) startup(ctx context.Context) {
 		a.startInstallerShutdownListener()
 	}
 
+	a.whaleStackRefreshOnStartup()
 	a.tabRestore.Go(a.restoreOrBuildTabs)
 	if qaEnabled() {
 		return
 	}
-	go a.whaleStackRefreshOnStartup()
 	go a.startDesktopBotGatewayOnStartup()
 	go a.runWelcomeSuggestionScheduler()
 }
@@ -673,6 +673,10 @@ func (a *App) restoreOrBuildTabs() {
 			}
 			tab.enhancedMode = false
 			tab.SessionPath = strings.TrimSpace(entry.SessionPath)
+			tab.draft = restoredConversationDraft(tab, entry)
+			if tab.draft {
+				tab.TopicTitle = defaultTopicTitle
+			}
 			tab.sink = &tabEventSink{tabID: tab.ID, app: a, ctx: ctx}
 			a.mu.Lock()
 			a.tabs[tab.ID] = tab
@@ -709,7 +713,8 @@ func (a *App) restoreOrBuildTabs() {
 	}
 	tab := a.createTabEntry("global", workspaceRoot, topicID)
 	tab.sink = &tabEventSink{tabID: tab.ID, app: a, ctx: ctx}
-	tab.TopicTitle = "独立工作区"
+	tab.TopicTitle = defaultTopicTitle
+	tab.draft = true
 	a.mu.Lock()
 	a.tabs[tab.ID] = tab
 	a.tabOrder = append(a.tabOrder, tab.ID)
@@ -2269,11 +2274,39 @@ func (a *App) ResumeSessionForTab(tabID, path string) ([]HistoryMessage, error) 
 	tab.submitMu.Lock()
 	defer tab.submitMu.Unlock()
 	a.mu.RLock()
-	if a.tabs[tab.ID] != tab || tab.Ctrl == nil || tab.runtimeReconfiguring || tab.ReadOnly {
+	if a.tabs[tab.ID] != tab || tab.runtimeReconfiguring || tab.ReadOnly ||
+		(tab.Ctrl == nil && (tabID != tab.ID || !tab.canSelectOfflineBranchLocked())) {
 		a.mu.RUnlock()
 		return nil, fmt.Errorf("conversation is not available for resume")
 	}
 	state, err := tab.replacementStateLocked(0)
+	if err == nil && state.ctrl == nil {
+		entry := desktopTabEntry{ID: tab.ID, Scope: tab.Scope, WorkspaceRoot: tab.WorkspaceRoot, TopicID: tab.TopicID, SessionPath: path}
+		original, generation := tab.SessionPath, tab.runtimeGeneration
+		a.mu.RUnlock()
+		messages, err := readSelectedHistoryBranch(entry)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.tabs[entry.ID] != tab || tab.ID != entry.ID || tab.Scope != entry.Scope || tab.WorkspaceRoot != entry.WorkspaceRoot ||
+			tab.TopicID != entry.TopicID || tab.SessionPath != original || tab.runtimeGeneration != generation ||
+			tab.runtimeReconfiguring || tab.ReadOnly || !tab.canSelectOfflineBranchLocked() {
+			return nil, fmt.Errorf("conversation changed while loading history")
+		}
+		if err := state.validateLocked(tab); err != nil {
+			return nil, err
+		}
+		// No controller is installed. Publish the selection only if the exact
+		// pin used by restart and manual model selection can also be saved.
+		tab.SessionPath = path
+		if err := a.saveTabsLocked(); err != nil {
+			tab.SessionPath = original
+			return nil, fmt.Errorf("could not save the selected history branch")
+		}
+		return messages, nil
+	}
 	a.mu.RUnlock()
 	if err != nil {
 		return nil, err
@@ -2325,6 +2358,10 @@ func (a *App) PreviewSession(path string) ([]HistoryMessage, error) {
 // PickWorkspace opens a folder chooser and, on a pick, opens a new project tab
 // scoped to that folder. Returns the chosen path ("" if cancelled).
 func (a *App) PickWorkspace() (string, error) {
+	return a.PickWorkspaceKeepingDrafts(nil)
+}
+
+func (a *App) PickWorkspaceKeepingDrafts(keep []string) (string, error) {
 	if a.ctx == nil {
 		return "", nil
 	}
@@ -2341,7 +2378,7 @@ func (a *App) PickWorkspace() (string, error) {
 	if err != nil || dir == "" {
 		return "", err
 	}
-	return a.SwitchWorkspace(dir)
+	return a.SwitchWorkspaceKeepingDrafts(dir, keep)
 }
 
 func dialogDefaultDirectory(preferred string) string {
@@ -2481,6 +2518,10 @@ func workspaceName(path string) string {
 }
 
 func (a *App) SwitchWorkspace(dir string) (string, error) {
+	return a.SwitchWorkspaceKeepingDrafts(dir, nil)
+}
+
+func (a *App) SwitchWorkspaceKeepingDrafts(dir string, keep []string) (string, error) {
 	if qaEnabled() {
 		if dir == "" {
 			dir = filepath.Join(qaProfileRoot, "workspace")
@@ -2510,13 +2551,8 @@ func (a *App) SwitchWorkspace(dir string) (string, error) {
 		saveWorkspace(dir)
 	}
 
-	// Open a registered topic so the new workspace appears in the project tree
-	// immediately instead of only existing as an in-memory tab.
-	topic, err := a.CreateTopic("project", dir, "")
-	if err != nil {
-		return "", err
-	}
-	meta, err := a.OpenProjectTab(dir, topic.ID)
+	// Register the folder immediately, but leave the first tab as a draft.
+	meta, err := a.EnsureBlankTabKeepingDrafts("project", dir, keep)
 	if err != nil {
 		return "", err
 	}
@@ -2574,13 +2610,24 @@ func (a *App) History() []HistoryMessage {
 }
 
 func (a *App) HistoryForTab(tabID string) []HistoryMessage {
-	ctrl := a.ctrlByTabID(tabID)
-	if ctrl == nil {
+	a.mu.RLock()
+	tab := a.tabByIDLocked(tabID)
+	if tab == nil {
+		a.mu.RUnlock()
 		return []HistoryMessage{}
 	}
-	tab := a.tabByID(tabID)
-	if tab != nil && tab.Scope == scopeAutomation && isAutomationMainTopic(tab.TopicID) {
-		segments := automationTopicSegments(tab.TopicID)
+	ctrl := tab.Ctrl
+	entry := desktopTabEntry{Scope: tab.Scope, WorkspaceRoot: tab.WorkspaceRoot, TopicID: tab.TopicID, SessionPath: tab.SessionPath}
+	failed := tab.StartupErr != "" && !tab.ReadOnly
+	a.mu.RUnlock()
+	if ctrl == nil {
+		if failed && entry.Scope != scopeAutomation {
+			return recoveredHistory(entry)
+		}
+		return []HistoryMessage{}
+	}
+	if entry.Scope == scopeAutomation && isAutomationMainTopic(entry.TopicID) {
+		segments := automationTopicSegments(entry.TopicID)
 		if len(segments) > 1 {
 			out := make([]HistoryMessage, 0)
 			currentPath := filepath.Clean(ctrl.SessionPath())
@@ -3194,6 +3241,7 @@ type Meta struct {
 	Label                        string `json:"label"`
 	Ready                        bool   `json:"ready"`
 	StartupErr                   string `json:"startupErr,omitempty"`
+	ModelUnavailable             bool   `json:"modelUnavailable,omitempty"`
 	EventChannel                 string `json:"eventChannel"`
 	Cwd                          string `json:"cwd"`
 	AutoApproveTools             bool   `json:"autoApproveTools"`
@@ -3222,6 +3270,13 @@ func (a *App) MetaForTab(tabID string) Meta {
 	if tab == nil {
 		return Meta{EventChannel: eventChannel, StartupErr: a.desktopModelError(nil)}
 	}
+	migrationErr := a.desktopModelError(tab)
+	automationApproved := false
+	if cfg, err := config.Load(); err == nil {
+		automationApproved = cfg.Desktop.AutomationFullAccess
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	cwd := tab.WorkspaceRoot
 	if cwd == "" {
 		cwd, _ = os.Getwd()
@@ -3230,18 +3285,15 @@ func (a *App) MetaForTab(tabID string) Meta {
 	toolApprovalMode := currentTabToolApprovalMode(tab)
 	goal := currentTabGoal(tab)
 	goalStatus := currentTabGoalStatus(tab)
-	automationApproved := false
-	if cfg, err := config.Load(); err == nil {
-		automationApproved = cfg.Desktop.AutomationFullAccess
-	}
 	startupErr := tab.StartupErr
-	if migrationErr := a.desktopModelError(tab); migrationErr != "" {
+	if migrationErr != "" {
 		startupErr = migrationErr
 	}
 	return Meta{
 		Label:                        tab.Label,
 		Ready:                        tab.Ready,
 		StartupErr:                   startupErr,
+		ModelUnavailable:             tab.modelUnavailable && tab.StartupErr != "" && migrationErr == "",
 		EventChannel:                 eventChannel,
 		Cwd:                          cwd,
 		AutoApproveTools:             autoApproveTools,
@@ -4905,7 +4957,8 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 	if err != nil {
 		return []ModelInfo{}
 	}
-	if entry, ok := cfg.ResolveModel(curModel); ok {
+	cfg, rows := a.desktopModelCatalog(cfg)
+	if entry, ok := cfg.ResolveExactModel(curModel); ok {
 		curModel = entry.Name + "/" + entry.Model
 	}
 	access := providerAccessSet(cfg.Desktop.ProviderAccess)
@@ -4917,8 +4970,8 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 			continue
 		}
 		if p.Kind == accountProviderKind {
-			if a.account != nil {
-				if info, ok := a.account.modelInfo(p.Name, curModel); ok {
+			if a.account != nil && p.Model != "" && p.Configured() {
+				if info, ok := a.account.modelInfo(p.Name, curModel); ok && info.Model == p.Model {
 					out = append(out, info)
 				}
 			}
@@ -4932,13 +4985,10 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 		}
 		modelIDs := p.ChatModelList()
 		var live map[string]whaleModel
-		if p.Name == whaleStackProvider {
-			if rows := loadedWhaleCatalog(p.BaseURL, p.APIKey()); rows != nil {
-				modelIDs = rows.ids()
-				live = make(map[string]whaleModel, len(rows))
-				for _, row := range rows {
-					live[row.ID] = row
-				}
+		if p.IsWhaleStackAccount() && rows != nil {
+			live = make(map[string]whaleModel, len(rows))
+			for _, row := range rows {
+				live[row.ID] = row
 			}
 		}
 		for _, m := range modelIDs {
@@ -4955,9 +5005,6 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 			if row, ok := live[m]; ok {
 				info.DisplayName = row.Display
 				if row.ID == "lens-main" && row.Generation > 0 {
-					if curModel == p.Name+"/Chimera_v1" {
-						info.Current = true
-					}
 					info.ContextWindowConfirmed = row.Context > 0
 					info.ContextWindow = row.Context
 					info.ContextSource = "gateway"
@@ -5030,8 +5077,7 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		return nil
 	}
 	a.mu.RLock()
-	qaManual := qaEnabled() && !onlyEmpty && tab.Scope != scopeAutomation
-	alreadyCurrent := name == tab.model && (!qaManual || tab.Ctrl != nil)
+	alreadyCurrent := name == tab.model && !tab.qaAwaitingModel && tab.StartupErr == ""
 	reconfiguring := tab.runtimeReconfiguring
 	a.mu.RUnlock()
 	if alreadyCurrent && !reconfiguring {
@@ -5052,7 +5098,7 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	}
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
-	restoreQA := qaManual && state.ctrl == nil
+	recoverTab := !onlyEmpty && state.ctrl == nil
 	success, delegated := false, false
 	defer func() {
 		if !delegated {
@@ -5062,7 +5108,7 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
-	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || (name == tab.model && !restoreQA) {
+	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || (name == tab.model && !tab.qaAwaitingModel && tab.StartupErr == "") {
 		success = true
 		return nil
 	}
@@ -5073,7 +5119,7 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	if err != nil {
 		return err
 	}
-	entry, ok := cfg.ResolveModel(name)
+	entry, ok := a.resolveDesktopModel(cfg, name)
 	if !ok {
 		if providerName, _, hasModel := strings.Cut(name, "/"); hasModel {
 			if providerEntry, found := cfg.Provider(providerName); found && !modelProviderAccessAllowed(providerAccessSet(cfg.Desktop.ProviderAccess), providerEntry.Name) {
@@ -5086,7 +5132,7 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		return fmt.Errorf("model %q is not available because provider %q is not added", name, entry.Name)
 	}
 	name = entry.Name + "/" + entry.Model
-	if restoreQA {
+	if recoverTab {
 		// The pinned-session rebuild owns completion of this generation.
 		delegated = true
 		return a.rebuildSettingsTabLocked(tab, generation, name)
@@ -5132,6 +5178,8 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	tab.model = name
 	tab.effort = cloneStringPtr(effortOverride)
 	tab.Label = newCtrl.Label()
+	tab.StartupErr = ""
+	tab.Ready = true
 	a.rememberConversationPrefsLocked(tab)
 	tab.persistInstalledPathLocked(path)
 	a.saveTabsLocked()
@@ -5802,13 +5850,10 @@ func (a *App) providerEffortForTab(tabID string) (*config.ProviderEntry, string,
 	if strings.TrimSpace(ref) == "" {
 		ref = cfg.DefaultModel
 	}
-	resolved, _, ok := cfg.ResolveModelWithFallback(ref)
+	cfg, _ = a.desktopModelCatalog(cfg)
+	entry, ok := cfg.ResolveExactModel(ref)
 	if !ok {
-		return nil, "", fmt.Errorf("unknown model %q", ref)
-	}
-	entry, ok := cfg.ResolveModel(resolved)
-	if !ok {
-		return nil, "", fmt.Errorf("unknown model %q", resolved)
+		return nil, "", boot.ErrUnknownModel
 	}
 	entry, source := config.CatalogEffortEntry(entry)
 	if normalized := compatibleTabEffort(entry, effortOverride); normalized != nil {

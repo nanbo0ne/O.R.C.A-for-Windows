@@ -51,7 +51,7 @@ import { CopyButton } from "./components/CopyButton";
 import { UpdateBanner } from "./components/UpdateBanner";
 const AutomationPanel = lazy(() => import("./components/AutomationPanel").then((m) => ({ default: m.AutomationPanel })));
 const ToolLibraryPanel = lazy(() => import("./components/ToolLibraryPanel").then((m) => ({ default: m.ToolLibraryPanel })));
-import { WorkspaceDock, type RightDockMode } from "./components/WorkspaceDock";
+import { WorkspaceDock, type DockTabs, type RightDockMode } from "./components/WorkspaceDock";
 import { browserTaskRunning } from "./components/BrowserPanel";
 import { browserTaskLabel } from "./lib/browserTask";
 import { BetaConnectionsPanel } from "./components/BetaConnectionsPanel";
@@ -134,6 +134,7 @@ type DockTarget = { id: number } & (
 );
 type ConversationDock = {
   mode: RightDockMode;
+  tabs?: DockTabs;
   open: boolean;
   maximized: boolean;
   preview: boolean;
@@ -593,7 +594,7 @@ export default function App() {
   // have mounted a visible BrowserPanel and started a tab for the new owner.
   const [docks, setDocks] = useState<Map<string, ConversationDock>>(() => new Map());
   const { mode: rightDockMode, open: workspacePanelOpen, maximized: workspacePanelMaximized,
-    preview: workspacePreviewActive, target: dockTarget } = docks.get(browserOwnerTabId) ?? defaultDock;
+    preview: workspacePreviewActive, target: dockTarget, tabs: dockTabs } = docks.get(browserOwnerTabId) ?? defaultDock;
   const updateDock = useCallback((update: (current: ConversationDock) => ConversationDock) => {
     if (!browserOwnerTabId) return;
     setDocks(all => {
@@ -610,7 +611,7 @@ export default function App() {
       return new Map(Array.from(all).filter(([id]) => open.has(id)));
     });
   }, [browserOwnerTabId, tabMetas]);
-  const [responsiveLayoutCompact, setResponsiveLayoutCompact] = useState(false);
+  const responsiveLayoutCompact = viewportWidth <= 1120;
   const [rightDockTreeWidth, setRightDockTreeWidth] = useState(loadRightDockTreeWidth);
   const [rightDockPreviewWidth, setRightDockPreviewWidth] = useState(loadRightDockPreviewWidth);
   const [workspacePanelResizing, setWorkspacePanelResizing] = useState(false);
@@ -917,10 +918,6 @@ export default function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
-  useEffect(() => {
-    const compact = viewportWidth < 1120;
-    setResponsiveLayoutCompact((current) => (current === compact ? current : compact));
-  }, [viewportWidth]);
   const [pendingPlanRevision, setPendingPlanRevision] = useState<{ tabId: string; text: string } | null>(null);
   const [footerHeight, setFooterHeight] = useState(0);
   const footerHeightRef = useRef(0);
@@ -974,7 +971,7 @@ export default function App() {
       // Remember the first reveal across panel changes and conversation switches.
       // Do not close an approval or dismiss an overlay to show a native page.
       updateDock(current => current.revealedTaskId === id ? current : {
-        mode: "browser", open: true, preview: false, revealedTaskId: id,
+        mode: "browser", open: true, preview: false, revealedTaskId: id, tabs: current.tabs,
         maximized: needsFullDock || (current.open && current.maximized),
       });
     }
@@ -1056,7 +1053,8 @@ export default function App() {
   const displayedEffort = activeTabId && pendingEffortsByTab[activeTabId]
     ? { ...(state.effort ?? { supported: true, levels: [pendingEffortsByTab[activeTabId]], current: pendingEffortsByTab[activeTabId], default: pendingEffortsByTab[activeTabId] }), current: pendingEffortsByTab[activeTabId] }
     : state.effort;
-  const controllerReady = state.meta?.ready === true;
+  const modelUnavailable = state.meta?.modelUnavailable === true;
+  const controllerReady = state.meta?.ready === true && !modelUnavailable;
   const setMode = useCallback(
     (next: Mode | ((prev: Mode) => Mode)) => {
       if (!activeTabId) return;
@@ -1422,8 +1420,9 @@ export default function App() {
       if (runningRef.current) return;
       const task = (async () => {
         try {
-          await setModel(name);
-          await applyRuntimePrefs();
+          if (await setModel(name)) {
+            await applyRuntimePrefs();
+          }
           await refreshMeta();
         } finally {
           if (latestModelSwitchRef.current[activeTabId] === name) {
@@ -1804,7 +1803,12 @@ export default function App() {
     async (displayText: string, submitText = displayText) => {
       if (!isCurrentTab()) throw new Error("Conversation changed before sending.");
       const trimmed = displayText.trim();
-      const shouldQueue = runningRef.current || Boolean(pendingPromptMode || (activeTabId && promptModeSwitchingRef.current[activeTabId]));
+      // An idle mode switch has no running turn to own a queued message.
+      // Keep it in the durable composer until the target mode is active.
+      const shouldQueue = runningRef.current;
+      if (!shouldQueue && (pendingPromptMode || (activeTabId && promptModeSwitchingRef.current[activeTabId]))) {
+        throw new Error(locale === "zh" ? "对话模式正在切换，请稍后再发送。" : "Please wait for the conversation mode to switch.");
+      }
       // /new can retire this tab ID. Never enqueue it or let it overtake the queue.
       if (submitText.trim() === "/new" && (shouldQueue || activeQueuedPrompts.length ||
           (activeTabId && queuedPromptDispatchingRef.current.has(activeTabId)))) {
@@ -1905,6 +1909,8 @@ export default function App() {
       tab.startupErr,
       tab.label,
       tab.topicTitle,
+      tab.draft,
+      tab.draftHasPages,
       tab.mode,
       tab.collaborationMode,
       tab.toolApprovalMode,
@@ -1920,10 +1926,14 @@ export default function App() {
   }, []);
 
   const openBlankSession = useCallback(async (scope: string, workspaceRoot: string) => {
-    await ensureBlankTab(scope, scope === "project" ? workspaceRoot : "");
-    setProjectRevision((value) => value + 1);
-    await refreshTabMetas();
-  }, [ensureBlankTab, refreshTabMetas]);
+    try {
+      await ensureBlankTab(scope, scope === "project" ? workspaceRoot : "");
+      setProjectRevision((value) => value + 1);
+      await refreshTabMetas();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [ensureBlankTab, refreshTabMetas, showToast]);
 
   useEffect(() => onSessionRotated(({ oldTabId, newTabId, active }) => {
     rotateSession(oldTabId, newTabId, active);
@@ -2342,35 +2352,47 @@ export default function App() {
     setHistView(null);
   }, [closeTransientOverlays]);
 
+  const historyResumePending = useRef(false);
   const onResumeSession = useCallback(
     async (session: SessionMeta) => {
       if (state.running) return;
+      if (historyResumePending.current) {
+        showToast(t("history.branchPending"), "warn");
+        return;
+      }
+      historyResumePending.current = true;
       const scope = session.scope || (session.workspaceRoot ? "project" : "global");
+      let targetTab: TabMeta | undefined;
       try {
-        let targetTab: TabMeta;
         if (scope === "project" && session.workspaceRoot && session.topicId) {
           targetTab = await openProjectTab(session.workspaceRoot, session.topicId);
         } else if (scope === "global" && session.topicId) {
           targetTab = await openGlobalTab(session.topicId);
         } else {
-          throw new Error(scope === "global" && !session.topicId
-            ? t("history.failedOpenSession")
-            : (session.topicId ? "Missing workspaceRoot" : t("history.failedOpenSession")));
+          showToast(t("history.failedResumeBranch"), "warn");
+          return;
         }
-        setHistView(null);
-        await resumeSession(session.path, targetTab.id);
-        await refreshTabMetas();
-      } catch (err: any) {
-        setHistView(null);
-        if (scope === "project" && session.workspaceRoot) {
+        if (!targetTab.id || targetTab.topicId !== session.topicId || targetTab.scope !== scope || targetTab.readOnly || targetTab.running) {
+          showToast(t("history.failedResumeBranch"), "warn");
+          return;
+        }
+        const result = await resumeSession(session.path, targetTab.id);
+        if (!result.current) return;
+        setHistView(current => current === histView ? null : current);
+        if (result.readOnly) showToast(t("history.openedBranchReadOnly"));
+      } catch {
+        if (!targetTab && scope === "project" && session.workspaceRoot) {
           const name = workspaceDisplayName(session.workspaceRoot);
-          showToast(t("history.failedOpenProject", { name, path: session.workspaceRoot }));
+          showToast(t("history.failedOpenProject", { name, path: session.workspaceRoot }), "warn");
         } else {
-          showToast(err?.message || String(err));
+          showToast(t("history.failedResumeBranch"), "warn");
         }
+      } finally {
+        historyResumePending.current = false;
+        if (targetTab) void refreshTabMetas();
       }
     },
-    [openGlobalTab, openProjectTab, refreshTabMetas, state.running, resumeSession, t, showToast],
+    [histView, openGlobalTab, openProjectTab, refreshTabMetas, state.running, resumeSession, t, showToast],
   );
 
   // Command palette: ⌘K / Ctrl+K opens a fuzzy navigator over commands and
@@ -2481,13 +2503,18 @@ export default function App() {
   // Workspace: open the folder chooser and switch projects. The hook resets the
   // transcript and refreshes meta on a pick. A cancel is a no-op.
   const switchFolder = useCallback(async (path?: string) => {
-    const picked = path === undefined ? await pickWorkspace() : await switchWorkspace(path);
-    if (picked) {
-      setProjectRevision((value) => value + 1);
-      await refreshTabMetas();
+    try {
+      const picked = path === undefined ? await pickWorkspace() : await switchWorkspace(path);
+      if (picked) {
+        setProjectRevision((value) => value + 1);
+        await refreshTabMetas();
+      }
+      return picked;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), "error");
+      return "";
     }
-    return picked;
-  }, [pickWorkspace, switchWorkspace, refreshTabMetas]);
+  }, [pickWorkspace, switchWorkspace, refreshTabMetas, showToast]);
 
   const refreshProjectsAndTabs = useCallback(async () => {
     setProjectRevision((value) => value + 1);
@@ -2517,12 +2544,12 @@ export default function App() {
   }, [refreshProjectsAndTabs, showToast, t]);
 
   const startActiveTopicRename = useCallback(() => {
-    if (!activeTab?.topicId) return;
+    if (!activeTab?.topicId || activeTab.draft) return;
     topicRenameSkipCommitRef.current = false;
     topicRenameCommitHandledRef.current = false;
     setRenamingTopicId(activeTab.topicId);
     setTopicTitleDraft(activeTab.topicTitle || "");
-  }, [activeTab?.topicId, activeTab?.topicTitle]);
+  }, [activeTab?.topicId, activeTab?.topicTitle, activeTab?.draft]);
 
   const cancelActiveTopicRename = useCallback(() => {
     topicRenameSkipCommitRef.current = true;
@@ -2912,7 +2939,7 @@ export default function App() {
                   <button
                     className="topicbar__icon-btn"
                     type="button"
-                    disabled={!activeTab?.topicId || topicbarEditing}
+                    disabled={!activeTab?.topicId || activeTab.draft || topicbarEditing}
                     onClick={startActiveTopicRename}
                     aria-label={t("topicBar.renameSession")}
                   >
@@ -3023,9 +3050,17 @@ export default function App() {
           </header>
           )}
 
-          {state.meta?.startupErr && (
+          {modelUnavailable ? (
+            <div className="banner banner--model" role="status">
+              <span>{t("topbar.modelUnavailable", { model: state.meta?.label || displayedModelLabel })}</span>
+              <button type="button" onClick={() => setSettingsTarget("models")}>
+                <SettingsIcon size={14} aria-hidden="true" />
+                {t("palette.cmd.models")}
+              </button>
+            </div>
+          ) : state.meta?.startupErr ? (
             <div className="banner banner--error">{t("topbar.startupError", { msg: state.meta.startupErr })}</div>
-          )}
+          ) : null}
 
           <main className={`main${showTodos ? " main--has-todos" : ""}`}>
             {(state.loading && !state.meta) || (state.meta?.ready === false && !state.meta?.startupErr) ? (
@@ -3039,12 +3074,12 @@ export default function App() {
                 live={state.live}
                 running={state.running}
                 footerHeight={footerHeight}
-                onPrompt={send}
-                onEditUserMessage={replaceComposerText}
-                onRewind={handleMessageAction}
+                onPrompt={modelUnavailable ? undefined : send}
+                onEditUserMessage={modelUnavailable ? undefined : replaceComposerText}
+                onRewind={modelUnavailable ? undefined : handleMessageAction}
                 checkpoints={state.checkpoints}
                 actionPending={state.messageAction != null}
-                rewindDisabled={state.running || state.messageAction != null || state.approval != null || state.ask != null || clearContextPending}
+                rewindDisabled={modelUnavailable || state.running || state.messageAction != null || state.approval != null || state.ask != null || clearContextPending}
                 processDisplayMode={processDisplayMode}
                 activityIndicatorEnabled={activityIndicatorEnabled}
                 paused={Boolean(state.meta?.paused)}
@@ -3153,7 +3188,7 @@ export default function App() {
               promptMode={promptMode}
 			  promptModes={automationConversation ? [] : productCapabilities.promptModes}
 			  promptModeLocked={false}
-              promptModeSwitching={promptModeSwitching}
+              promptModeSwitching={promptModeSwitching || Boolean(pendingPromptMode)}
               runtimeSwitch={state.runtimeSwitch}
               cancelRequested={state.cancelRequested}
               cancelSlow={state.cancelSlow}
@@ -3191,7 +3226,8 @@ export default function App() {
               }}
               insertRequest={composerInsertRequest}
               pasteRequest={composerPasteRequest}
-              disabled={state.newSessionPending || state.effortPending || Boolean(activeTabId && pendingEffortsByTab[activeTabId]) || state.meta?.ready === false || state.meta?.readOnly === true || state.messageAction != null || state.approval != null || (state.ask != null && !state.ask.async) || clearContextPending}
+              modelUnavailable={modelUnavailable}
+              disabled={modelUnavailable || state.newSessionPending || state.effortPending || Boolean(activeTabId && pendingEffortsByTab[activeTabId]) || state.meta?.ready === false || state.meta?.readOnly === true || state.messageAction != null || state.approval != null || (state.ask != null && !state.ask.async) || clearContextPending}
               decisionPending={state.messageAction != null || state.approval != null || (state.ask != null && !state.ask.async) || clearContextPending}
               ready={state.meta?.ready === true}
               turnStartAt={state.turnStartAt}
@@ -3244,6 +3280,8 @@ export default function App() {
           key={browserOwnerTabId}
           ownerTabId={browserOwnerTabId}
           mode={rightDockMode}
+          tabs={dockTabs}
+          onTabsChange={tabs => updateDock(current => ({ ...current, tabs }))}
           visible={workspacePanelRenderable}
           browserAvailable={browserAvailable}
           maximized={workspacePanelMaximized}
@@ -3358,6 +3396,11 @@ export default function App() {
         open={newSessionChooserOpen}
         onClose={() => setNewSessionChooserOpen(false)}
         onChoose={handleNewSessionChoice}
+        onResumeDraft={async (id) => {
+          setNewSessionChooserOpen(false);
+          await switchTab(id);
+          await refreshTabMetas();
+        }}
         onPickProjectFolder={async () => {
           const picked = await switchFolder();
           if (picked) {

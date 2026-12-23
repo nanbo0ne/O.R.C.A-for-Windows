@@ -14,8 +14,31 @@ async function geometry(page) {
   })));
 }
 
+async function checkClassicChrome(page, report) {
+  // Opening the browser removes the globe, so test the initial hit targets first.
+  await page.locator('.app-chrome__browser-toggle').waitFor();
+  const chrome = await page.evaluate(() => {
+    const targets = ['command', 'browser-toggle', 'panel-toggle--right'].map(name => {
+      const button = document.querySelector('.app-chrome__' + name);
+      const r = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { name, left: r.left, right: r.right, reachable: button.contains(hit) };
+    });
+    const controls = document.querySelector('.app-chrome__window-controls');
+    const limit = controls?.getBoundingClientRect().left ?? innerWidth;
+    const clipped = [...document.querySelectorAll('.app-chrome__action span, .app-chrome__command .tabbar__command-text')]
+      .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth).map(el => el.textContent);
+    return { width: innerWidth, language: document.documentElement.lang, targets, limit, clipped };
+  });
+  (report.classicChrome ??= []).push(chrome);
+  qa.check(report, chrome.targets.every((target, i, all) =>
+    target.reachable && target.left >= (all[i - 1]?.right ?? 0) && target.right <= chrome.limit),
+    'Classic search, browser and workspace buttons have separate, clickable bounds before opening the browser', chrome);
+  qa.check(report, !chrome.clipped.length, 'The browser button leaves visible Classic labels readable', chrome);
+}
+
 async function betaPage(browser, report, options, behavior = {}) {
-  return qa.appPage({ newContext: async config => {
+  const result = await qa.appPage({ newContext: async config => {
     const context = await browser.newContext(config);
     await context.addInitScript(behavior => {
       let binding;
@@ -112,6 +135,8 @@ async function betaPage(browser, report, options, behavior = {}) {
     }, behavior);
     return context;
   } }, report, options);
+  if (options.style === 'classic' && options.browserAvailable) await checkClassicChrome(result.page, report);
+  return result;
 }
 
 const labels = language => language === 'zh'
@@ -261,6 +286,14 @@ async function main() {
       for (const style of ['modern', 'classic']) {
         const { page, context } = await betaPage(browser, report, { url, style, width: 1024, browserAvailable: true }, { disabled: true });
         qa.check(report, await page.locator('[data-beta-entry]').count() === 0, 'Release channel hides new entry entirely', { style });
+        if (style === 'classic') {
+          // The account capsule also takes space when action labels and full search reappear.
+          for (const width of [821, 961]) {
+            await page.setViewportSize({ width, height: 900 });
+            await qa.settle(page);
+            await checkClassicChrome(page, report);
+          }
+        }
         await context.close();
       }
       const options = { url, style: 'modern', language: 'en', width: 1024, browserAvailable: true };

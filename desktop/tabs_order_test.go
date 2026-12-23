@@ -121,15 +121,18 @@ func TestNewUniqueTabIDLockedUsesFreshRandomID(t *testing.T) {
 	}
 }
 
-func TestEnsureBlankTabStoresCreatedAtForSorting(t *testing.T) {
-	isolateDesktopUserDirs(t)
-	app := NewApp()
-
-	before := time.Now().Add(-time.Second).UnixMilli()
+func TestEnsureBlankTabStartsSortingAtSubmission(t *testing.T) {
+	app, _ := mainConversationFixture(t)
 	tab, err := app.EnsureBlankTab("global", "")
 	if err != nil {
 		t.Fatalf("EnsureBlankTab: %v", err)
 	}
+	if created := loadTopicCreatedAt("", tab.TopicID); created != 0 {
+		t.Fatalf("draft acquired a creation timestamp: %d", created)
+	}
+	before := time.Now().Add(-time.Second).UnixMilli()
+	active := mainConversationTab(t, app, tab.ID)
+	app.publishConversationDraft(active, active.Ctrl)
 	createdAt := loadTopicCreatedAt("", tab.TopicID)
 	if createdAt < before {
 		t.Fatalf("createdAt = %d, want >= %d", createdAt, before)

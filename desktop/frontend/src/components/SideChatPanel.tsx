@@ -3,6 +3,62 @@ import { Eraser, Send, Square } from "lucide-react";
 import { app } from "../lib/bridge";
 import { useT } from "../lib/i18n";
 import type { SideChatMessage } from "../lib/types";
+import { Markdown } from "./Markdown";
+
+export function SideChatMessages({ messages, busy }: { messages: readonly SideChatMessage[]; busy: boolean }) {
+  const t = useT();
+  const listRef = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+
+  useEffect(() => {
+    if (busy) follow.current = true;
+  }, [busy]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (list && follow.current) list.scrollTop = list.scrollHeight;
+  }, [messages, busy]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list?.firstElementChild || typeof ResizeObserver === "undefined") return;
+    // Deferred Markdown, highlighted code and a reopened dock can all change height.
+    const observer = new ResizeObserver(() => {
+      if (follow.current) list.scrollTop = list.scrollHeight;
+    });
+    observer.observe(list);
+    observer.observe(list.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div
+      className="side-chat__messages"
+      ref={listRef}
+      role="log"
+      aria-label={t("sideChat.title")}
+      onScroll={({ currentTarget: list }) => {
+        if (list.clientHeight) follow.current = list.scrollHeight - list.scrollTop - list.clientHeight < 32;
+      }}
+    >
+      <div>
+        {!messages.length && !busy && <div className="side-chat__empty">{t("sideChat.empty")}</div>}
+        {messages.map((message) => (
+          <div className={`side-chat__msg side-chat__msg--${message.role}`} key={message.id}>
+            <div className="side-chat__bubble">
+              {message.role === "assistant" ? <Markdown text={message.content} /> : message.content}
+            </div>
+          </div>
+        ))}
+        {busy && (
+          <div className="side-chat__msg side-chat__msg--assistant">
+            <div className="side-chat__bubble side-chat__bubble--loading">{t("sideChat.loading")}</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function SideChatPanel({ tabId }: { tabId?: string }) {
   const t = useT();
@@ -10,7 +66,6 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const listRef = useRef<HTMLDivElement>(null);
   const safeMessages = Array.isArray(messages) ? messages : [];
 
   const load = useCallback(async () => {
@@ -18,7 +73,6 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
       setMessages([]);
       return;
     }
-    setErr("");
     try {
       const next = await app.ListSideChat(tabId);
       setMessages(Array.isArray(next) ? next : []);
@@ -29,13 +83,9 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
   }, [tabId]);
 
   useEffect(() => {
+    setErr("");
     void load();
   }, [load]);
-
-  useEffect(() => {
-    const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [safeMessages.length, busy]);
 
   const send = async () => {
     const text = input.trim();
@@ -47,26 +97,32 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
     setMessages((current) => [...current, optimistic]);
     try {
       await app.SendSideChat(tabId, text);
-      await load();
     } catch (e) {
       setErr(String((e as Error)?.message ?? e));
-      await load();
     } finally {
+      await load();
       setBusy(false);
     }
   };
 
   const stop = async () => {
     if (!tabId) return;
-    await app.CancelSideChat(tabId).catch(() => {});
-    setBusy(false);
-    await load();
+    try {
+      await app.CancelSideChat(tabId);
+    } catch (e) {
+      setErr(String((e as Error)?.message ?? e));
+    }
   };
 
   const clear = async () => {
     if (!tabId || busy) return;
-    await app.ClearSideChat(tabId);
-    setMessages([]);
+    try {
+      await app.ClearSideChat(tabId);
+      setMessages([]);
+      setErr("");
+    } catch (e) {
+      setErr(String((e as Error)?.message ?? e));
+    }
   };
 
   return (
@@ -76,27 +132,12 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
           <h2>{t("sideChat.title")}</h2>
           <p>{t("sideChat.summary")}</p>
         </div>
-        <button type="button" className="side-chat__icon" disabled={!tabId || busy || safeMessages.length === 0} onClick={() => void clear()} aria-label={t("sideChat.clear")}>
+        <button type="button" className="side-chat__icon" disabled={!tabId || busy || safeMessages.length === 0} onClick={() => void clear()} aria-label={t("sideChat.clear")} title={t("sideChat.clear")}>
           <Eraser size={14} />
         </button>
       </header>
-      {err && <div className="side-chat__error">{err}</div>}
-      <div className="side-chat__messages" ref={listRef}>
-        {safeMessages.length === 0 ? (
-          <div className="side-chat__empty">{t("sideChat.empty")}</div>
-        ) : (
-          safeMessages.map((message) => (
-            <div className={`side-chat__msg side-chat__msg--${message.role}`} key={message.id}>
-              <div className="side-chat__bubble">{message.content}</div>
-            </div>
-          ))
-        )}
-        {busy && (
-          <div className="side-chat__msg side-chat__msg--assistant">
-            <div className="side-chat__bubble side-chat__bubble--loading">{t("sideChat.loading")}</div>
-          </div>
-        )}
-      </div>
+      {err && <div className="side-chat__error" role="alert">{err}</div>}
+      <SideChatMessages key={tabId} messages={safeMessages} busy={busy} />
       <form
         className="side-chat__composer"
         onSubmit={(event) => {
@@ -107,21 +148,22 @@ export function SideChatPanel({ tabId }: { tabId?: string }) {
         <textarea
           value={input}
           disabled={!tabId}
+          aria-label={t("sideChat.placeholder")}
           placeholder={t("sideChat.placeholder")}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.preventDefault();
               void send();
             }
           }}
         />
         {busy ? (
-          <button type="button" className="side-chat__send" onClick={() => void stop()} aria-label={t("sideChat.stop")}>
+          <button type="button" className="side-chat__send" onClick={() => void stop()} aria-label={t("sideChat.stop")} title={t("sideChat.stop")}>
             <Square size={14} />
           </button>
         ) : (
-          <button type="submit" className="side-chat__send" disabled={!input.trim() || !tabId} aria-label={t("sideChat.send")}>
+          <button type="submit" className="side-chat__send" disabled={!input.trim() || !tabId} aria-label={t("sideChat.send")} title={t("sideChat.send")}>
             <Send size={14} />
           </button>
         )}

@@ -68,6 +68,8 @@ type Config struct {
 	env               map[string]string
 	loadErr           error
 	providersFromFile bool
+	// Original account model IDs before the desktop overlays authorization.
+	accountModelOwners map[string]string
 }
 
 // Env looks up an environment value with host-process variables taking
@@ -1581,6 +1583,12 @@ func mergeTOMLProviders(paths []string, fallback []ProviderEntry) ([]ProviderEnt
 			seeded = true
 		}
 		for _, p := range f.Providers {
+			// Account catalogs are committed by desktop sign-in, not by the
+			// project. A stale project copy can neither hide the current slot
+			// nor bring back a signed-out account. Custom overrides still win.
+			if p.IsWhaleStackAccount() && path != userConfigPath() && path != legacyUserConfigPath() {
+				continue
+			}
 			if i, ok := index[p.Name]; ok {
 				merged[i] = p
 				continue
@@ -2509,8 +2517,11 @@ func (c *Config) ResolveModel(ref string) (*ProviderEntry, bool) {
 		return nil, false
 	}
 	allowed := func(e *ProviderEntry) bool {
-		if e == nil || len(access) == 0 {
-			return e != nil
+		if e == nil || !e.validModelSource() {
+			return false
+		}
+		if len(access) == 0 {
+			return true
 		}
 		name := strings.TrimSpace(e.Name)
 		canonical := canonicalDesktopOfficialProviderName(name)
@@ -2546,21 +2557,38 @@ func (c *Config) ResolveModel(ref string) (*ProviderEntry, bool) {
 		applyResolvedModelPricing(&cp)
 		return &cp, true
 	}
-	// "provider/model"
+	// A qualified ref is a source identity, even if a different gateway
+	// advertises the entire string as one of its own (namespaced) model IDs.
 	if prov, model, ok := strings.Cut(ref, "/"); ok {
-		if e, found := c.Provider(prov); found {
-			// Existing signed-in tabs keep the same channel after its published
-			// main slot acquires a stable call ID. Never rewrite custom providers.
-			if prov == "鲸栈" && e.APIKeyEnv == "WHALESTACK_API_KEY" && model == "Chimera_v1" && !e.HasModel(model) && e.HasModel("lens-main") {
-				return resolved(e, "lens-main")
-			}
-			if entry, ok := resolved(e, model); ok {
-				return entry, true
+		e, found := c.Provider(prov)
+		if !found || prov == "" || model == "" {
+			return nil, false
+		}
+		// An exact published ID always wins over a historical slot alias.
+		if e.IsWhaleStackAccount() && model == "Chimera_v1" && !e.HasModel(model) {
+			model = "lens-main"
+		}
+		return resolved(e, model)
+	}
+	// A temporarily hidden account is not permission to change providers.
+	if owner, claimed := c.accountModelOwners[ref]; claimed {
+		p, exists := c.Provider(owner)
+		if owner == "" || !exists || !allowed(p) || !p.HasModel(ref) {
+			return nil, false
+		}
+		for i := range c.Providers {
+			other := &c.Providers[i]
+			if other.Name != owner && (other.Name == ref || other.HasModel(ref)) {
+				return nil, false
 			}
 		}
+		return resolved(p, ref)
 	}
 	// a provider name -> its default model
-	if e, found := c.Provider(ref); found && allowed(e) {
+	if e, found := c.Provider(ref); found {
+		if !allowed(e) {
+			return nil, false
+		}
 		cp := *e
 		cp.Model = e.DefaultModel()
 		if IsDeepSeekV41OfficialProvider(e) {
@@ -2643,19 +2671,14 @@ func (c *Config) ResolveVisionModelRef() string {
 	return fallback
 }
 
-// ResolveModelWithFallback resolves a model reference to the canonical
-// "provider/model" form used by the desktop runtime. An unqualified stale or
-// empty reference may use the configured default, but a qualified reference is
-// an identity assertion and is never retried as a bare model on another
-// provider.
+// ResolveModelWithFallback is used for persisted selections. Only an empty
+// selection permits choosing a default; a missing source needs a user choice.
 func (c *Config) ResolveModelWithFallback(ref string) (resolvedRef string, fallback bool, ok bool) {
-	if strings.TrimSpace(ref) != "" {
-		if e, found := c.ResolveModel(ref); found {
+	if ref = strings.TrimSpace(ref); ref != "" {
+		if e, found := c.ResolveExactModel(ref); found {
 			return e.Name + "/" + e.Model, false, true
 		}
-		if _, _, hasModel := strings.Cut(ref, "/"); hasModel {
-			return "", false, false
-		}
+		return "", false, false
 	}
 	access := desktopProviderAccessMap(c.Desktop.ProviderAccess)
 	if len(access) > 0 {
@@ -2702,7 +2725,7 @@ func (e *ProviderEntry) APIKey() string {
 	if e.hasAPIKeyOverride {
 		return e.apiKeyOverride
 	}
-	if e.APIKeyEnv == "" {
+	if e.APIKeyEnv == "" || !e.validModelSource() {
 		return ""
 	}
 	value, _ := lookupScopedEnv(e.env, e.APIKeyEnv)
@@ -2712,6 +2735,9 @@ func (e *ProviderEntry) APIKey() string {
 // Configured reports whether the provider's api_key_env is set - the same check
 // Validate enforces, so pickers can filter on it.
 func (e *ProviderEntry) Configured() bool {
+	if !e.validModelSource() {
+		return false
+	}
 	// The desktop account adapter authorizes each request with a scoped runtime
 	// credential. A catalog entry is not an API key and grants no server access.
 	if e.Kind == "orca-account" {

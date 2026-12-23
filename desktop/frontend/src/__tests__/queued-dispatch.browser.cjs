@@ -168,6 +168,40 @@ async function deletion(page, report, phase) {
     'No withdrawn send; remaining FIFO head admitted exactly once', {phase,after});
 }
 
+async function firstDraftDuringModeSwitch(page, report) {
+  const line = 'Keep this unsent draft';
+  const input = page.locator('.composer__input');
+  const button = page.locator('.composer__btn--send');
+  await input.fill(line);
+  await page.evaluate(() => { window.__queueQA.hold = 'mode:coding'; });
+  await page.locator('.composer-enhanced__button').click();
+  await page.locator('.composer-prompt-mode-menu__item[aria-selected="false"]').click();
+  await page.waitForFunction(() => !!window.__queueQA.release);
+  await input.press('Enter');
+  await qa.settle(page);
+  const pending = await snapshot(page);
+  qa.check(report, await button.isDisabled() && await input.isEditable() && pending.draft === line &&
+    !pending.queue.length && sent(pending), 'Pending mode change keeps the editable first message out of the volatile queue', {pending});
+  const select = async title => {
+    await page.locator('.project-tree__topic-main').filter({hasText:title}).first().click();
+    await page.locator('.project-tree__topic--active .project-tree__topic-label').filter({hasText:title}).first().waitFor();
+    await qa.settle(page);
+  };
+  await select('Other QA');
+  const stored = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('orca.composer-draft.v1:' + window.__queueQA.origin))?.text);
+  qa.check(report, stored === line && !await input.inputValue(), 'Only the original tab owns the persisted draft');
+  await page.evaluate(() => window.__queueQA.release());
+  await select('Queue QA');
+  const restored = await snapshot(page);
+  qa.check(report, sent(restored) && restored.draft === line && !restored.queue.length && await button.isEnabled(),
+    'Completing the switch does not send the draft until the user confirms', {restored});
+  await button.click();
+  await qa.settle(page);
+  const after = await snapshot(page);
+  qa.check(report, sent(after, line) && !after.draft, 'After switching, the first message is accepted exactly once', {after});
+}
+
 async function modeFailure(page, report) {
   const change = async () => {
     await page.locator('.composer-enhanced__button').click();
@@ -299,13 +333,14 @@ async function main() {
     },
   };
   try {
-    for (const phase of ['mode','guide','model','last-pref','submit','switch','rejected','retry','running','draining','idle','rotating','rotation-error','in-place']) {
+    for (const phase of ['first-draft','mode','guide','model','last-pref','submit','switch','rejected','retry','running','draining','idle','rotating','rotation-error','in-place']) {
       const language = phase === 'draining' ? 'en' : 'zh';
-      const style = phase === 'mode' ? 'classic' : 'modern';
+      const style = phase === 'mode' || phase === 'first-draft' ? 'classic' : 'modern';
       const {page,context} = await qa.appPage(isolated, report, {url, language, style, width:1540, beforeMount:setup});
       try {
         page.setDefaultTimeout(4500);
         if (['model','last-pref','submit','switch','rejected','retry'].includes(phase)) await deletion(page, report, phase);
+        else if (phase === 'first-draft') await firstDraftDuringModeSwitch(page, report);
         else if (phase === 'mode') await modeFailure(page, report);
         else if (phase === 'guide') await guide(page, report);
         else await newSession(page, report, phase);

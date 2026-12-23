@@ -35,6 +35,13 @@ func loadDotEnvForRoot(root string) map[string]string {
 		dotEnvPath = filepath.Join(root, ".env")
 	}
 	loadDotEnvFile(dotEnvPath, values)
+	// This credential belongs to the signed-in desktop account, never to a
+	// project. A project override would select a different owner's model list.
+	for key := range values {
+		if strings.EqualFold(key, WhaleStackKeyEnv) {
+			delete(values, key)
+		}
+	}
 	if p := UserCredentialsPath(); p != "" {
 		loadDotEnvFile(p, values)
 	}

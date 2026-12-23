@@ -157,6 +157,8 @@ export interface TabMeta {
   workspaceName: string;
   topicId: string;
   topicTitle: string;
+  draft?: boolean;
+  draftHasPages?: boolean;
   filePath?: string;
   projectColor?: string;
   label: string;
@@ -442,6 +444,7 @@ export interface Meta {
   label: string;
   ready: boolean;
   startupErr?: string;
+  modelUnavailable?: boolean;
   eventChannel: string;
   cwd: string;
   autoApproveTools?: boolean;

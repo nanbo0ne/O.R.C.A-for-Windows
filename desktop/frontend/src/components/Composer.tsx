@@ -9,7 +9,10 @@ import { app, onFilesDropped } from "../lib/bridge";
 import { SPINNER_WORDS, useI18n } from "../lib/i18n";
 import { clearLayoutSize } from "../lib/layoutPreferences";
 import { composerDraftState } from "../lib/composerRunningAction";
-import { clearComposerDraft, ComposerDraftFlushError, loadComposerDraft, persistComposerDraft, registerComposerDraftFlusher } from "../lib/composerDraftPersistence";
+import {
+  beginComposerSubmission, clearComposerDraft, ComposerDraftFlushError, loadComposerDraft,
+  observeRestoredSubmission, persistComposerDraft, registerComposerDraftFlusher,
+} from "../lib/composerDraftPersistence";
 import { useToast } from "../lib/toast";
 import { type CollaborationMode, type CommandInfo, type ComposerInsertRequest, type DirEntry, type EffortInfo, type HistoryMessage, type Mode, type PromptMode, type RuntimeSwitchProgress, type SessionMeta, type SessionReference, type SlashArgItem, type SlashArgsResult, type ToolApprovalMode } from "../lib/types";
 import {
@@ -62,6 +65,7 @@ export type ComposerDraftSnapshot = {
 export function sameComposerDraft(a: ComposerDraftSnapshot, b: ComposerDraftSnapshot): boolean {
   return a.tabId === b.tabId
     && a.text === b.text
+    && a.pendingPaste === b.pendingPaste
     && a.attachments === b.attachments
     && a.workspaceRefs === b.workspaceRefs
     && a.sessionRefs === b.sessionRefs;
@@ -88,14 +92,18 @@ export async function submitComposerDraft(
   send: () => void | Promise<void>,
   clearDraft: () => void,
   reportError: (error: unknown) => void,
+  submission?: ReturnType<typeof beginComposerSubmission>,
 ): Promise<boolean> {
   try {
     await send();
+    if (submission && !await submission.accepted()) return false;
     clearDraft();
     return true;
   } catch (error) {
     reportError(error);
     return false;
+  } finally {
+    submission?.release();
   }
 }
 
@@ -382,6 +390,7 @@ export function Composer({
   insertRequest,
   pasteRequest = 0,
   disabled,
+  modelUnavailable,
   decisionPending = false,
   ready,
   turnStartAt,
@@ -432,6 +441,7 @@ export function Composer({
   insertRequest?: ComposerInsertRequest | null;
   pasteRequest?: number;
   disabled?: boolean;
+  modelUnavailable?: boolean;
   decisionPending?: boolean;
   // ready/cwd/running re-trigger the command fetch: Commands() returns only
   // built-ins until boot.Build finishes (the controller, hence skills/custom/MCP,
@@ -871,6 +881,17 @@ export function Composer({
     attachmentDedupKeysRef.current = {};
   };
 
+  // A switch away and back remounts the same draft before the original send settles.
+  useLayoutEffect(() => observeRestoredSubmission(tabId, () => {
+    const current = draftSnapshotRef.current;
+    if (current.pendingPaste || current.attachments.some(hasUnsettledDraftAttachment)) return false;
+    setText("");
+    clearAttachments();
+    setWorkspaceRefs([]);
+    setSessionRefs([]);
+    return true;
+  }), [tabId]);
+
   const removeAttachment = (path: string) => {
     setAttachments((prev) => {
       const target = prev.find((x) => x.id === path || x.path === path);
@@ -964,7 +985,7 @@ export function Composer({
   const goalModeOn = collaborationMode === "goal";
 
   const submit = async (guide = false) => {
-    if (disabled || submittingRef.current) return;
+    if (disabled || submittingRef.current || (!running && promptModeSwitching)) return;
     const trimmedText = text.trim();
     if (pendingPaste > 0) return;
     const readyAttachments = attachments.filter((attachment) => attachment.status === "ready" && attachment.path);
@@ -1021,6 +1042,7 @@ export function Composer({
           setComposerPrompt(`${t("msg.sendFailed")}${detail ? `: ${detail}` : ""}`);
           requestAnimationFrame(() => taRef.current?.focus());
         },
+        !running && tabId ? beginComposerSubmission(submittedDraft, displayText) : undefined,
       );
     } catch (error) {
       // Preparation can reject before submitComposerDraft handles the send.
@@ -2287,7 +2309,7 @@ export function Composer({
               lastCompositionEndAt.current = Date.now();
             }}
             style={textareaStyle}
-            placeholder={disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder")}
+            placeholder={modelUnavailable ? t("composer.chooseModel") : disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder")}
             rows={1}
             disabled={disabled}
           />
@@ -2499,13 +2521,13 @@ export function Composer({
             </div>
           ) : (
             <>
-              <Tooltip label={t("composer.send")}>
+              <Tooltip label={t(promptModeSwitching ? "runtimeSwitch.switching" : "composer.send")}>
                 <button
                   className="composer__btn composer__btn--send"
                   type="button"
                   aria-label={t("composer.send")}
                   onClick={() => void submit()}
-                  disabled={submitting || pendingPaste > 0 || (!hasSendableContent && !(goalModeOn && !activeGoal)) || disabled}
+                  disabled={submitting || promptModeSwitching || pendingPaste > 0 || (!hasSendableContent && !(goalModeOn && !activeGoal)) || disabled}
                 >
                   <ArrowUp size={16} />
                 </button>

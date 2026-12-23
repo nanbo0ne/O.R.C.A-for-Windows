@@ -90,6 +90,12 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 			if err := qaPrepareModels(cfg, model); err != nil {
 				return nil, err
 			}
+		} else {
+			runtime, _ := a.desktopModelCatalog(cfg)
+			if _, ok := runtime.ResolveExactModel(model); !ok {
+				return nil, boot.ErrUnknownModel
+			}
+			*cfg = *runtime
 		}
 		built.fullAccess = cfg.Desktop.AutomationFullAccess
 		built.library = cfg.ToolLibrary
@@ -129,6 +135,7 @@ func (b tabControllerBuild) installLocked(tab *WorkspaceTab) {
 	ctrl.SetStepThinking(tab.stepThinking)
 	ctrl.SetGoal(tab.goal)
 	tab.Ctrl = ctrl
+	tab.modelUnavailable = false
 	tab.toolLibraryRevision = b.revision
 	library := b.library
 	tab.appliedToolLibrary = &library

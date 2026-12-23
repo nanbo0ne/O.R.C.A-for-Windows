@@ -183,16 +183,16 @@ export function AccountCapsule() {
             <>
               <div className="account-popover__head">
                 <span className="account-popover__avatar"><UserRound size={16} /></span>
-                <div>
-                  <div className="account-popover__name">{status.name || status.email}</div>
-                  {status.name && status.email && <div className="account-popover__email">{status.email}</div>}
+                <div className="account-popover__identity">
+                  <div className="account-popover__name" title={label}>{label}</div>
+                  {status.name && status.email && <div className="account-popover__email" title={status.email}>{status.email}</div>}
                 </div>
               </div>
               {status.models && status.models.length > 0 && (
                 <div className="account-popover__models">
                   <div className="account-popover__caption">{t("account.models")}</div>
                   <div className="account-popover__chips">
-                    {status.models.slice(0, 8).map((model) => <span key={model} className="account-popover__chip">{model}</span>)}
+                    {status.models.slice(0, 8).map((model) => <span key={model} className="account-popover__chip" title={model}>{model}</span>)}
                   </div>
                 </div>
               )}

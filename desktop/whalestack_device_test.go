@@ -186,7 +186,7 @@ func TestWhaleDeviceLateCatalogCannotPersist(t *testing.T) {
 			})}
 			done := make(chan error, 1)
 			go func() {
-				_, err := a.completeWhaleStackSignIn(old, client, whaleStackLogin{BaseURL: "https://relay.invalid/v1", APIKey: "synthetic"})
+				_, err := a.completeWhaleStackSignIn(old, client, whaleStackLogin{BaseURL: whaleTestBase, APIKey: "synthetic"})
 				done <- err
 			}()
 			<-entered

@@ -30,8 +30,8 @@ import (
 
 const (
 	whaleStackOrigin   = "https://login.aichat.diy"
-	whaleStackKeyEnv   = "WHALESTACK_API_KEY"
-	whaleStackProvider = "鲸栈"
+	whaleStackKeyEnv   = config.WhaleStackKeyEnv
+	whaleStackProvider = config.WhaleStackProvider
 )
 
 type whaleStackLogin struct {
@@ -97,7 +97,7 @@ func (a *App) WhaleStackSignIn(email, password string) (ProviderView, error) {
 // completeWhaleStackSignIn turns a verified account into the relay provider.
 // Both sign-in routes end here so they cannot drift apart.
 func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http.Client, session whaleStackLogin) (ProviderView, error) {
-	if session.BaseURL == "" || session.APIKey == "" {
+	if !config.TrustedWhaleRelay(session.BaseURL) || session.APIKey == "" {
 		return ProviderView{}, errors.New("登录响应不完整，请稍后再试")
 	}
 
@@ -108,7 +108,7 @@ func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http
 		}
 		return ProviderView{}, err
 	}
-	models := catalog.ids()
+	models := chatProviderModels(catalog.ids())
 	if len(models) == 0 {
 		return ProviderView{}, errors.New("账号下暂无可用模型，请联系管理员")
 	}
@@ -172,11 +172,19 @@ func (a *App) persistWhaleSignIn(attempt *whaleSignInAttempt, session whaleStack
 	if err != nil {
 		return err
 	}
-	previous, ok := cfg.ResolveModel(cfg.DefaultModel)
+	previous, ok := cfg.ResolveExactModel(cfg.DefaultModel)
 	preserveDefault := ok && whaleSelectableProvider(previous)
 	var previousKey string
-	if entry, exists := cfg.Provider(whaleStackProvider); exists {
-		previousKey = entry.APIKey()
+	for i := range cfg.Providers {
+		entry := &cfg.Providers[i]
+		if entry.Name == whaleStackProvider {
+			if !entry.IsWhaleStackAccount() && !whaleSignedOutSlot(entry) {
+				return errors.New("鲸栈名称已被自定义供应商占用，请先更名")
+			}
+			previousKey = entry.APIKey()
+		} else if strings.EqualFold(entry.APIKeyEnv, whaleStackKeyEnv) {
+			return errors.New("鲸栈凭据名已被自定义供应商使用，请先更换其凭据名")
+		}
 	}
 	// An unrestricted provider list must not become whale-only on sign-in.
 	if len(cfg.Desktop.ProviderAccess) == 0 {
@@ -189,7 +197,9 @@ func (a *App) persistWhaleSignIn(attempt *whaleSignInAttempt, session whaleStack
 	if err := applyProviderView(cfg, view); err != nil {
 		return err
 	}
-	if !preserveDefault {
+	if preserveDefault {
+		cfg.DefaultModel = previous.Name + "/" + previous.Model
+	} else {
 		cfg.DefaultModel = whaleStackProvider + "/" + view.Default
 	}
 	if err := upsertDotEnv(whaleStackKeyEnv, session.APIKey); err != nil {
@@ -326,7 +336,7 @@ func (a *App) WhaleStackRefreshModels() (ProviderView, error) {
 	a.whaleSignIn.mu.Lock()
 	cfg := config.LoadForEdit(config.UserConfigPath())
 	entry, ok := cfg.Provider(whaleStackProvider)
-	if !ok || entry.APIKey() == "" || entry.BaseURL == "" {
+	if !ok || !entry.IsWhaleStackAccount() || entry.APIKey() == "" {
 		a.whaleSignIn.mu.Unlock()
 		return ProviderView{}, errors.New("尚未登录鲸栈账号")
 	}
@@ -385,9 +395,22 @@ func (a *App) commitWhaleCatalogRefresh(revision uint64, url, key string, catalo
 		return ProviderView{}, err
 	}
 	owner, ok := current.Provider(whaleStackProvider)
-	if !ok || owner.BaseURL != url || owner.APIKey() != key {
+	if !ok || !owner.IsWhaleStackAccount() || owner.BaseURL != url || owner.APIKey() != key {
 		return ProviderView{}, errors.New("登录账户已变化，请重新刷新")
 	}
+	if applyWhaleCatalog(owner, catalog) {
+		if err := current.SaveTo(path); err != nil {
+			return ProviderView{}, err
+		}
+	}
+	publishWhaleCatalog(url, key, catalog)
+	a.emitWhaleStackModels(owner.ChatModelList())
+	v := providerViewFromEntry(*owner, false, true)
+	v.KeySet = true
+	return v, nil
+}
+
+func applyWhaleCatalog(owner *config.ProviderEntry, catalog whaleCatalog) bool {
 	models := chatProviderModels(catalog.ids())
 	contexts := make(map[string]int)
 	for _, model := range catalog {
@@ -395,28 +418,21 @@ func (a *App) commitWhaleCatalogRefresh(revision uint64, url, key string, catalo
 			contexts[model.ID] = model.Context
 		}
 	}
-	if !sameModelSet(owner.ModelList(), models) || !maps.Equal(owner.ModelContextWindows, contexts) {
-		if !sameModelSet(owner.ModelList(), models) {
-			prevDefault := owner.DefaultModel()
-			owner.Model, owner.Default, owner.Models = "", "", nil
-			if len(models) > 0 {
-				owner.Model = models[0]
-			}
-			if len(models) > 1 {
-				owner.Models = models
-				owner.Default = providerDefaultForModels(prevDefault, models)
-			}
+	changed := !sameModelSet(owner.ModelList(), models)
+	if changed {
+		prevDefault := owner.DefaultModel()
+		owner.Model, owner.Default, owner.Models = "", "", nil
+		if len(models) > 0 {
+			owner.Model = models[0]
 		}
-		owner.ModelContextWindows = contexts
-		if err := current.SaveTo(path); err != nil {
-			return ProviderView{}, err
+		if len(models) > 1 {
+			owner.Models = models
+			owner.Default = providerDefaultForModels(prevDefault, models)
 		}
 	}
-	publishWhaleCatalog(url, key, catalog)
-	a.emitWhaleStackModels(models)
-	v := providerViewFromEntry(*owner, false, true)
-	v.KeySet = true
-	return v, nil
+	changed = changed || !maps.Equal(owner.ModelContextWindows, contexts)
+	owner.ModelContextWindows = contexts
+	return changed
 }
 
 // sameModelSet compares two model lists as sets: the relay is free to reorder
@@ -445,13 +461,21 @@ func (a *App) emitWhaleStackModels(models []string) {
 	wruntime.EventsEmit(a.ctx, "orca:whalestack-models", models)
 }
 
-// whaleStackRefreshOnStartup keeps the signed-in account's model list current
-// without delaying the webview: the launch path must not wait on the network.
-func (a *App) whaleStackRefreshOnStartup() {
+// Register the pending catalog before restoring tabs. Only a missing account
+// selection needs to wait for the fetch; other tabs can start immediately.
+func (a *App) whaleStackRefreshOnStartup() <-chan struct{} {
 	if qaEnabled() {
-		return
+		return nil
 	}
-	_, _ = a.WhaleStackRefreshModels()
+	done := make(chan struct{})
+	a.whaleSignIn.mu.Lock()
+	a.whaleSignIn.startupCatalog = done
+	a.whaleSignIn.mu.Unlock()
+	go func() {
+		defer close(done)
+		_, _ = a.WhaleStackRefreshModels()
+	}()
+	return done
 }
 
 // WhaleStackDeviceView is the browser hand-off: the app shows the code while
@@ -492,7 +516,7 @@ func (a *App) WhaleStackStatus() WhaleStackStatus {
 	defer a.whaleSignIn.mu.Unlock()
 	cfg := config.LoadForEdit(config.UserConfigPath())
 	entry, ok := cfg.Provider(whaleStackProvider)
-	if !ok || !entry.Configured() || entry.APIKey() == "" {
+	if !ok || !entry.IsWhaleStackAccount() || !entry.Configured() {
 		return WhaleStackStatus{}
 	}
 	status := WhaleStackStatus{SignedIn: true, Models: entry.ChatModelList()}

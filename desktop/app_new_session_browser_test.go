@@ -46,6 +46,12 @@ func newSessionBrowserFixture(t *testing.T, scope string, history bool) (*App, *
 	if err != nil {
 		t.Fatal(err)
 	}
+	if history {
+		if err := ensureTopicIndexed(scope, tab.WorkspaceRoot, tab.TopicID, tab.TopicTitle, topicTitleSourceAuto); err != nil {
+			t.Fatal(err)
+		}
+		tab.draft = false
+	}
 	tab.SessionPath = filepath.Join(t.TempDir(), "synthetic.jsonl")
 	if history {
 		tab.Ctrl = controllerWithContent(t, tab.SessionPath)
@@ -181,12 +187,9 @@ func TestNewSessionBrowserChooserKeepsExistingOwner(t *testing.T) {
 			if err := app.CloseTab(old.ID); err != nil {
 				t.Fatal(err)
 			}
-			if scope == "project" {
-				// Occupy the second tab as well, so the chooser must evaluate
-				// the now-closed first topic through the on-disk index.
-				if state := s.command(context.Background(), meta.ID, BrowserCommand{Op: "new"}); state.Error != "" {
-					t.Fatal(state.Error)
-				}
+			// Occupy the second draft in either scope; it now owns browser work.
+			if state := s.command(context.Background(), meta.ID, BrowserCommand{Op: "new"}); state.Error != "" {
+				t.Fatal(state.Error)
 			}
 			other, err := app.EnsureBlankTab(scope, old.WorkspaceRoot)
 			if err != nil || other.TopicID == old.TopicID || other.ID == meta.ID || other.ID != app.activeTabID {
@@ -244,7 +247,7 @@ func TestNewSessionBrowserChooserLayoutFailure(t *testing.T) {
 	}
 	projects := loadProjectsFile().Projects
 	if app.activeTab() != old || len(app.tabs) != 1 || !slices.Equal(app.tabOrder, []string{old.ID}) ||
-		len(projects) != 1 || !slices.Equal(projects[0].Topics, []string{old.TopicID}) || s.revoked[old.ID] {
+		len(projects) != 1 || len(projects[0].Topics) != 0 || s.revoked[old.ID] {
 		t.Fatal("failed chooser left a partial tab, index or owner change")
 	}
 }

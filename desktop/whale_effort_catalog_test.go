@@ -35,8 +35,8 @@ func TestWhaleLiveEffortToHTTP(t *testing.T) {
 	defer server.Close()
 	base := server.URL + "/v1"
 	key := "local-synthetic"
-	t.Setenv(whaleStackKeyEnv, key)
 	entry := &config.ProviderEntry{Name: whaleStackProvider, Kind: "openai", Model: "lens-main", APIKeyEnv: whaleStackKeyEnv, BaseURL: base}
+	entry.WithAPIKey(key)
 	catalog, err := fetchWhaleCatalog(server.Client(), base, key)
 	if err != nil {
 		t.Fatal(err)
@@ -102,8 +102,8 @@ func TestWhaleLiveEffortToHTTP(t *testing.T) {
 }
 
 func TestWhaleConfirmedEffortsAndColdOff(t *testing.T) {
-	t.Setenv(whaleStackKeyEnv, "qa-only")
 	entry := &config.ProviderEntry{Name: whaleStackProvider, Kind: "openai", Model: "lens-main", BaseURL: "https://qa.invalid/v1", APIKeyEnv: whaleStackKeyEnv}
+	entry.WithAPIKey("qa-only")
 	defer publishWhaleCatalog("", "", nil)
 	publishWhaleCatalog(entry.BaseURL, entry.APIKey(), nil)
 	if v := restoreTabEffort(entry, true, ptrEffort("none")); v == nil || *v != "none" {

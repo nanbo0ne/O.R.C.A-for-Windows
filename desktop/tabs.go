@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,19 +37,21 @@ import (
 // memory, permissions) scoped to a workspace root, so multiple projects and
 // topics can be active concurrently without interfering.
 type WorkspaceTab struct {
-	ID            string              // stable random id
-	Scope         string              // "project" | "global" | "automation"
-	WorkspaceRoot string              // project root dir (empty for global)
-	TopicID       string              // topic within the project
-	TopicTitle    string              // display title
-	SessionPath   string              // exact .jsonl file this tab continues
-	Ctrl          *control.Controller // nil while booting / on error
-	Label         string              // model label (for the tab badge)
-	Ready         bool                // true once boot.Build completes
-	StartupErr    string              // build error, surfaced to the frontend
-	ReadOnly      bool                // historical automation topics cannot be continued
-	sink          *tabEventSink       // routes events with this tab's ID
+	ID               string              // stable random id
+	Scope            string              // "project" | "global" | "automation"
+	WorkspaceRoot    string              // project root dir (empty for global)
+	TopicID          string              // topic within the project
+	TopicTitle       string              // display title
+	SessionPath      string              // exact .jsonl file this tab continues
+	Ctrl             *control.Controller // nil while booting / on error
+	Label            string              // model label (for the tab badge)
+	Ready            bool                // true once boot.Build completes
+	StartupErr       string              // build error, surfaced to the frontend
+	modelUnavailable bool
+	ReadOnly         bool          // historical automation topics cannot be continued
+	sink             *tabEventSink // routes events with this tab's ID
 
+	draft          bool   // retained tab and workspace, not yet a conversation
 	ActivityStatus string // transient project-tree status for the in-flight turn
 
 	// Per-turn autosave per tab.
@@ -684,6 +688,30 @@ func interruptRuntimeSwitches(records []RuntimeSwitchRecord, now int64) ([]Runti
 	return records, changed
 }
 
+// Read the sidecar before taking App.mu, then install it only for the winning
+// generation, before the first turn can write its own snapshot.
+func (t *WorkspaceTab) restoreSessionTelemetryLocked(ctrl *control.Controller, snapshot tabTelemetrySnapshot) {
+	snapshot = compatibleSessionTelemetry(ctrl, snapshot)
+	if len(snapshot.ReadFiles) == 0 && snapshot.Usage == (sessionUsageStats{}) && len(snapshot.UsageEvents) == 0 &&
+		len(snapshot.Turns) == 0 && len(snapshot.RuntimeSwitches) == 0 && len(snapshot.RiskReviews) == 0 {
+		return
+	}
+	switches, interrupted := interruptRuntimeSwitches(snapshot.RuntimeSwitches, time.Now().UnixMilli())
+	id := ctrl.SessionIdentity()
+	t.telemMu.Lock()
+	t.telemetrySessionID = id
+	t.readTelemetry = snapshot.ReadFiles
+	t.usageTelemetry = snapshot.Usage
+	t.usageTelemetryEvents = snapshot.UsageEvents
+	t.turnTelemetry = snapshot.Turns
+	t.runtimeSwitches = switches
+	t.riskReviews = snapshot.RiskReviews
+	t.telemMu.Unlock()
+	if interrupted {
+		_ = saveTelemetry(ctrl.SessionPath()+".telemetry.json", t.telemetrySnapshot())
+	}
+}
+
 func (t *WorkspaceTab) telemetrySnapshot() tabTelemetrySnapshot {
 	t.telemMu.Lock()
 	defer t.telemMu.Unlock()
@@ -926,6 +954,7 @@ func (s *tabEventSink) Emit(e event.Event) {
 		}
 		switch e.Kind {
 		case event.TurnStarted:
+			s.app.publishConversationDraft(tab, ctrl)
 			s.recordTurnStarted()
 		case event.Usage:
 			if e.RequestID != "" {
@@ -1189,6 +1218,8 @@ type TabMeta struct {
 	WorkspaceName     string            `json:"workspaceName"`
 	TopicID           string            `json:"topicId"`
 	TopicTitle        string            `json:"topicTitle"`
+	Draft             bool              `json:"draft,omitempty"`
+	DraftHasPages     bool              `json:"draftHasPages,omitempty"`
 	ProjectColor      string            `json:"projectColor,omitempty"`
 	Label             string            `json:"label"`
 	Ready             bool              `json:"ready"`
@@ -1220,6 +1251,8 @@ func (a *App) tabMeta(tab *WorkspaceTab, active bool) TabMeta {
 		TopicID:           tab.TopicID,
 		TopicTitle:        tab.TopicTitle,
 		Label:             tab.Label,
+		Draft:             tab.draft,
+		DraftHasPages:     tab.draft && a.browser.topicHasPages(tab.ID, tab.TopicID, tab.Scope, tab.WorkspaceRoot),
 		Ready:             tab.Ready,
 		Mode:              currentTabMode(tab),
 		CollaborationMode: currentTabCollaborationMode(tab),
@@ -1514,6 +1547,12 @@ func stringSliceHas(values []string, want string) bool {
 // creates one if none exists. Reusing a blank tab keeps repeated "new session"
 // clicks from piling up empty conversations.
 func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
+	return a.EnsureBlankTabKeepingDrafts(scope, workspaceRoot, nil)
+}
+
+// Only the composer knows which draft tabs contain unsent text or attachments.
+// It passes their IDs, never their contents, when requesting a fresh page.
+func (a *App) EnsureBlankTabKeepingDrafts(scope, workspaceRoot string, keep []string) (TabMeta, error) {
 	scope = strings.TrimSpace(scope)
 	if scope == scopeAutomation {
 		return a.OpenAutomationTab("")
@@ -1536,7 +1575,7 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 	leave := a.assistantMemoryCandidateForTabLocked(a.activeTabLocked())
 	for _, id := range a.orderedTabIDsLocked() {
 		tab := a.tabs[id]
-		if a.blankTabMatchesTargetLocked(tab, scope, workspaceRoot) {
+		if !slices.Contains(keep, id) && a.blankTabMatchesTargetLocked(tab, scope, workspaceRoot) {
 			if a.activeTabID == tab.ID {
 				leave = assistantMemoryCandidate{}
 			}
@@ -1546,13 +1585,6 @@ func (a *App) EnsureBlankTab(scope, workspaceRoot string) (TabMeta, error) {
 			a.mu.Unlock()
 			a.markAssistantMemoryPendingForCandidate(leave, true)
 			return a.activatedTabMeta(tab, meta)
-		}
-	}
-
-	if scope == "project" {
-		if topicID := a.indexedBlankTopicIDLocked(scope, workspaceRoot); topicID != "" {
-			a.mu.Unlock()
-			return a.OpenProjectTab(workspaceRoot, topicID)
 		}
 	}
 
@@ -1581,6 +1613,13 @@ func (a *App) installBlankTabLocked(scope, root string, replace *WorkspaceTab) (
 	if err != nil {
 		a.recentPrefs = previousPrefs
 		return nil, err
+	}
+	if replace == nil && scope == "project" {
+		// Reuse only the key, not a normal OpenProjectTab: this is still a
+		// draft, and the reuse decision must stay under the same owner lock.
+		if id := a.indexedBlankTopicIDLocked(scope, root); id != "" {
+			next.TopicID = id
+		}
 	}
 	order := a.orderedTabIDsLocked()
 	previousOrder, previousActive := a.tabOrder, a.activeTabID
@@ -1611,9 +1650,6 @@ func (a *App) installBlankTabLocked(scope, root string, replace *WorkspaceTab) (
 			a.tabs[replace.ID] = replace
 		}
 		a.tabOrder, a.activeTabID, a.recentPrefs = previousOrder, previousActive, previousPrefs
-		if cleanupErr := removeTopicIndex(next.TopicID); cleanupErr != nil {
-			return nil, fmt.Errorf("%w (new topic cleanup: %v)", err, cleanupErr)
-		}
 		return nil, err
 	}
 	a.syncBrowserOwnerLocked(previousActive)
@@ -1641,19 +1677,14 @@ func (a *App) newBlankTabLocked(scope, workspaceRoot string) (*WorkspaceTab, err
 	} else if strings.TrimSpace(workspaceRoot) == "" {
 		return nil, fmt.Errorf("workspaceRoot is required")
 	}
-	if err := setTopicCreatedAt(topicTitleRoot(scope, workspaceRoot), topicID, time.Now().UnixMilli()); err != nil {
-		return nil, err
-	}
-	if err := ensureTopicIndexed(scope, workspaceRoot, topicID, defaultTopicTitle, topicTitleSourceAuto); err != nil {
-		return nil, err
-	}
 	tabID := a.newUniqueTabIDLocked()
 	created := &WorkspaceTab{
 		ID:               tabID,
 		Scope:            scope,
 		WorkspaceRoot:    workspaceRoot,
 		TopicID:          topicID,
-		TopicTitle:       topicTitleForTab(scope, workspaceRoot, topicID),
+		TopicTitle:       defaultTopicTitle,
+		draft:            true,
 		mode:             "normal",
 		toolApprovalMode: control.ToolApprovalAsk,
 		disabledMCP:      map[string]ServerView{},
@@ -1666,10 +1697,7 @@ func (a *App) newBlankTabLocked(scope, workspaceRoot string) (*WorkspaceTab, err
 // blankTabMatchesTargetLocked returns true if tab is a reusable blank tab
 // matching the given scope/project root — no running controller, no real history.
 func (a *App) blankTabMatchesTargetLocked(tab *WorkspaceTab, scope, workspaceRoot string) bool {
-	if tab == nil || tab.Scope != scope || tab.ReadOnly || tab.pendingSubmitCount > 0 {
-		return false
-	}
-	if scope == "global" {
+	if tab == nil || !tab.draft || tab.Scope != scope || tab.ReadOnly || tab.closing || tab.pendingSubmitCount > 0 {
 		return false
 	}
 	if scope == "project" && tab.WorkspaceRoot != workspaceRoot {
@@ -1679,12 +1707,12 @@ func (a *App) blankTabMatchesTargetLocked(tab *WorkspaceTab, scope, workspaceRoo
 		return false
 	}
 	if tab.Ctrl == nil {
-		return strings.TrimSpace(tab.SessionPath) == ""
+		return true
 	}
-	if tab.Ctrl.Running() {
+	if tab.Ctrl.Running() || len(tab.Ctrl.Jobs()) != 0 {
 		return false
 	}
-	return !messagesHaveConversationContent(tab.Ctrl.History())
+	return !tab.Ctrl.HasConversationContent()
 }
 
 // indexedBlankTopicIDLocked finds a blank topic ID that is indexed on disk
@@ -1692,6 +1720,7 @@ func (a *App) blankTabMatchesTargetLocked(tab *WorkspaceTab, scope, workspaceRoo
 func (a *App) indexedBlankTopicIDLocked(scope, workspaceRoot string) string {
 	titleRoot := topicTitleRoot(scope, workspaceRoot)
 	titles := loadTopicTitles(titleRoot)
+	sources := loadTopicTitleSources(titleRoot)
 	f := loadProjectsFile()
 
 	var topicIDs []string
@@ -1723,7 +1752,7 @@ func (a *App) indexedBlankTopicIDLocked(scope, workspaceRoot string) string {
 		if openTopics[topicID] {
 			continue
 		}
-		if topicTitleForTab(scope, workspaceRoot, topicID) != defaultTopicTitle {
+		if !isDraftPlaceholder(titles[topicID], sources[topicID]) {
 			continue
 		}
 		if path, _ := locationForTopic(scope, workspaceRoot).findSession(topicID); path != "" {
@@ -1915,6 +1944,13 @@ func (a *App) CloseTab(tabID string) error {
 	if err == nil && ctrl != nil && !saved {
 		recoveryPath, err = ctrl.SnapshotForClose()
 	}
+	if err == nil && tab.draft {
+		if ctrl != nil && ctrl.HasConversationContent() {
+			err = a.publishConversationDraftLocked(tab)
+		} else {
+			err = markClosedPlaceholder(tab)
+		}
+	}
 	if err != nil {
 		tab.closing, tab.runtimeReconfiguring = false, false
 		a.mu.Unlock()
@@ -2049,6 +2085,20 @@ func (a *App) startTabControllerBuild(tab *WorkspaceTab) {
 	go func() { defer done(); a.buildTabController(tab) }()
 }
 
+// A failed model lookup leaves the same sink in place for a later recovery.
+// Never reconnect a closed tab or a superseded build.
+func (a *App) bindTabSinkForBuild(tab *WorkspaceTab, generation uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if tab == nil || generation == 0 || a.tabs[tab.ID] != tab || tab.closing || tab.runtimeGeneration != generation {
+		return false
+	}
+	if tab.sink != nil {
+		tab.sink.ctx = a.ctx
+	}
+	return true
+}
+
 func (a *App) buildTabController(tab *WorkspaceTab) {
 	if qaEnabled() && tab.Scope == "project" {
 		if err := validateQAWorkspace(tab.WorkspaceRoot); err != nil {
@@ -2078,7 +2128,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	defer tab.runtimeMu.Unlock()
 	buildSucceeded := false
 	defer func() { a.finishTabRuntimeReconfigure(tab, generation, buildSucceeded) }()
-	if !a.tabRuntimeGenerationCurrent(tab, generation) {
+	if !a.bindTabSinkForBuild(tab, generation) {
 		return
 	}
 	wailsCtx := a.ctx
@@ -2101,26 +2151,29 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	// global credentials store so it follows the user to every other workspace.
 	promoteProviderKeysToCredentials(cfg)
 
+	a.mu.RLock()
 	model := strings.TrimSpace(tab.model)
+	a.mu.RUnlock()
 	if tab.Scope == scopeAutomation && strings.TrimSpace(cfg.Bot.Model) != "" {
 		model = strings.TrimSpace(cfg.Bot.Model)
 	}
-	if model == "" {
-		model = cfg.DefaultModel
-	}
+	requestedModel := model
 	if qaEnabled() {
+		if model == "" {
+			model = cfg.DefaultModel
+		}
 		model = qaTabModel(cfg, model)
 		if model == "" {
 			a.qaBlankTab(tab, generation, cfg)
 			return
 		}
-	}
-	requestedModel := model
-	if resolved, fallback, ok := cfg.ResolveModelWithFallback(model); ok {
-		if fallback && strings.TrimSpace(tab.model) != "" {
-			a.noticeForTab(tab.ID, fmt.Sprintf("model %q is no longer available; switched to %s", requestedModel, resolved))
+		requestedModel = model
+	} else {
+		model, err = a.startupTabModel(cfg, model)
+		if err != nil {
+			a.tabBuildFailed(tab, generation, err)
+			return
 		}
-		model = resolved
 	}
 
 	a.mu.Lock()
@@ -2132,9 +2185,6 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	tab.Label = model
 	if entry, ok := cfg.ResolveModel(model); ok {
 		tab.effort = restoreTabEffort(entry, requestedModel == model, tab.effort)
-	}
-	if tab.sink != nil {
-		tab.sink.ctx = wailsCtx
 	}
 	a.saveTabsLocked()
 	entry := desktopTabEntry{Scope: tab.Scope, WorkspaceRoot: root, TopicID: tab.TopicID, SessionPath: tab.SessionPath}
@@ -2178,7 +2228,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	ctrl := built.ctrl
 
 	var path string
-	var interrupted bool
+	var telemetry tabTelemetrySnapshot
 	if dir := ctrl.SessionDir(); dir != "" {
 		migratedTopics := migrateLegacySessionsIntoGlobalTopics(dir)
 		if len(migratedTopics) > 0 {
@@ -2225,20 +2275,7 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 			ctrl.SetSessionPath(path)
 		}
 		if path != "" {
-			// Restore existing telemetry if resuming a session.
-			telemetryPath := path + ".telemetry.json"
-			if snapshot := compatibleSessionTelemetry(ctrl, loadTelemetry(telemetryPath)); len(snapshot.ReadFiles) > 0 || snapshot.Usage.RequestCount > 0 || len(snapshot.Turns) > 0 || len(snapshot.RuntimeSwitches) > 0 || len(snapshot.RiskReviews) > 0 {
-				snapshot.RuntimeSwitches, interrupted = interruptRuntimeSwitches(snapshot.RuntimeSwitches, time.Now().UnixMilli())
-				tab.telemMu.Lock()
-				tab.telemetrySessionID = ctrl.SessionIdentity()
-				tab.readTelemetry = snapshot.ReadFiles
-				tab.usageTelemetry = snapshot.Usage
-				tab.usageTelemetryEvents = snapshot.UsageEvents
-				tab.turnTelemetry = snapshot.Turns
-				tab.runtimeSwitches = snapshot.RuntimeSwitches
-				tab.riskReviews = snapshot.RiskReviews
-				tab.telemMu.Unlock()
-			}
+			telemetry = loadTelemetry(path + ".telemetry.json")
 		}
 	}
 
@@ -2253,17 +2290,19 @@ func (a *App) buildTabController(tab *WorkspaceTab) {
 	tab.Label = ctrl.Label()
 	tab.Ready = true
 	tab.StartupErr = ""
+	tab.modelUnavailable = false
+	if tab.draft && ctrl.HasConversationContent() {
+		tab.draft = false
+	}
 	indexed := false
 	if path != "" {
 		// Publish the session path and topic while the generation is still
 		// pinned. A later close must not race an out-of-lock index write.
+		tab.restoreSessionTelemetryLocked(ctrl, telemetry)
 		tab.persistInstalledPathLocked(path)
 		a.saveTabsLocked()
-		if !tab.ReadOnly && strings.TrimSpace(tab.TopicID) != "" {
+		if !tab.ReadOnly && !tab.draft && strings.TrimSpace(tab.TopicID) != "" {
 			indexed = ensureTopicIndexed(tab.Scope, tab.WorkspaceRoot, tab.TopicID, tab.TopicTitle, loadTopicTitleSource(topicTitleRoot(tab.Scope, tab.WorkspaceRoot), tab.TopicID)) == nil
-		}
-		if interrupted {
-			_ = saveTelemetry(path+".telemetry.json", tab.telemetrySnapshot())
 		}
 	}
 	a.mu.Unlock()
@@ -2362,6 +2401,10 @@ func (a *App) tabBuildFailed(tab *WorkspaceTab, generation uint64, err error) er
 		return nil
 	}
 	tab.StartupErr = err.Error()
+	tab.modelUnavailable = errors.Is(err, boot.ErrUnknownModel)
+	if tab.modelUnavailable && tab.Ctrl == nil {
+		tab.Label = tab.model
+	}
 	tab.Ready = true
 	a.mu.Unlock()
 	a.emitReady(a.ctx)
@@ -2669,8 +2712,12 @@ func (a *App) tabSnapshotLoop(tab *WorkspaceTab) {
 		a.mu.RLock()
 		ctrl := tab.Ctrl
 		current := a.tabs[tab.ID] == tab && !tab.closing && !tab.runtimeReconfiguring
+		draft := tab.draft
 		a.mu.RUnlock()
 		saved := current && ctrl != nil && ctrl.Snapshot() == nil
+		if saved && draft && ctrl.HasConversationContent() {
+			a.publishConversationDraft(tab, ctrl)
+		}
 		tab.submitMu.Unlock()
 		if saved && !a.maybeAutoTitleTopic(tab) {
 			a.emitProjectTreeChanged()
@@ -3033,6 +3080,7 @@ type desktopTabEntry struct {
 	WorkspaceRoot        string  `json:"workspaceRoot"`
 	TopicID              string  `json:"topicId"`
 	SessionPath          string  `json:"sessionPath,omitempty"`
+	Draft                bool    `json:"draft,omitempty"`
 	Model                string  `json:"model,omitempty"`
 	Effort               *string `json:"effort,omitempty"`
 	Mode                 string  `json:"mode,omitempty"`
@@ -3085,6 +3133,7 @@ func (a *App) saveTabsLocked() error {
 				WorkspaceRoot:    tab.WorkspaceRoot,
 				TopicID:          tab.TopicID,
 				SessionPath:      tab.currentSessionPath(),
+				Draft:            tab.draft,
 				Model:            tab.model,
 				Effort:           cloneStringPtr(tab.effort),
 				Mode:             persistedTabMode(currentTabMode(tab)),
@@ -3692,6 +3741,7 @@ const (
 	defaultTopicTitle      = "新的会话"
 	topicTitleSourceAuto   = "auto"
 	topicTitleSourceManual = "manual"
+	topicTitleSourceDraft  = "draft"
 )
 
 func topicTitlesPath(workspaceRoot string) string {
@@ -4600,15 +4650,6 @@ func (a *App) DeleteTopic(topicID string) error {
 	return a.removeTopic(topicID, false)
 }
 
-func removeTopicIndex(topicID string) error {
-	// Rollback of a just-created topic runs under App.mu with no open owner.
-	loc, err := indexedTopicLocation(topicID)
-	if err != nil {
-		return err
-	}
-	return loc.removeIndex(topicID)
-}
-
 func (loc topicLocation) removeIndex(topicID string) error {
 	topicIndexMu.Lock()
 	defer topicIndexMu.Unlock()
@@ -4763,17 +4804,7 @@ func (a *App) removeTopic(topicID string, trash bool) error {
 		if fallbackScope == "global" {
 			fallbackRoot = ""
 		}
-		topic, err := a.CreateTopic(fallbackScope, fallbackRoot, "")
-		if err != nil {
-			return err
-		}
-		if fallbackScope == "global" {
-			_, err = a.OpenGlobalTab(topic.ID)
-		} else if fallbackScope == scopeAutomation {
-			_, err = a.OpenAutomationTab(topic.ID)
-		} else {
-			_, err = a.OpenProjectTab(fallbackRoot, topic.ID)
-		}
+		_, err := a.EnsureBlankTab(fallbackScope, fallbackRoot)
 		if err != nil {
 			return err
 		}
@@ -4871,6 +4902,7 @@ func (a *App) ListProjectTree() []ProjectNode {
 	openTopics := map[string]struct {
 		open    bool
 		running bool
+		draft   bool
 		status  string
 	}{}
 	a.mu.RLock()
@@ -4881,6 +4913,7 @@ func (a *App) ListProjectTree() []ProjectNode {
 		key := topicSummaryKey(tab.Scope, tab.WorkspaceRoot, tab.TopicID)
 		status := openTopics[key]
 		status.open = true
+		status.draft = tab.draft
 		if tab.Ctrl != nil && tab.Ctrl.Running() {
 			status.running = true
 		}
@@ -4922,6 +4955,7 @@ func (a *App) ListProjectTree() []ProjectNode {
 	}
 
 	globalTitleMap := loadTopicTitles("")
+	globalSources := loadTopicTitleSources("")
 	globalCreatedMap := loadTopicCreatedAts("")
 	if len(globalTitleMap) > 0 || len(f.Projects) == 0 {
 		globalTitle := strings.TrimSpace(f.GlobalTitle)
@@ -4935,6 +4969,10 @@ func (a *App) ListProjectTree() []ProjectNode {
 			title := globalTitleMap[id]
 			summary := topicSummaries[topicSummaryKey("global", "", id)]
 			status := openTopics[topicSummaryKey("global", "", id)]
+			placeholder := !status.open && title == defaultTopicTitle && globalSources[id] == topicTitleSourceDraft
+			if (status.draft || placeholder) && !summary.pinned && summary.turns == 0 && summary.lastActivityAt == 0 {
+				continue
+			}
 			projectPath := (*string)(nil)
 			node := ProjectNode{
 				Key:            "global_topic_" + id,
@@ -5012,6 +5050,7 @@ func (a *App) ListProjectTree() []ProjectNode {
 
 		// Gather topics: explicit topic list + all known topic titles.
 		titleMap := loadTopicTitles(p.Root)
+		sources := loadTopicTitleSources(p.Root)
 		createdMap := loadTopicCreatedAts(p.Root)
 		topicIDs := orderedTopicIDs(p.Topics, titleMap)
 
@@ -5023,6 +5062,10 @@ func (a *App) ListProjectTree() []ProjectNode {
 			}
 			summary := topicSummaries[topicSummaryKey("project", p.Root, tid)]
 			status := openTopics[topicSummaryKey("project", p.Root, tid)]
+			placeholder := !status.open && topicTitle == defaultTopicTitle && sources[tid] == topicTitleSourceDraft
+			if (status.draft || placeholder) && !summary.pinned && summary.turns == 0 && summary.lastActivityAt == 0 {
+				continue
+			}
 			projectPath := p.Root
 			node := ProjectNode{
 				Key:            "topic_" + tid,

@@ -253,7 +253,9 @@ export interface AppBindings {
   RenameSession(path: string, title: string): Promise<void>;
   ListWorkspaces(): Promise<WorkspaceView[]>;
   PickWorkspace(): Promise<string>;
+  PickWorkspaceKeepingDrafts(keep: string[]): Promise<string>;
   SwitchWorkspace(path: string): Promise<string>;
+  SwitchWorkspaceKeepingDrafts(path: string, keep: string[]): Promise<string>;
   RemoveWorkspace(path: string): Promise<void>;
   ContextUsage(): Promise<ContextInfo>;
   ContextUsageForTab(tabID: string): Promise<ContextInfo>;
@@ -418,6 +420,7 @@ export interface AppBindings {
   OpenGlobalTab(topicID: string): Promise<TabMeta>;
   OpenAutomationTab(topicID: string): Promise<TabMeta>;
   EnsureBlankTab(scope: string, workspaceRoot: string): Promise<TabMeta>;
+  EnsureBlankTabKeepingDrafts(scope: string, workspaceRoot: string, keep: string[]): Promise<TabMeta>;
   SetActiveTab(tabID: string): Promise<void>;
   ReorderTabs(tabIDs: string[]): Promise<void>;
   CloseTab(tabID: string): Promise<void>;
@@ -1078,6 +1081,10 @@ function makeMockApp(): AppBindings {
   const cloneProjectTree = () => {
     if (mockProjectTree.length === 0) ensureMockGlobalFolder();
     const tree = JSON.parse(JSON.stringify(mockProjectTree)) as ProjectNode[];
+    const drafts = new Set(mockTabs.filter(tab => tab.draft).map(tab => tab.topicId));
+    for (const node of tree) {
+      if (node.children) node.children = node.children.filter(child => !drafts.has(child.topicId ?? ""));
+    }
     const pinned = tree
       .flatMap((node) => projectChildren(node))
       .filter((node) => node.pinned)
@@ -1201,7 +1208,9 @@ function makeMockApp(): AppBindings {
     mockTabs = mockTabs.map((tab) => (tab.id === tabId ? { ...tab, running } : tab));
   };
   const emitMockTurnStarted = () => {
-    setMockTabRunning(currentMockTurnTabId(), true);
+    const id = currentMockTurnTabId();
+    mockTabs = mockTabs.map(tab => tab.id === id && tab.draft ? { ...tab, draft: false } : tab);
+    setMockTabRunning(id, true);
     emit({ kind: "turn_started" });
   };
   const emitMockTurnDone = () => {
@@ -1845,6 +1854,13 @@ function makeMockApp(): AppBindings {
     },
     async SwitchWorkspace(path: string) {
       return mockSwitchWorkspace(path);
+    },
+    async PickWorkspaceKeepingDrafts(keep: string[]) {
+      return this.SwitchWorkspaceKeepingDrafts(cwd.endsWith("another-project") ? "~/projects/orca" : "~/projects/another-project", keep);
+    },
+    async SwitchWorkspaceKeepingDrafts(path: string, keep: string[]) {
+      const tab = await this.EnsureBlankTabKeepingDrafts("project", path, keep);
+      return tab.workspaceRoot || path;
     },
     async RemoveWorkspace(path: string) {
       workspaces = workspaces.filter((p) => p !== path);
@@ -2792,12 +2808,15 @@ function makeMockApp(): AppBindings {
       return { ...tab };
     },
     async EnsureBlankTab(scope: string, workspaceRoot: string) {
+      return this.EnsureBlankTabKeepingDrafts(scope, workspaceRoot, []);
+    },
+    async EnsureBlankTabKeepingDrafts(scope: string, workspaceRoot: string, keep: string[]) {
       const targetScope = scope === "automation" ? "automation" : scope === "project" && workspaceRoot ? "project" : "global";
       const targetRoot = targetScope === "project" ? workspaceRoot : "";
       const existing = mockTabs.find((tab) =>
-        tab.scope === targetScope &&
+        !keep.includes(tab.id) && tab.scope === targetScope &&
         (targetScope === "global" || tab.workspaceRoot === targetRoot) &&
-        !tab.running
+        (targetScope === "automation" || (tab.draft && !tab.draftHasPages)) && !tab.running
       );
       if (existing) {
         setMockActiveTab(existing.id);
@@ -2805,7 +2824,10 @@ function makeMockApp(): AppBindings {
       }
       const topic = await this.CreateTopic(targetScope, targetRoot, "");
       if (targetScope === "automation") return this.OpenAutomationTab(topic.id);
-      return targetScope === "global" ? this.OpenGlobalTab(topic.id) : this.OpenProjectTab(targetRoot, topic.id);
+      const tab = await (targetScope === "global" ? this.OpenGlobalTab(topic.id) : this.OpenProjectTab(targetRoot, topic.id));
+      const draft = { ...tab, draft: true };
+      mockTabs = mockTabs.map(item => item.id === draft.id ? draft : item);
+      return draft;
     },
     async SetActiveTab(_tabID: string) {
       setMockActiveTab(_tabID);

@@ -4,14 +4,14 @@ import Base from '../layouts/Base.astro';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repo = 'https://github.com/nanbo0ne/O.R.C.A-for-Windows';
 
-const goVer = '3.0.25';
-const downloadVer = '3.0.25';
+const goVer = '3.0.26';
+const downloadVer = '3.0.26';
 ---
 <Base
   title="Docs — O.R.C.A"
   titleEn="Docs — O.R.C.A"
   titleZh="文档 — O.R.C.A"
-  description="O.R.C.A 3.0.25: task context, tool selection, command recovery and verification. Modern / Classic layouts. Managed local AI and Computer Use remain disabled.">
+  description="O.R.C.A 3.0.26: drafts, model recovery, account menus and browser tabs. Modern / Classic layouts. Managed local AI and Computer Use remain disabled.">
 
   <header class="nav scrolled">
     <div class="nav-inner">
@@ -54,9 +54,9 @@ const downloadVer = '3.0.25';
 
     <article class="docs-main">
       <h1><span class="l-en">Documentation</span><span class="l-zh">文档</span></h1>
-      <h2><span class="l-en">3.0.25 version overview</span><span class="l-zh">3.0.25 版本概览</span></h2>
-      <p><span class="l-en">Desktop 3.0.25 rebuilds how the agent selects tools, follows long-running commands and verifies progress. <a href={`${repo}/blob/main/docs/releases/desktop-v3.0.25.md`}>bilingual release notes</a>, <a href={`${repo}/blob/main/docs/build/desktop-v3.0.25.md`}>build checklist</a>, and <a href={`${repo}/blob/main/docs/audits/desktop-v3.0.25-verification.md`}>verification record</a>.</span><span class="l-zh">桌面版 3.0.25 重构了工作方式：按任务选择工具，接续长命令，并用实际结果核对进度。<a href={`${repo}/blob/main/docs/releases/desktop-v3.0.25.md`}>双语发布说明</a>、<a href={`${repo}/blob/main/docs/build/desktop-v3.0.25.md`}>构建清单</a>与<a href={`${repo}/blob/main/docs/audits/desktop-v3.0.25-verification.md`}>验收记录</a>。</span></p>
-      <p><span class="l-en">Give filenames to read them directly. For a long command, check the existing job before starting another. When a preview is truncated, retrieve retained output by reference. <a href={`${repo}/blob/main/docs/audits/desktop-v3.0.25-verification.md`}>Verification details</a></span><span class="l-zh">已知文件名时可直接读取；长命令先查原任务的状态；预览被截断时，可按引用取回仍保留的输出。<a href={`${repo}/blob/main/docs/audits/desktop-v3.0.25-verification.md`}>验收详情</a></span></p>
+      <h2><span class="l-en">3.0.26 version overview</span><span class="l-zh">3.0.26 版本概览</span></h2>
+      <p><span class="l-en">Desktop 3.0.26 lists a new conversation after its first message and fixes model selection when using both an account and a custom API. <a href={`${repo}/blob/main/docs/releases/desktop-v3.0.26.md`}>bilingual release notes</a>, <a href={`${repo}/blob/main/docs/build/desktop-v3.0.26.md`}>build checklist</a>, and <a href={`${repo}/blob/main/docs/audits/desktop-v3.0.26-verification.md`}>verification record</a>.</span><span class="l-zh">桌面版 3.0.26 在发送首条消息后才把新对话列入侧栏，并修复了同时使用账号和自定义 API 时的模型恢复问题。<a href={`${repo}/blob/main/docs/releases/desktop-v3.0.26.md`}>双语发布说明</a>、<a href={`${repo}/blob/main/docs/build/desktop-v3.0.26.md`}>构建清单</a>与<a href={`${repo}/blob/main/docs/audits/desktop-v3.0.26-verification.md`}>验收记录</a>。</span></p>
+      <p><span class="l-en">Return to an unsent draft from New conversation. If a saved model is unavailable, read the conversation and choose a model before sending. <a href={`${repo}/blob/main/docs/audits/desktop-v3.0.26-verification.md`}>Verification details</a></span><span class="l-zh">从“新建会话”找回未发送的草稿。原模型不可用时，可先查看对话，再明确选择模型继续。<a href={`${repo}/blob/main/docs/audits/desktop-v3.0.26-verification.md`}>验收详情</a></span></p>
       <p><span class="l-en">Provider protocol selection, Agent endpoint normalization, and tool-summary corrections from 3.0.6/3.0.7 remain. Skipped installation files remain prohibited. Forced termination of an unresponsive older version cannot guarantee preservation of unsaved content; save tasks before manual upgrades.</span><span class="l-zh">3.0.6/3.0.7 已有的供应商协议选择、Agent 端点规范化及工具摘要修复继续保留；继续禁止跳过安装文件。强制结束无响应旧版本不能保证保存尚未落盘的内容，手动升级前请保存任务。</span></p>
       <p><span class="l-en">Official <code>deepseek/deepseek-flash</code> identifies DeepSeek V4.1 Flash: native vision, 1M context, up to 384K output tokens, tools, and JSON Output. The output maximum is not the default request budget. <code>deepseek-v4-flash</code> and <code>deepseek-v4-flash-vision-exp</code> are aliases, routed to V4.1 Flash at Flash rates. <code>deepseek/deepseek-v4-pro</code> remains available and text-only.</span><span class="l-zh">官方 <code>deepseek/deepseek-flash</code> 对应 DeepSeek V4.1 Flash，支持原生视觉、1M 上下文、最大 384K 输出、工具与 JSON Output；输出上限不是默认请求预算。<code>deepseek-v4-flash</code> 与 <code>deepseek-v4-flash-vision-exp</code> 是兼容别名，路由至 V4.1 Flash 并按 Flash 计费。<code>deepseek/deepseek-v4-pro</code> 仍可选择，保持文本模型。</span></p>
       <p><span class="l-en">The one-time official Flash migration was introduced in 3.0.5 for older defaults, roles, and saved sessions, including old Pro choices. 3.0.13 does not repeat completed migration. Custom providers, proxy endpoints, separate credentials, historical messages, and deliberate Pro choices made afterward are preserved. Effort remains <code>low/high/max</code>; <code>auto = high</code>. Thinking mode and effort are separate.</span><span class="l-zh">官方 Flash 一次性迁移已在 3.0.5 引入，面向更早版本的默认值、角色与保存会话，包括旧 Pro 选择；3.0.13 不重复已完成的迁移。自定义供应商、代理端点、独立凭据、历史消息及迁移后主动选择的 Pro 保留。思考强度仍为 <code>low/high/max</code>，<code>auto = high</code>；思考开关与强度独立。</span></p>

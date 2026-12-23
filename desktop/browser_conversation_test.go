@@ -9,7 +9,7 @@ import (
 func TestBrowserPagesKeepAnOtherwiseEmptyProjectConversation(t *testing.T) {
 	s, _, _ := browserFixture(t)
 	root := t.TempDir()
-	tab := &WorkspaceTab{ID: "draft", TopicID: "no-messages", Scope: "project", WorkspaceRoot: root}
+	tab := &WorkspaceTab{ID: "draft", draft: true, TopicID: "no-messages", Scope: "project", WorkspaceRoot: root}
 	app := &App{browser: s}
 	if !app.blankTabMatchesTargetLocked(tab, "project", root) {
 		t.Fatal("genuinely blank project conversation must still be reusable")

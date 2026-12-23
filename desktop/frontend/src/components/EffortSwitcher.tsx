@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
-import { Check, ChevronsUpDown, Gauge } from "lucide-react";
+import { Check, ChevronsUpDown, Gauge, Settings } from "lucide-react";
 import { asArray } from "../lib/array";
 import { useT } from "../lib/i18n";
 import type { EffortInfo } from "../lib/types";
@@ -165,6 +165,10 @@ export function EffortSwitcher({
           ))}
         </div> : <div ref={menuRef} className="effortsw__default" role="dialog" aria-label={t("status.effortTitle")}>
           <p>{t("status.effortModelDefaultHint")}</p>
+          <button type="button" className="modelsw__item" disabled={locked || closing}
+            onClick={() => closeMenu(() => window.dispatchEvent(new CustomEvent("orca:open-settings", { detail: "providers" })))}>
+            <Settings size={14} />{t("settings.modelsProviders")}
+          </button>
         </div>}
       </AnchoredPopover>
     </div>

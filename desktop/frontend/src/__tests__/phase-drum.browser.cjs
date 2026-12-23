@@ -4,14 +4,14 @@ const path = require('node:path');
 const { build } = require('esbuild');
 const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '../..');
-const output = path.resolve(root, '../../.tmp/phase-drum-evidence');
+const output = process.argv[3] || path.resolve(root, '../../.tmp/phase-drum-evidence');
 const fixture = `import React from 'react'; import {createRoot} from 'react-dom/client'; import {flushSync} from 'react-dom';
 import {PhaseDrum} from './src/components/PhaseDrum';
 let phase, generation='one', locale='zh', unavailable=false;
 const root=createRoot(document.getElementById('root'));
 window.fixture=(next,options={})=>{phase=next;generation=options.generation??generation;locale=options.locale??locale;unavailable=!!options.unavailable;
 flushSync(()=>root.render(<section className="work-monitor" style={{height:220,width:280}}>
-<header className="work-monitor__heading">工作监控</header><div className="work-monitor__content"><pre>{'合成测试输入\\n\\n模型正在处理测试请求。\\n只使用合成数据。'}</pre></div>
+<header className="work-monitor__heading">工作监控</header><div className="work-monitor__content" tabIndex={0}><pre>{'合成测试输入\\n\\n模型正在处理测试请求。\\n只使用合成数据。'}</pre></div>
 <PhaseDrum phase={phase} locale={locale} generation={generation} unavailable={unavailable}/></section>));};window.fixture();`;
 (async()=>{
   await fs.mkdir(output,{recursive:true});
@@ -90,10 +90,31 @@ flushSync(()=>root.render(<section className="work-monitor" style={{height:220,w
     check((await pos())%4===3,'Rapid changes coalesce into latest real phase');
     await page.evaluate(()=>fixture('stopped'));const stopped=await pos();await page.waitForTimeout(700);
     check(await pos()===stopped,'Stopped state does not run an infinite timer animation');
-    await page.mouse.move(10,10);await drum.evaluate(e=>e.blur());await page.keyboard.press('Tab');await page.waitForTimeout(250);
-    check((await surface.boundingBox()).height===28,'Keyboard focus can inspect without changing phase');
-    await drum.evaluate(e=>e.blur());await page.waitForTimeout(250);
-    check((await surface.boundingBox()).height===6,'Leaving shrinks the surface');
+    const focusState=()=>drum.evaluate(e=>({
+      active:document.activeElement?.className || document.activeElement?.tagName,
+      focused:document.activeElement===e,visible:e.matches(':focus-visible'),hovered:e.matches(':hover'),
+      height:e.querySelector('.phase-drum__window').getBoundingClientRect().height,
+      labelVisible:[...e.querySelectorAll('.phase-drum__label')].some(label=>
+        getComputedStyle(label).opacity==='1' && label.textContent===e.getAttribute('aria-label')),
+      phase:e.dataset.phase,position:Number(e.dataset.position)
+    }));
+    // Dragging leaves the drum as the sequential focus starting point even after
+    // blur(). Start one tab stop earlier so only real keyboard traversal enters it.
+    await page.mouse.move(10,10);
+    await page.locator('.work-monitor__content').focus();await page.waitForTimeout(250);
+    const beforeTab=await focusState();
+    check(beforeTab.active==='work-monitor__content' && !beforeTab.hovered && beforeTab.height===6,
+      'Keyboard traversal starts before the collapsed indicator',beforeTab);
+    await page.keyboard.press('Tab');await page.waitForTimeout(250);
+    const inspected=await focusState();
+    check(inspected.height===28 && inspected.focused && inspected.visible && !inspected.hovered && inspected.labelVisible
+      && inspected.position===stopped && inspected.phase==='stopped','Keyboard focus can inspect without changing phase',inspected);
+    await page.keyboard.press('ArrowRight');
+    check(await pos()===stopped && await drum.getAttribute('data-phase')==='stopped','Focused indicator remains read-only');
+    await page.keyboard.press('Shift+Tab');await page.waitForTimeout(250);
+    const left=await focusState();
+    check(left.active==='work-monitor__content' && left.height===6 && !left.labelVisible && left.position===stopped,
+      'Leaving shrinks the surface',left);
     await page.emulateMedia({reducedMotion:'reduce'});await page.evaluate(()=>fixture('wait-first'));
     check((await pos())%4===1,'Reduced motion jumps directly to actual phase');
     await page.evaluate(()=>fixture('error',{generation:'new'}));

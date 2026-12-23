@@ -4,11 +4,17 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
+
+func whaleSignedOutSlot(p *config.ProviderEntry) bool {
+	return p.Name == whaleStackProvider && p.Kind == "openai" && p.APIKeyEnv == "" &&
+		p.BaseURL == "" && p.ModelsURL == "" && p.BalanceURL == "" && !p.Keyless
+}
 
 // WhaleStackSignOut forgets this device only. It never revokes the shared key
 // remotely, cancels a running task, or deletes conversation files.
@@ -57,11 +63,14 @@ func (a *App) WhaleStackSignOut(requestID string) error {
 		return errors.New("whalestack_signout_storage")
 	}
 	for _, entry := range cfg.Providers {
-		if entry.Name != whaleStackProvider && entry.APIKeyEnv == whaleStackKeyEnv {
+		if entry.Name != whaleStackProvider && strings.EqualFold(entry.APIKeyEnv, whaleStackKeyEnv) {
 			return errors.New("whalestack_signout_shared_credential")
 		}
 	}
 	if entry, ok := cfg.Provider(whaleStackProvider); ok {
+		if !entry.IsWhaleStackAccount() && !whaleSignedOutSlot(entry) {
+			return errors.New("whalestack_signout_provider_conflict")
+		}
 		// Empty binding and endpoint prevent legacy-key and anonymous fallback.
 		// Keep the model references so unrelated settings and sessions stay intact.
 		entry.APIKeyEnv = ""

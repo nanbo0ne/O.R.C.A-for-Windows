@@ -1,5 +1,10 @@
 # Changelog
 
+## Desktop 3.0.26 / 桌面版 3.0.26
+
+- [草稿、模型来源与界面修复 / Drafts, model sources and UI fixes](docs/releases/desktop-v3.0.26.md): first-message indexing, history recovery, account menu, side chat and browser tabs.
+- [Build / 构建](docs/build/desktop-v3.0.26.md) · [Verification / 验收](docs/audits/desktop-v3.0.26-verification.md)
+
 ## Desktop 3.0.25 / 桌面版 3.0.25
 
 - [工作方式重构 / Rebuilt agent workflow](docs/releases/desktop-v3.0.25.md): task context, tool selection, command sessions, retained output and verified progress.

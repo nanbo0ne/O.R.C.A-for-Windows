@@ -24,11 +24,11 @@ func exactAuxiliaryProvider(cfg *config.Config, ref string) (*config.ProviderEnt
 	if ref == "" {
 		return nil, errors.New("auxiliary request has no selected model source")
 	}
-	entry, ok := cfg.ResolveModel(ref)
+	entry, ok := cfg.ResolveExactModel(ref)
 	if qaEnabled() && (!ok || !qaLocalProvider(entry) || !entry.Configured()) {
 		return nil, errQALocalModel
 	}
-	if !ok {
+	if !ok || (entry.IsWhaleStackAccount() && !entry.Configured()) {
 		return nil, fmt.Errorf("selected auxiliary model %q is unavailable; no other source was used", ref)
 	}
 	if isWebBetaModel(entry.Name+"/") && entry.Kind != "deepseekweb-beta" {

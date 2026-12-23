@@ -29,11 +29,12 @@ function install(mock, locale) {
     return {generation,entries:state.entries.filter(e=>e.seq>after),cursor:state.seq,evicted:0,dropped:0,bytes:2000,expired:false};
   };
   mock.MonitorUnsubscribe = async generation => { if(generation===state.generation) state.unsubscribed++; };
-  mock.ContextPanel = async () => ({usedTokens:1200,windowTokens:10000,windowConfirmed:true,totalTokens:96000,
+  const sources = {contextUsedAvailable:true,composition:{ system:120, tools:60, reasoning:300, assistant:180, user:60, tool:480 }};
+  mock.ContextPanel = async () => ({...sources,usedTokens:1200,windowTokens:10000,windowConfirmed:true,totalTokens:96000,
     sessionPromptTokens:90000,sessionCompletionTokens:6000,sessionReasoningTokens:4000,sessionReasoningTokensAvailable:true,
     lastRequestAvailable:true,lastRequestTotalTokens:1400,promptTokens:1000,completionTokens:400,reasoningTokens:300,
     reasoningTokensAvailable:true,requestCount:20,compactRatio:.8,readFiles:[],changedFiles:[]});
-  mock.ContextUsage = async () => ({used:1200,window:10000,windowConfirmed:true,sessionTokens:96000,requestCount:20});
+  mock.ContextUsage = async () => ({...sources,used:1200,window:10000,windowConfirmed:true,sessionTokens:96000,requestCount:20});
 }
 
 function fixtureBrowser(browser, locale) {
@@ -66,16 +67,16 @@ for(let i=0;i<7;i++) {
   const report=qa.newReport('workspace-monitor-integration');
   const browser=await qa.chromium.launch({headless:true,executablePath:qa.executablePath,ignoreDefaultArgs:['--hide-scrollbars']});
   try {
-    for(const style of ['modern','classic']) for(const width of [760,1024,1366,1920]) {
+    for(const style of ['modern','classic']) for(const width of [760,1024,1120,1121,1366,1920]) {
       const locale=width===1920?'en':'zh';
-      const {page,context}=await qa.appPage(fixtureBrowser(browser,locale),report,{url,style,history,width:width<1120?1366:width});
+      const {page,context}=await qa.appPage(fixtureBrowser(browser,locale),report,{url,style,history,language:locale,width:width<=1120?1366:width});
       await qa.panels(page,style,true,false);
       const button=page.locator('.sidebar__navitem').filter({hasText:/工作监控|Work monitor/i});
       await button.click();
       await page.locator('.work-monitor').waitFor();
       await page.waitForFunction(()=>window.__monitorFixture?.polls>0);
       await qa.settle(page);
-      if(width<1120) {
+      if(width<=1120) {
         await page.setViewportSize({width,height:900});
         await page.locator('.work-monitor').waitFor({state:'detached'});
         await page.waitForFunction(()=>window.__monitorFixture.unsubscribed>0);
@@ -115,9 +116,14 @@ for(let i=0;i<7;i++) {
         await page.locator('.context-panel__breakdown').waitFor();
         await qa.settle(page);
         const latest=await page.locator('.context-panel__breakdown').innerText();
-        qa.check(report,latest.includes('1,000') && /\b100\b/.test(latest) && /\b300\b/.test(latest) && latest.includes('1,400'),
-          'Latest request separates visible output and reasoning without double counting',{style,latest});
-        qa.check(report,!latest.includes('96,000'),'Cumulative usage is not placed in latest request breakdown',{style,latest});
+        const sourceRows=await page.locator('.context-panel__legend-row').allTextContents();
+        const parts=await page.locator('.context-panel__usage-segment').evaluateAll(nodes =>
+          nodes.map(n=>({color:getComputedStyle(n).backgroundColor,value:Number(n.style.flexGrow)})));
+        qa.check(report,sourceRows.length===6 && ['10%','5%','25%','15%','5%','40%'].every((n,i)=>sourceRows[i].endsWith(n)),
+          'Context sources use the six current shares, including reasoning and tool output exactly once',{style,sourceRows});
+        qa.check(report,new Set(parts.map(p=>p.color)).size===6 && parts.map(p=>p.value).join() === '120,60,300,180,60,480',
+          'Context bar reflects each source with the correct ratio and distinct color',{style,parts});
+        qa.check(report,!latest.includes('96,000') && !latest.includes('1,400'),'No cumulative or last request sums mixed into the current composition',{style,latest});
         await qa.screenshot(page,report,output,`${style}-${width}-context-usage.png`);
       }
       await context.close();

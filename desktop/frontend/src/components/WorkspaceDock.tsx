@@ -7,10 +7,14 @@ import { SideChatPanel } from "./SideChatPanel";
 
 export type RightDockMode = "context" | "new" | "files" | "changed" | "sideChat" | "browser" | "background";
 type Tool = Exclude<RightDockMode, "new" | "context" | "browser">;
+export type DockTabs = { tools: Tool[]; previous: RightDockMode };
+const emptyTabs: DockTabs = { tools: [], previous: "new" };
 
 type Props = {
   ownerTabId: string;
   mode: RightDockMode;
+  tabs?: DockTabs;
+  onTabsChange: (tabs: DockTabs) => void;
   visible: boolean;
   maximized: boolean;
   narrow: boolean;
@@ -23,39 +27,42 @@ type Props = {
   children: ReactNode;
 };
 
-export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, browserAvailable, obstructed, onBrowserState, onSelect, onCollapse, onMaximize, children }: Props) {
+export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange, visible, maximized, narrow, browserAvailable, obstructed, onBrowserState, onSelect, onCollapse, onMaximize, children }: Props) {
   const t = useT();
-  const [tools, setTools] = useState<Tool[]>([]);
+  const { tools, previous } = tabs;
   const [browser, setBrowser] = useState<BrowserState>();
   const [address, setAddress] = useState("");
   const [opening, setOpening] = useState(false);
   const [problem, setProblem] = useState("");
   const browserRef = useRef<BrowserPanelHandle>(null);
   const stripRef = useRef<HTMLDivElement>(null);
-  const previous = useRef<RightDockMode>("new");
+  const jumpRef = useRef<HTMLInputElement>(null);
+  const focusJump = useRef(false);
   const pending = useRef(false);
   const isOverview = mode === "context";
   const pages = browser?.tabs ?? [];
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
-  const live = useRef(visible);
-  useLayoutEffect(() => {
-    live.current = visible;
-    return () => { live.current = false; };
-  }, [visible]);
   const openTools = mode === "context" || mode === "new" || mode === "browser" || tools.includes(mode) ? tools : [...tools, mode];
+  const currentView = useRef<{ mode: RightDockMode; fallback: Tool | "new" } | null>(null);
+  useLayoutEffect(() => {
+    currentView.current = visible ? { mode, fallback: openTools[openTools.length - 1] ?? "new" } : null;
+    return () => { currentView.current = null; };
+  }, [mode, openTools, visible]);
   const labels = {
     context: t("rightDock.overview"), new: t("dock.new"), files: t("rightDock.files"), changed: t("workspace.changedTab"),
     sideChat: t("rightDock.sideChat"), browser: t("rightDock.browser"), background: t("process.timeline.background"),
   };
   const icons = { files: Files, changed: GitBranch, sideChat: MessageSquareText, browser: Globe, background: Clock, new: Plus };
-  useEffect(() => {
-    if (mode !== "context") previous.current = mode;
-    if (mode !== "new") setProblem("");
-    if (mode !== "context" && mode !== "new" && mode !== "browser") {
-      setTools(now => now.includes(mode) ? now : [...now, mode]);
+  useLayoutEffect(() => {
+    if (mode !== "context" && (previous !== mode || openTools !== tools)) {
+      onTabsChange({ tools: openTools, previous: mode });
     }
-  }, [mode]);
+  }, [mode, previous, openTools, tools, onTabsChange]);
+  useLayoutEffect(() => {
+    // Only an explicit add should focus the address field, not restoring a conversation.
+    if (focusJump.current && visible && !obstructed && mode === "new") jumpRef.current?.focus();
+    focusJump.current = false;
+  }, [mode, visible, obstructed]);
+  useEffect(() => { if (mode !== "new") setProblem(""); }, [mode]);
   useEffect(() => {
     if (browser) onBrowserState(browser);
   }, [browser, onBrowserState]);
@@ -75,20 +82,23 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
   }, [mode, browser?.activeTabId, pages.length, openTools.length, visible]);
 
   const visit = async (op: "new" | "select" | "close", id?: string, url?: string) => {
-    if (pending.current || !browserRef.current) return;
-    const initialMode = mode;
+    if (!visible || pending.current || !browserRef.current) return;
+    const origin = currentView.current;
     pending.current = true;
     setOpening(true);
     setProblem("");
     try {
       const next = await browserRef.current.operate(op, id, url);
-      if (!live.current || modeRef.current !== initialMode) return;
+      const view = currentView.current;
+      // Closing another tool can change the fallback while the bridge is busy.
+      // A delayed creation or selection must not take over a newer view.
+      if (!view || view.mode !== mode || (op !== "close" && view !== origin)) return;
       if (!next || next.error || !next.supported) {
         setProblem(next?.error || t("dock.noBrowser"));
         return;
       }
       if (op === "close") {
-        if (mode === "browser" && !next.tabs.length) onSelect(openTools[openTools.length - 1] ?? "new");
+        if (mode === "browser" && !next.tabs.length) onSelect(view.fallback);
       } else {
         setAddress("");
         onSelect("browser");
@@ -105,7 +115,7 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
   };
   const removeTool = (kind: Tool) => {
     const remaining = openTools.filter(item => item !== kind);
-    setTools(remaining);
+    onTabsChange({ tools: remaining, previous });
     if (mode === kind) onSelect(remaining[remaining.length - 1] ?? (pages.length ? "browser" : "new"));
   };
   const tab = (kind: Exclude<RightDockMode, "context">, key: string, label: string, selected: boolean, show: () => void, close: () => void, busy = false) => {
@@ -128,7 +138,7 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
       <button type="button" className="dock-icon" aria-label={t("dock.closeTab", { name: label })} title={t("dock.closeTab", { name: label })} onClick={close}><X size={14}/></button>
     </div>;
   };
-  const goBack = previous.current === "browser" && !pages.length ? "new" : previous.current;
+  const goBack = previous === "browser" && !pages.length ? tools[tools.length - 1] ?? "new" : previous;
   const action = (title: string, icon: ReactNode, fn: () => void, cls = "") =>
     <button type="button" title={title} aria-label={title} className={"dock-icon " + cls} onClick={fn}>{icon}</button>;
   return <aside className={"workbench-dock workbench-dock--" + mode} hidden={!visible} aria-label={t("rightDock.workbench")}>
@@ -149,7 +159,7 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
           {mode === "new" && tab("new", "new", labels.new, true, () => {}, () => onSelect(openTools[openTools.length - 1] ?? (pages.length ? "browser" : "context")))}
         </div>
       </>}
-      {mode !== "new" && action(t("rightDock.addTab"), <Plus size={17}/>, () => onSelect("new"), "dock-add")}
+      {mode !== "new" && action(t("rightDock.addTab"), <Plus size={17}/>, () => { focusJump.current = true; onSelect("new"); }, "dock-add")}
       {!narrow && action(t(maximized ? "dock.restore" : "dock.maximize"), maximized ? <Minimize2 size={15}/> : <Maximize2 size={15}/>, onMaximize)}
       {action(t("rightDock.close"), <PanelRightClose size={16}/>, onCollapse)}
     </header>
@@ -158,7 +168,7 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
       {mode === "new" && <div className="dock-start">
         <div className="dock-start__content">
           {browserAvailable && <form onSubmit={e => {e.preventDefault(); if (address.trim()) newPage();}}>
-            <Search size={17}/><input autoFocus aria-label={t("dock.jump")} value={address} placeholder={t("dock.jump")} onChange={e => setAddress(e.target.value)}/>
+            <Search size={17}/><input ref={jumpRef} aria-label={t("dock.jump")} value={address} placeholder={t("dock.jump")} onChange={e => setAddress(e.target.value)}/>
           </form>}
           <h3>{t("dock.open")}</h3>
           <div className="dock-start__choices">
@@ -175,7 +185,7 @@ export function WorkspaceDock({ ownerTabId, mode, visible, maximized, narrow, br
       </div>}
       {browserAvailable && ownerTabId && <div hidden={mode !== "browser"} className="dock-surface">
         <BrowserPanel ownerTabId={ownerTabId} visible={visible && mode === "browser"} obstructed={obstructed}
-          panelHandle={browserRef} onSnapshot={setBrowser} onLastClose={() => { if (live.current && modeRef.current === "browser") onSelect("new"); }} />
+          panelHandle={browserRef} onSnapshot={setBrowser} onCloseTab={id => void visit("close", id)} />
       </div>}
       {mode === "browser" && !browserAvailable && <div className="browser-panel__unsupported">{t("dock.noBrowser")}</div>}
       {openTools.includes("sideChat") && <div hidden={mode !== "sideChat"} className="dock-surface"><SideChatPanel tabId={ownerTabId}/></div>}

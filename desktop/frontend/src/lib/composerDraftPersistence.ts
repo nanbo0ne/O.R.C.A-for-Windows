@@ -78,11 +78,7 @@ export function loadComposerDraft(tabId?: string): PersistedComposerDraft | null
   }
 }
 
-export function persistComposerDraft(input: DraftInput, options: PersistComposerDraftOptions = {}): void {
-  if (typeof localStorage === "undefined") {
-    if (options.strict) throw new Error("composer draft storage unavailable");
-    return;
-  }
+function storedDraft(input: DraftInput): string | null {
   const text = input.text;
   const attachments = input.attachments.filter(isRecord)
     .filter((attachment) => attachment.status === "ready")
@@ -99,12 +95,60 @@ export function persistComposerDraft(input: DraftInput, options: PersistComposer
     path: typeof ref.path === "string" ? ref.path : "",
     title: typeof ref.title === "string" ? ref.title : "",
   })).filter((ref) => ref.path);
+  if (!text.trim() && !attachments.length && !workspaceRefs.length && !sessionRefs.length) return null;
+  return JSON.stringify({ text, attachments, workspaceRefs, sessionRefs } satisfies PersistedComposerDraft);
+}
+
+// The v1 draft stays in place until acceptance. Only identity and the same
+// allow-listed fields are tracked in memory, never the expanded submit payload.
+interface DraftSubmission {
+  display: string;
+  snapshot: string | null;
+  confirmation?: Promise<boolean>;
+  onRemountClear?: () => boolean;
+}
+const submissions = new Map<string, DraftSubmission>();
+
+export function beginComposerSubmission(input: DraftInput, display: string) {
+  const key = draftKey(input.tabId);
+  const submission: DraftSubmission = { display: display.trim(), snapshot: storedDraft(input) };
+  submissions.set(key, submission);
+  return {
+    async accepted() {
+      const accepted = await (submission.confirmation ?? true);
+      return accepted && submissions.get(key) === submission;
+    },
+    release() {
+      if (submissions.get(key) === submission) submissions.delete(key);
+    },
+  };
+}
+
+export function composerSubmission(tabId: string, display: string) {
+  const submission = submissions.get(draftKey(tabId));
+  return submission?.display === display && !submission.confirmation ? submission : undefined;
+}
+
+export function observeRestoredSubmission(tabId: string | undefined, clear: () => boolean) {
+  const submission = submissions.get(draftKey(tabId));
+  if (submission) submission.onRemountClear = clear;
+  return () => {
+    if (submission?.onRemountClear === clear) submission.onRemountClear = undefined;
+  };
+}
+
+export function persistComposerDraft(input: DraftInput, options: PersistComposerDraftOptions = {}): void {
+  const key = draftKey(input.tabId);
+  const snapshot = storedDraft(input);
+  const submission = submissions.get(key);
+  if (submission && submission.snapshot !== snapshot) submissions.delete(key);
   try {
-    if (!text.trim() && attachments.length === 0 && workspaceRefs.length === 0 && sessionRefs.length === 0) {
-      localStorage.removeItem(draftKey(input.tabId));
+    if (typeof localStorage === "undefined") {
+      if (options.strict) throw new Error("composer draft storage unavailable");
       return;
     }
-    localStorage.setItem(draftKey(input.tabId), JSON.stringify({ text, attachments, workspaceRefs, sessionRefs } satisfies PersistedComposerDraft));
+    if (snapshot === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, snapshot);
   } catch (error) {
     if (options.strict) throw error;
     // Ordinary typing persistence is best effort and must never block sending.
@@ -112,8 +156,12 @@ export function persistComposerDraft(input: DraftInput, options: PersistComposer
 }
 
 export function clearComposerDraft(tabId?: string): void {
+  const key = draftKey(tabId);
+  const submission = submissions.get(key);
+  submissions.delete(key);
+  if (submission?.onRemountClear?.() === false) return;
   try {
-    localStorage.removeItem(draftKey(tabId));
+    localStorage.removeItem(key);
   } catch {
     /* private mode / no storage */
   }

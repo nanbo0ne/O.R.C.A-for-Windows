@@ -116,11 +116,13 @@ export function UserMessage({
         )}
         <div className="msg__actions msg__actions--user">
           <CopyButton text={displayText || text} label={t("msg.copy")} showLabel={false} className="msg__copy msg__copy--user" />
-          <Tooltip label={t("common.edit")}>
-            <button type="button" className="msg__action msg__action--edit" onClick={() => onEdit?.(displayText || text)} aria-label={t("common.edit")}>
-              <Edit3 size={13} />
-            </button>
-          </Tooltip>
+          {onEdit && (
+            <Tooltip label={t("common.edit")}>
+              <button type="button" className="msg__action msg__action--edit" onClick={() => onEdit(displayText || text)} aria-label={t("common.edit")}>
+                <Edit3 size={13} />
+              </button>
+            </Tooltip>
+          )}
         </div>
       </div>
     </div>

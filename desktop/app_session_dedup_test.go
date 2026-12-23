@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
@@ -56,32 +57,42 @@ func TestCarriedRebuildsKeepOneSession(t *testing.T) {
 	}
 }
 
-// Global blank tabs are independent conversations: every new standalone chat
-// gets its own topic and workspace root instead of reusing another blank tab.
-
-func TestEnsureBlankTabCreatesIndependentGlobalBlankTabs(t *testing.T) {
-	isolateDesktopUserDirs(t)
-
-	app := NewApp()
+func TestEnsureBlankTabReusesOnlyUnsubmittedGlobalDraft(t *testing.T) {
+	app, probe := mainConversationFixture(t)
 	first, err := app.EnsureBlankTab("global", "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	again, err := app.EnsureBlankTab("global", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Draft || !again.Draft || again.ID != first.ID || again.TopicID != first.TopicID || len(app.ListTabs()) != 1 {
+		t.Fatalf("repeated New should select the unsubmitted draft: %+v %+v", first, again)
+	}
+	if topics := loadProjectsFile().GlobalTopics; len(topics) != 0 {
+		t.Fatalf("unsubmitted draft created topics: %v", topics)
+	}
+	tab := mainConversationTab(t, app, first.ID)
+	for i := 0; i < 2; i++ {
+		if err := tab.Ctrl.RunTurn(context.Background(), "synthetic first send"); err != nil {
+			t.Fatal(err)
+		}
+		probe.next(t)
+		waitForAutosaveIdle(t, tab)
+		if topics := loadProjectsFile().GlobalTopics; len(topics) != 1 || topics[0] != first.TopicID || app.ListTabs()[0].Draft {
+			t.Fatalf("accepted turn %d not indexed exactly once: %v", i+1, topics)
+		}
 	}
 	second, err := app.EnsureBlankTab("global", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.ID == first.ID {
-		t.Fatalf("EnsureBlankTab reused global blank tab %q; want independent tab", first.ID)
-	}
-	if first.TopicID == second.TopicID {
-		t.Fatalf("global blank tabs share topic %q", first.TopicID)
+	if !second.Draft || second.ID == first.ID || first.TopicID == second.TopicID || len(app.ListTabs()) != 2 {
+		t.Fatalf("new draft reused a submitted conversation: %+v %+v", first, second)
 	}
 	if first.WorkspaceRoot == "" || first.WorkspaceRoot == second.WorkspaceRoot {
-		t.Fatalf("global blank tabs should have distinct workspace roots: first=%q second=%q", first.WorkspaceRoot, second.WorkspaceRoot)
-	}
-	if tabs := app.ListTabs(); len(tabs) != 2 {
-		t.Fatalf("ListTabs length = %d, want 2: %+v", len(tabs), tabs)
+		t.Fatalf("independent workspace roots: first=%q second=%q", first.WorkspaceRoot, second.WorkspaceRoot)
 	}
 }
 
@@ -127,8 +138,8 @@ func TestEnsureBlankTabDoesNotReuseExistingGlobalSidebarBlankTopic(t *testing.T)
 	if meta.TopicID == topic.ID {
 		t.Fatalf("EnsureBlankTab reused global topic %q; want fresh independent topic", topic.ID)
 	}
-	if topics := loadProjectsFile().GlobalTopics; len(topics) != 2 {
-		t.Fatalf("global topics length = %d, want 2: %v", len(topics), topics)
+	if topics := loadProjectsFile().GlobalTopics; len(topics) != 1 || topics[0] != topic.ID || !meta.Draft {
+		t.Fatalf("new draft should not change the existing topic index: %v", topics)
 	}
 }
 

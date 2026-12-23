@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, Folder, FolderOpen, Search, Sparkles, X } from "lucide-react";
+import { ArrowUpRight, Folder, FolderOpen, FilePenLine, Globe, Search, Sparkles, X } from "lucide-react";
 import { app } from "../lib/bridge";
-import type { ProjectNode } from "../lib/types";
+import { loadComposerDraft } from "../lib/composerDraftPersistence";
+import type { ProjectNode, TabMeta } from "../lib/types";
 import { useT } from "../lib/i18n";
 import { useMountTransition } from "../lib/useMountTransition";
 
@@ -37,16 +38,19 @@ export function NewSessionChooser({
   open,
   onClose,
   onChoose,
+  onResumeDraft,
   onPickProjectFolder,
 }: {
   open: boolean;
   onClose: () => void;
   onChoose: (scope: NewSessionScope, workspaceRoot: string) => Promise<void> | void;
+  onResumeDraft: (tabId: string) => Promise<void>;
   onPickProjectFolder: () => Promise<void> | void;
 }) {
   const t = useT();
   const { mounted, status } = useMountTransition(open, 180);
   const [projects, setProjects] = useState<ProjectChoice[]>([]);
+  const [drafts, setDrafts] = useState<Array<{ tab: TabMeta; preview: string }>>([]);
   const [query, setQuery] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -57,6 +61,17 @@ export function NewSessionChooser({
     setQuery("");
     setBusyKey(null);
     requestAnimationFrame(() => searchRef.current?.focus());
+    setDrafts([]);
+    void app.ListTabs().then((tabs) => {
+      if (cancelled) return;
+      setDrafts((tabs ?? []).flatMap(tab => {
+        if (!tab.draft || tab.active) return [];
+        const saved = loadComposerDraft(tab.id);
+        const preview = saved?.text.trim() || tab.goal?.trim() || "";
+        if (!preview && !tab.draftHasPages && !saved?.attachments.length && !saved?.sessionRefs.length && !saved?.workspaceRefs.length) return [];
+        return [{ tab, preview: preview.replace(/\s+/g, " ").slice(0, 120) }];
+      }));
+    }).catch(() => { /* Drafts are optional; the folder picker still works. */ });
     void app.ListProjectTree()
       .then((nodes) => {
         if (!cancelled) setProjects(collectProjects(Array.isArray(nodes) ? nodes : []));
@@ -89,26 +104,18 @@ export function NewSessionChooser({
 
   if (!mounted) return null;
 
-  const choose = async (scope: NewSessionScope, workspaceRoot: string, key: string) => {
+  const runChoice = async (key: string, action: () => Promise<void> | void) => {
     if (busyKey !== null) return;
     setBusyKey(key);
     try {
-      await onChoose(scope, workspaceRoot);
+      await action();
     } finally {
       setBusyKey(null);
     }
   };
 
-  const pickProjectFolder = async () => {
-    if (busyKey !== null) return;
-    setBusyKey("pick-project");
-    try {
-      await onPickProjectFolder();
-      onClose();
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const choose = (scope: NewSessionScope, workspaceRoot: string, key: string) =>
+    runChoice(key, () => onChoose(scope, workspaceRoot));
 
   return (
     <div className="new-session-backdrop" data-state={status} onMouseDown={onClose}>
@@ -137,6 +144,31 @@ export function NewSessionChooser({
           </span>
           <ArrowUpRight size={16} />
         </button>
+
+        {!query.trim() && drafts.length > 0 && (
+          <>
+            <div className="new-session__section-title">{t("newSession.resumeDraft")}</div>
+            <div className="new-session__projects new-session__drafts">
+              {drafts.map(({ tab, preview }) => (
+                <button
+                  key={tab.id}
+                  className="new-session__project"
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void runChoice(tab.id, () => onResumeDraft(tab.id))}
+                >
+                  <span className="new-session__icon">
+                    {tab.draftHasPages ? <Globe size={16} /> : <FilePenLine size={16} />}
+                  </span>
+                  <span className="new-session__body">
+                    <strong>{preview || (tab.draftHasPages ? t("newSession.browserDraft") : t("newSession.attachmentDraft"))}</strong>
+                    <span>{tab.scope === "project" ? tab.workspaceRoot : t("newSession.independent")}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
 
         <div className="new-session__search">
           <Search size={15} />
@@ -171,7 +203,7 @@ export function NewSessionChooser({
           )}
         </div>
 
-        <button type="button" className="new-session__folder" disabled={busyKey !== null} onClick={() => void pickProjectFolder()}>
+        <button type="button" className="new-session__folder" disabled={busyKey !== null} onClick={() => void runChoice("pick-project", onPickProjectFolder)}>
           <FolderOpen size={16} />
           <span>{t("newSession.pickProjectFolder")}</span>
         </button>

@@ -14,7 +14,7 @@ interface Props {
   onTaskStateChange?: (state: string) => void;
   onSnapshot?: (state: BrowserState) => void;
   panelHandle?: Ref<BrowserPanelHandle>;
-  onLastClose?: () => void;
+  onCloseTab?: (id: string) => void;
 }
 
 const emptyBrowserState: BrowserState = { supported: false, tabs: [], activeTabId: "", busy: false, downloads: [], uploads: [] };
@@ -66,7 +66,7 @@ export function normalizeBrowserState(input: BrowserState | null | undefined): B
   };
 }
 
-export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskStateChange, onSnapshot, panelHandle, onLastClose }: Props) {
+export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskStateChange, onSnapshot, panelHandle, onCloseTab }: Props) {
   const t = useT();
   const [snapshot, setSnapshot] = useState({ owner: ownerTabId, state: emptyBrowserState });
   // Effects from the first render after an owner change must not activate the
@@ -92,7 +92,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   const stateRequest = useRef<{ owner: string; generation: number; promise: Promise<void> } | null>(null);
   const pollRequest = useRef<{ owner: string; promise: Promise<void> } | null>(null);
   const commandRequest = useRef<{ owner: string; promise: Promise<BrowserState | undefined> } | null>(null);
-  const initialActivationRequest = useRef<{ owner: string; promise: Promise<void> } | null>(null);
+  const initialActivationRequest = useRef<{ owner: string; dispatched: boolean } | null>(null);
   const [activationFailed, setActivationFailed] = useState(false);
   const [activatedOwner, setActivatedOwner] = useState("");
   const panelRef = useRef<HTMLDivElement>(null);
@@ -194,6 +194,17 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   }), [command]);
   useEffect(() => { onSnapshot?.(state); }, [onSnapshot, state]);
   useEffect(() => { void refresh(); }, [refresh]);
+  useLayoutEffect(() => {
+    if (visible) return;
+    // A queued handoff is safe to abandon; a dispatched creation must not be replayed.
+    if (!initialActivationRequest.current?.dispatched) initialActivationRequest.current = null;
+    // A hidden panel stays mounted. Re-arm only after the last page is gone,
+    // never during the close itself or on a failed/unknown snapshot.
+    if (activatedOwner === ownerTabId && state.supported && !state.error && !state.tabs.length) {
+      initialActivationRequest.current = null;
+      setActivatedOwner("");
+    }
+  }, [visible, activatedOwner, ownerTabId, state.supported, state.error, state.tabs.length]);
   useEffect(() => {
     if (!visible || state.approval || !state.supported || !ownerTabId || activatedOwner === ownerTabId) return;
     // A live document only needs a viewport. Selecting it again races the
@@ -205,16 +216,17 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     }
     if (state.busy || activationFailed || initialActivationRequest.current?.owner === ownerTabId) return;
     const tabId = state.activeTabId || state.tabs[0]?.id;
-    const promise = (async () => {
-      await waitForDesktopTab();
-      if (!mountedRef.current || ownerRef.current !== ownerTabId) return;
+    const request = { owner: ownerTabId, dispatched: false };
+    initialActivationRequest.current = request;
+    void waitForDesktopTab().then(async () => {
+      if (!mountedRef.current || ownerRef.current !== ownerTabId || initialActivationRequest.current !== request) return;
+      request.dispatched = true;
       const next = await command(tabId ? "select" : "new", undefined, {}, tabId);
-      if (!mountedRef.current || ownerRef.current !== ownerTabId || activatedOwner === ownerTabId) return;
+      if (!mountedRef.current || ownerRef.current !== ownerTabId || initialActivationRequest.current !== request) return;
       // A lost acknowledgement may still have created a real tab. Never replay
       // that side effect on a timer; reconcile state before an explicit retry.
       if (!next?.supported || !next.activeTabId || next.error) setActivationFailed(true);
-    })();
-    initialActivationRequest.current = { owner: ownerTabId, promise };
+    });
   }, [activationFailed, activatedOwner, command, ownerTabId, state.activeTabId, state.approval, state.busy, state.manualOpen, state.pageReady, state.supported, state.tabs, state.taskState, visible]);
   useEffect(() => {
     const update = () => setVisibilityRevision((value) => value + 1);
@@ -399,7 +411,12 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     try { await command("upload-approve", upload.id, {}, upload.tabId); }
     finally { if (ownerRef.current === requestOwner) setNativeCovered(false); }
   };
+  const closeTab = (id: string) => {
+    if (onCloseTab) onCloseTab(id);
+    else void command("close", undefined, {}, id);
+  };
   const onPanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (!visible || obstructed) return;
     if (event.key === "Escape" && (pendingAction || clearPrompt)) {
       event.preventDefault();
       event.stopPropagation();
@@ -422,7 +439,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     const handled: Record<string, () => void> = {
       l: () => { const input = panelRef.current?.querySelector<HTMLInputElement>(".browser-panel__address input"); input?.focus(); input?.select(); },
       t: () => { void command("new"); },
-      w: () => { if (active) void command("close", undefined, {}, active.id).then(next => { if (next?.tabs.length === 0) onLastClose?.(); }); },
+      w: () => { if (active && !event.repeat) closeTab(active.id); },
       r: () => { if (state.manualOpen) openSaved(); else void command("reload"); },
       f: () => {
         setToolRow("find");
@@ -443,7 +460,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
     {!panelHandle && <div className="browser-panel__tabstrip" role="tablist" aria-label={t("browser.tabs")}>
       {state.tabs.map((tab) => <div className={`browser-panel__tab${tab.id === state.activeTabId ? " browser-panel__tab--active" : ""}`} key={tab.id}>
         <button type="button" role="tab" aria-selected={tab.id === state.activeTabId} title={tab.title || tab.url} onClick={() => void command("select", undefined, {}, tab.id)}>{tab.title || tab.url || t("browser.newTab")}</button>
-        <button type="button" className="browser-panel__icon" aria-label={t("browser.closeTab")} title={t("browser.closeTab")} onClick={() => void command("close", undefined, {}, tab.id)}><X size={13} /></button>
+        <button type="button" className="browser-panel__icon" aria-label={t("browser.closeTab")} title={t("browser.closeTab")} onClick={() => closeTab(tab.id)}><X size={13} /></button>
       </div>)}
       <button type="button" className="browser-panel__icon" title={t("browser.newTab")} aria-label={t("browser.newTab")} onClick={() => void command("new")}><Plus size={15} /></button>
     </div>}

@@ -960,7 +960,7 @@ func TestListProjectTreeShowsEmptyGlobalWhenNoProjects(t *testing.T) {
 	}
 }
 
-func TestSwitchWorkspaceRegistersDefaultTopicInProjectTree(t *testing.T) {
+func TestSwitchWorkspaceRegistersFolderButNotUnsentTopic(t *testing.T) {
 	isolateDesktopUserDirs(t)
 
 	projectRoot := t.TempDir()
@@ -978,19 +978,12 @@ func TestSwitchWorkspaceRegistersDefaultTopicInProjectTree(t *testing.T) {
 	if got := nodes[0].Root; got != projectRoot {
 		t.Fatalf("project root = %q, want %q", got, projectRoot)
 	}
-	if len(nodes[0].Children) != 1 {
-		t.Fatalf("project children len = %d, want 1: %+v", len(nodes[0].Children), nodes[0].Children)
-	}
-	child := nodes[0].Children[0]
-	if got := child.Label; got != defaultTopicTitle {
-		t.Fatalf("default topic label = %q, want %q", got, defaultTopicTitle)
-	}
-	if strings.TrimSpace(child.TopicID) == "" {
-		t.Fatalf("default topic ID should be persisted in the project tree: %+v", child)
+	if len(nodes[0].Children) != 0 {
+		t.Fatalf("unsubmitted project draft should not appear in sidebar: %+v", nodes[0].Children)
 	}
 	tabs := app.ListTabs()
-	if len(tabs) != 1 || tabs[0].TopicID != child.TopicID {
-		t.Fatalf("opened tab should use the persisted topic, tabs=%+v child=%+v", tabs, child)
+	if len(tabs) != 1 || !tabs[0].Draft || tabs[0].WorkspaceRoot != projectRoot || tabs[0].TopicID == "" || tabs[0].TopicTitle != defaultTopicTitle {
+		t.Fatalf("expected a usable draft inside the new project: %+v", tabs)
 	}
 }
 

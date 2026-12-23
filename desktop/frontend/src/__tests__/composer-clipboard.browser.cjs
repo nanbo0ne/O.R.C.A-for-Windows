@@ -7,7 +7,7 @@ const { build } = require('esbuild');
 const { chromium } = require('playwright');
 
 const frontend = path.resolve(__dirname, '../..');
-const output = path.join(frontend, '.tmp/composer-clipboard-evidence');
+const output = process.argv[3] || path.join(frontend, '.tmp/composer-clipboard-evidence');
 const fixtureSource = `
 import React from 'react';
 import {createRoot} from 'react-dom/client';
@@ -120,8 +120,17 @@ async function buildFixture() {
     loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl', '.png': 'dataurl' },
     plugins: [{ name: 'synthetic-bridge-only', setup(builder) {
       builder.onResolve({ filter: /(^|\/)bridge$/ }, () => ({ path: 'synthetic-bridge', namespace: 'fixture' }));
-      builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents:
-        'export const app = new Proxy({}, {get: (_, name) => (...args) => window.__composerFixture.bridge(name, args)}); export const onFilesDropped = () => () => {}; export const onEvent = () => {throw new Error("Unexpected event subscription")}; export const onReady = onEvent; export const onRuntimeSwitchProgress = onEvent; export const onWelcomeSuggestions = onEvent; export const openExternal = () => {throw new Error("External navigation forbidden")};', loader: 'js' }));
+      builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: `
+        export const app = new Proxy({}, {get: (_, name) => (...args) => window.__composerFixture.bridge(name, args)});
+        export const onFilesDropped = () => () => {};
+        export const onEvent = () => { throw new Error("Unexpected event subscription"); };
+        export const onReady = onEvent;
+        export const onRuntimeSwitchProgress = onEvent;
+        export const onWelcomeSuggestions = onEvent;
+        export const activateDesktopTab = () => { throw new Error("Unexpected desktop tab activation"); };
+        export const replyToApproval = () => { throw new Error("Unexpected approval reply"); };
+        export const openExternal = () => { throw new Error("External navigation forbidden"); };
+      `, loader: 'js' }));
     } }],
   });
   return new Map(result.outputFiles.map(file => ['/' + path.basename(file.path), file.text]));

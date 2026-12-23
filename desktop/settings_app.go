@@ -698,8 +698,7 @@ func sameConfigPath(a, b string) bool {
 }
 
 // rebuild tears down the controller and rebuilds it from the (just-changed)
-// config, carrying the conversation forward. It keeps the active model if it
-// still resolves; otherwise it falls back to the new default. Mirrors SetModel.
+// config, carrying the conversation forward only on the selected source.
 func (a *App) rebuild() error {
 	if a.ctx == nil {
 		return nil
@@ -717,10 +716,10 @@ func (a *App) rebuildSettingsTab(tab *WorkspaceTab, generation uint64) error {
 	return a.rebuildSettingsTabLocked(tab, generation, "")
 }
 
-// Caller holds runtimeMu. A QA tab may have a pinned conversation but no
-// controller when the user explicitly selects its first usable model.
+// Caller holds runtimeMu. A tab can have a pinned conversation but no
+// controller when the user explicitly selects a usable model.
 func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, requestedModel string) error {
-	if !a.tabRuntimeGenerationCurrent(tab, generation) {
+	if !a.bindTabSinkForBuild(tab, generation) {
 		return nil
 	}
 	success := false
@@ -744,11 +743,11 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 		_ = oldCtrl.Snapshot()
 		carried = oldCtrl.History()
 	}
+	if requestedModel != "" {
+		model = requestedModel
+	}
 	if cfg, err := config.LoadForRoot(entry.WorkspaceRoot); err == nil {
 		if qaEnabled() {
-			if requestedModel != "" {
-				model = requestedModel
-			}
 			model = qaTabModel(cfg, model)
 			if requestedModel != "" && model != requestedModel {
 				return a.tabBuildFailed(tab, generation, errQALocalModel)
@@ -763,24 +762,30 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 					return a.tabBuildFailed(tab, generation, err)
 				}
 			}
-		}
-		if resolved, fallback, ok := cfg.ResolveModelWithFallback(model); ok {
-			if fallback && strings.TrimSpace(model) != "" {
-				a.noticeForTab(tab.ID, fmt.Sprintf("model %q is no longer available; switched to %s", model, resolved))
+		} else {
+			resolved, resolveErr := a.tabModelSelection(cfg, model)
+			if resolveErr != nil {
+				return a.tabBuildFailed(tab, generation, resolveErr)
 			}
 			model = resolved
+			if oldCtrl == nil && entry.Scope != scopeAutomation {
+				restored, prevPath, err = recoverDesktopConversation(entry)
+				if err != nil {
+					return a.tabBuildFailed(tab, generation, err)
+				}
+			}
 		}
 		if entry, ok := cfg.ResolveModel(model); ok {
 			effortOverride = compatibleTabEffort(entry, effortOverride)
 		}
-	} else if qaEnabled() {
+	} else {
 		return a.tabBuildFailed(tab, generation, err)
 	}
 	opts := boot.Options{
 		Model:          model,
 		EffortOverride: effortOverride,
 	}
-	if qaEnabled() && oldCtrl == nil {
+	if oldCtrl == nil && (qaEnabled() || prevPath != "") {
 		opts.SessionDir = tabPinnedSessionDir(prevPath)
 	}
 	built, err := a.prepareTabController(tab, opts)
@@ -789,8 +794,12 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 	}
 	ctrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, ctrl.SessionDir(), ctrl.Label())
+	var telemetry tabTelemetrySnapshot
 	if restored != nil {
 		ctrl.Resume(restored, path)
+		if !qaEnabled() && path != "" {
+			telemetry = loadTelemetry(path + ".telemetry.json")
+		}
 	} else {
 		resumeWithControllerSystem(ctrl, carried, path, oldCtrl)
 	}
@@ -805,16 +814,19 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 		return nil
 	}
 	built.installLocked(tab)
+	if restored != nil && !qaEnabled() && path != "" {
+		tab.restoreSessionTelemetryLocked(ctrl, telemetry)
+	}
 	tab.qaAwaitingModel = false
 	tab.model = model
 	tab.effort = cloneStringPtr(effortOverride)
 	tab.Label = ctrl.Label()
 	tab.StartupErr = ""
 	tab.Ready = true
+	if requestedModel != "" {
+		a.rememberConversationPrefsLocked(tab)
+	}
 	if qaEnabled() {
-		if requestedModel != "" {
-			a.rememberConversationPrefsLocked(tab)
-		}
 		tab.persistInstalledPathLocked(path)
 	}
 	a.saveTabsLocked()
@@ -839,7 +851,7 @@ func (a *App) SetDefaultModel(ref string) error {
 	prev := tab.model
 	tab.model = ref
 	if err := a.applyConfigChange(func(c *config.Config) error {
-		resolved, err := selectableDesktopModelRef(c, ref)
+		resolved, err := a.selectableDesktopModelRef(c, ref)
 		if err != nil {
 			return err
 		}
@@ -857,7 +869,7 @@ func (a *App) SetDefaultModel(ref string) error {
 func (a *App) SetPlannerModel(ref string) error {
 	return a.applyConfigChange(func(c *config.Config) error {
 		if ref != "" {
-			resolved, err := selectableDesktopModelRef(c, ref)
+			resolved, err := a.selectableDesktopModelRef(c, ref)
 			if err != nil {
 				return err
 			}
@@ -873,7 +885,7 @@ func (a *App) SetSubagentModel(ref string) error {
 	return a.applyConfigChange(func(c *config.Config) error {
 		ref = strings.TrimSpace(ref)
 		if ref != "" {
-			resolved, err := selectableDesktopModelRef(c, ref)
+			resolved, err := a.selectableDesktopModelRef(c, ref)
 			if err != nil {
 				return err
 			}
@@ -884,8 +896,8 @@ func (a *App) SetSubagentModel(ref string) error {
 	})
 }
 
-func selectableDesktopModelRef(c *config.Config, ref string) (string, error) {
-	entry, ok := c.ResolveModel(ref)
+func (a *App) selectableDesktopModelRef(c *config.Config, ref string) (string, error) {
+	entry, ok := a.resolveDesktopModel(c, ref)
 	if qaEnabled() && (!ok || !qaLocalProvider(entry)) {
 		return "", errQALocalModel
 	}
@@ -992,6 +1004,9 @@ func (a *App) SaveProvider(p ProviderView) error {
 	if qaEnabled() {
 		return a.qaSaveProviderForm(p)
 	}
+	if reservedAccountProvider(p) {
+		return fmt.Errorf("account providers are managed through account sign-in")
+	}
 	err := a.applyConfigChange(func(c *config.Config) error { return applyProviderView(c, p) })
 	if err == nil {
 		refs := make([]string, 0, len(p.Models))
@@ -1071,6 +1086,9 @@ func (a *App) UpdateProviderModels(name string, models []string, defaultModel st
 		if qaEnabled() && !qaLocalProvider(p) {
 			return errQALocalModel
 		}
+		if !qaEnabled() && reservedAccountProvider(ProviderView{Name: p.Name, Kind: p.Kind, APIKeyEnv: p.APIKeyEnv}) {
+			return fmt.Errorf("account models must be refreshed through the signed-in account")
+		}
 		models = chatProviderModels(models)
 		if len(models) == 0 {
 			return fmt.Errorf("update provider models: provider %q returned no chat models", name)
@@ -1142,6 +1160,9 @@ func (a *App) AddOfficialProviderAccess(kind, key string) error {
 func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 	if qaEnabled() && !qaLocalView(p) {
 		return nil, errQALocalModel
+	}
+	if !qaEnabled() && reservedAccountProvider(p) {
+		return nil, fmt.Errorf("account models must be refreshed through the signed-in account")
 	}
 	e := config.ProviderEntry{
 		Name:      p.Name,
@@ -1229,6 +1250,13 @@ type providerRemovalTab struct {
 	ctrl *control.Controller
 }
 
+// Deleting access is not consent to send an existing conversation elsewhere.
+// Only a proven empty tab can inherit the new default.
+func canRetargetEmptyTab(tab *WorkspaceTab) bool {
+	return !tab.runtimeReconfiguring && tab.pendingSubmitCount == 0 &&
+		len(tab.pendingRuntimeSubmits) == 0 && unusedAccountTab(tab.Ctrl)
+}
+
 func providerAccessFallbackRef(c *config.Config, name string) string {
 	name = strings.TrimSpace(name)
 	for _, candidate := range c.Desktop.ProviderAccess {
@@ -1290,6 +1318,10 @@ func (a *App) removeBuiltInProviderAccessAndRetargetTabs(name string) error {
 			if tab.Ctrl != nil && tab.Ctrl.Running() {
 				a.mu.RUnlock()
 				return fmt.Errorf("finish or cancel conversations using %q before removing the provider access", name)
+			}
+			if !canRetargetEmptyTab(tab) {
+				a.mu.RUnlock()
+				return fmt.Errorf("switch or close conversations using %q before removing access", name)
 			}
 			affected = append(affected, providerRemovalTab{id: id, ctrl: tab.Ctrl})
 		}
@@ -1365,6 +1397,10 @@ func (a *App) deleteProviderAndRetargetTabs(name string) error {
 			a.mu.RUnlock()
 			return fmt.Errorf("finish or cancel conversations using %q before deleting the provider", name)
 		}
+		if !canRetargetEmptyTab(tab) {
+			a.mu.RUnlock()
+			return fmt.Errorf("switch or close conversations using %q before deleting the provider", name)
+		}
 		affected = append(affected, providerRemovalTab{id: id, ctrl: tab.Ctrl})
 	}
 	a.mu.RUnlock()
@@ -1428,6 +1464,9 @@ func (a *App) SetProviderKey(apiKeyEnv, value string) error {
 	if strings.TrimSpace(apiKeyEnv) == "" {
 		return fmt.Errorf("this provider has no api_key_env set")
 	}
+	if strings.EqualFold(strings.TrimSpace(apiKeyEnv), whaleStackKeyEnv) {
+		return fmt.Errorf("account credentials are managed through account sign-in")
+	}
 	if err := upsertDotEnv(apiKeyEnv, value); err != nil {
 		return err
 	}
@@ -1448,6 +1487,9 @@ func (a *App) ClearProviderKey(apiKeyEnv string) error {
 	}
 	if strings.TrimSpace(apiKeyEnv) == "" {
 		return fmt.Errorf("this provider has no api_key_env set")
+	}
+	if strings.EqualFold(strings.TrimSpace(apiKeyEnv), whaleStackKeyEnv) {
+		return fmt.Errorf("account credentials are managed through account sign-out")
 	}
 	if err := removeDotEnv(apiKeyEnv); err != nil {
 		return err
@@ -1609,7 +1651,7 @@ func (a *App) SetAutoReviewModel(ref string) error {
 	return a.applyConfigChange(func(c *config.Config) error {
 		ref = strings.TrimSpace(ref)
 		if ref != "" {
-			resolved, err := selectableDesktopModelRef(c, ref)
+			resolved, err := a.selectableDesktopModelRef(c, ref)
 			if err != nil {
 				return err
 			}
@@ -1827,7 +1869,7 @@ func (a *App) SetAutomationModel(modelRef string) error {
 	if err != nil {
 		return err
 	}
-	entry, ok := cfg.ResolveModel(modelRef)
+	entry, ok := a.resolveDesktopModel(cfg, modelRef)
 	if !ok || !modelProviderAccessAllowed(providerAccessSet(cfg.Desktop.ProviderAccess), entry.Name) {
 		return fmt.Errorf("unknown or unavailable automation model %q", modelRef)
 	}
@@ -1883,8 +1925,8 @@ func (a *App) rebuildAutomationTabModelWhenIdle(tab *WorkspaceTab, modelRef stri
 			if err != nil {
 				return
 			}
-			latest, _, ok := cfg.ResolveModelWithFallback(cfg.Bot.Model)
-			if !ok || latest != modelRef {
+			latest, ok := a.resolveDesktopModel(cfg, cfg.Bot.Model)
+			if !ok || latest.Name+"/"+latest.Model != modelRef {
 				return
 			}
 			a.rebuildAutomationTabModel(tab, modelRef, ctrl)
@@ -1924,8 +1966,8 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: %v", err))
 		return nil
 	}
-	resolved, _, ok := cfg.ResolveModelWithFallback(modelRef)
-	if !ok || resolved != modelRef {
+	resolved, ok := a.resolveDesktopModel(cfg, modelRef)
+	if !ok || resolved.Name+"/"+resolved.Model != modelRef {
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: model %q is unavailable", modelRef))
 		return nil
 	}

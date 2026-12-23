@@ -2151,6 +2151,38 @@ a[href] {
   color: var(--err);
   border-bottom: 1px solid var(--border-soft);
 }
+.banner--model {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text);
+}
+
+.banner--model > span {
+  flex: 1 1 260px;
+  overflow-wrap: anywhere;
+}
+
+.banner--model > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+}
+
+.banner--model > button:hover {
+  background: var(--accent-soft);
+}
+
 .banner--success {
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-elev));
   color: var(--accent);
@@ -7848,6 +7880,7 @@ a[href] {
   position: relative;
   width: min(720px, 94vw);
   max-height: min(760px, 88vh);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -8027,6 +8060,10 @@ a[href] {
   max-height: 280px;
   overflow-y: auto;
   padding-right: 2px;
+}
+
+.new-session__drafts {
+  max-height: 136px;
 }
 
 .new-session__project {
@@ -10016,11 +10053,15 @@ a[href] {
 }
 
 .account-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
+  /* Keep the static position below the capsule, outside classic chrome's overflow clip. */
+  position: fixed;
+  margin-top: 6px;
   z-index: var(--z-local-popover);
-  width: 272px;
+  width: min(272px, calc(100vw - 16px));
+  max-height: calc(100dvh - var(--app-chrome-height) - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -10030,10 +10071,20 @@ a[href] {
   font-size: 12.5px;
 }
 
+@media (max-width: 480px) {
+  .account-popover {
+    left: 8px;
+  }
+}
+
 .account-popover__head {
   display: flex;
   align-items: center;
   gap: 9px;
+}
+
+.account-popover__identity {
+  min-width: 0;
 }
 
 .account-popover__avatar {
@@ -10081,6 +10132,10 @@ a[href] {
 }
 
 .account-popover__chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 7px;
   border: 1px solid var(--border-soft);
   border-radius: 999px;
@@ -10104,6 +10159,7 @@ a[href] {
 
 .account-popover__row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -10159,6 +10215,10 @@ a[href] {
 }
 
 .account-popover__secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   width: 100%;
   margin-top: 10px;
   border-color: var(--border-soft);
@@ -17607,7 +17667,9 @@ a[href] {
 .side-chat {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  overflow-wrap: anywhere;
   background: var(--bg);
 }
 
@@ -17658,6 +17720,7 @@ a[href] {
 
 .side-chat__messages {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 14px;
@@ -17686,6 +17749,7 @@ a[href] {
 }
 
 .side-chat__bubble {
+  min-width: 0;
   max-width: 86%;
   padding: 9px 10px;
   border: 1px solid var(--border-soft);
@@ -17694,11 +17758,98 @@ a[href] {
   color: var(--fg);
   font-size: 13px;
   line-height: 1.5;
+  user-select: text;
+}
+
+.side-chat__msg--assistant .side-chat__bubble {
+  max-width: 100%;
+}
+
+.side-chat__bubble .md {
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: normal;
+  line-height: 1.6;
+}
+
+.side-chat__bubble .md :is(p, ul, ol, blockquote, table, .code-block) {
+  margin: 0 0 8px;
+}
+
+.side-chat__bubble .md :is(ul, ol) {
+  padding-left: 1.5em;
+}
+
+.side-chat__bubble .md blockquote {
+  padding: 2px 8px;
+}
+
+.side-chat__bubble .md :is(h1, h2, h3, h4, h5, h6) {
+  margin: 12px 0 6px;
+  font-size: 1.08em;
+}
+
+.side-chat__bubble .md > :first-child {
+  margin-top: 0;
+}
+
+.side-chat__bubble .md > :last-child {
+  margin-bottom: 0;
+}
+
+.side-chat__bubble .md-code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+.side-chat__bubble .md img {
+  max-width: 100%;
+  height: auto;
+}
+
+.side-chat__bubble .md :is(table, .katex-display, .code) {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+
+.side-chat__bubble .md table {
+  font-size: inherit;
+}
+
+.side-chat__bubble .md :not(.katex-display) > .katex {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+}
+
+.side-chat__bubble .code-block {
+  background: var(--bg-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+}
+
+.side-chat__bubble .code-block > .tooltip-trigger {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 4px 0;
+}
+
+.side-chat__bubble .code-block__copy {
+  position: static;
+  opacity: 1;
+}
+
+.side-chat__bubble .code {
+  margin: 0;
+  padding: 4px 8px 8px;
+  border: 0;
+  font-size: 0.92em;
+}
+
 .side-chat__msg--user .side-chat__bubble {
+  white-space: pre-wrap;
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-elev));
   border-color: color-mix(in srgb, var(--accent) 24%, var(--border-soft));
 }
@@ -17708,6 +17859,8 @@ a[href] {
 }
 
 .side-chat__error {
+  max-height: 25%;
+  overflow: auto;
   margin: 10px 14px 0;
   padding: 8px 10px;
   border-radius: 7px;
@@ -17726,6 +17879,8 @@ a[href] {
 }
 
 .side-chat__composer textarea {
+  min-width: 0;
+  width: 100%;
   min-height: 42px;
   max-height: 120px;
   resize: vertical;
@@ -23421,7 +23576,17 @@ a[href] {
   background: var(--bg);
 }
 .app-chrome__browser-toggle { right: calc(var(--chrome-right-toggle-offset) + var(--chrome-toggle-size)); }
-:root[data-ui-style="classic"] .app--windows .app-chrome__browser-toggle { right: calc(var(--chrome-right-toggle-offset) + var(--chrome-toggle-size) + 138px); }
+/* Windows chrome already reserves the panel toggle and any preview controls in its padding. */
+:root[data-ui-style="classic"] .app--windows .app-chrome__browser-toggle {
+  position: relative;
+  inset: auto;
+  flex: none;
+}
+@media (min-width: 821px) and (max-width: 1024px) {
+  :root[data-ui-style="classic"] .app-chrome--windows-controls:has(.app-chrome__browser-toggle) .app-chrome__action {
+    padding-inline: 2px;
+  }
+}
 .browser-task-status { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 210px; color: var(--fg-dim); font-size: 11px; }
 .browser-task-status span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-task-status button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 26px; width: 26px; height: 26px; padding: 0; color: inherit; background: var(--bg-soft); border: 1px solid var(--border-soft); border-radius: 4px; cursor: pointer; }

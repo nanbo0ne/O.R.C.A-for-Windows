@@ -35,17 +35,23 @@ async function run() {
           { kind: 'notice', level: 'info', text: 'Synthetic pending status.' }]);
         const group = page.locator('.timeline-process-group').last();
         const label = group.locator('.timeline-process-group__label');
-        check(report, (await label.innerText()) === (language === 'zh' ? '\u6b63\u5728\u601d\u8003' : 'Thinking'), 'Live heading remains live', { style, language });
+        check(report, (await label.innerText()) === (language === 'zh' ? '工作过程' : 'Work details') &&
+          await group.locator('.process-activity-label[role="status"]').isVisible(), 'Live group carries its activity status', {style,language});
         await events(page, [{ kind: 'notice', level: 'warn', text: 'Synthetic missing explicit turn record.' },
           { kind: 'turn_done', turnId: 'synthetic-protocol', outcome: 'failed', success: false }]);
         const text = await label.innerText();
         check(report, text === (language === 'zh' ? '\u5de5\u4f5c\u8fc7\u7a0b' : 'Work details'), 'Failed turn has a settled heading', { style, language, text });
-        check(report, await group.locator('.process-card__spin').count() === 0, 'Failed turn has no live spinner', { style, language });
+        await group.locator('.process-activity-mark').waitFor({state:'detached'});
+        check(report, await group.locator('.process-card__spin,.process-activity-spinner').count() === 0, 'Failed turn has no live spinner', { style, language });
         const button = group.locator('.timeline-process-group__head');
+        check(report, await button.getAttribute('aria-expanded') === 'false', 'Settled compact failure is folded', { style, language });
+        await button.click();
+        check(report, await button.getAttribute('aria-expanded') === 'true', 'Failure details can open', { style, language });
         await button.click();
         check(report, await button.getAttribute('aria-expanded') === 'false', 'Failure details can collapse', { style, language });
         await button.click();
-        await group.locator('.notice--warn .process-card__head').click();
+        const warning = group.locator('.notice--warn .process-card__head');
+        if (await warning.getAttribute('aria-expanded') !== 'true') await warning.click();
         await settle(page);
         check(report, (await group.innerText()).includes('Synthetic missing explicit turn record.'), 'Failure evidence survives toggle', { style, language });
         const screenshot = path.join(output, `${style}-${language}-failed.png`);

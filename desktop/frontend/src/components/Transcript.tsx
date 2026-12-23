@@ -587,10 +587,10 @@ function TimelineItems({
           checkpoint={checkpoints.get(turn)}
           actionPending={actionPending}
           rewindDisabled={rewindDisabled}
-          onRewind={(targetTurn, scope) => {
-            onRewind?.(targetTurn, scope);
+          onRewind={onRewind ? (targetTurn, scope) => {
+            onRewind(targetTurn, scope);
             setOpenAction(null);
-          }}
+          } : undefined}
         />
       </div>,
     );
@@ -740,7 +740,7 @@ export function Transcript({
   live?: LiveStream;
   running?: boolean;
   footerHeight?: number;
-  onPrompt: (text: string) => void;
+  onPrompt?: (text: string) => void;
   onEditUserMessage?: (text: string) => void;
   onRewind?: (turn: number, scope: string) => void;
   checkpoints?: CheckpointMeta[];
@@ -1088,7 +1088,7 @@ export function Transcript({
         tabIndex={0}
       >
         <div className="transcript-content" ref={contentRef}>
-          {empty && <Welcome onPrompt={onPrompt} />}
+          {empty && onPrompt && <Welcome onPrompt={onPrompt} />}
 
           <LiveStreamContext.Provider value={live}>
             {visibleStart > 0 && (

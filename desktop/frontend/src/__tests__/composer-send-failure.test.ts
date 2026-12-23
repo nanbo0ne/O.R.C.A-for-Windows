@@ -129,7 +129,8 @@ for (const failure of [new Error("synthetic preparation failure"), "网页接入
   const submittingStates: boolean[] = [];
   let rejected = false;
   const submit = callback(submitCallback, {
-    disabled: false, submittingRef, cancelledSubmissionRef, text: snapshot.text,
+    disabled: false, running: false, promptModeSwitching: false,
+    submittingRef, cancelledSubmissionRef, text: snapshot.text,
     pendingPaste: 0, attachments: [], workspaceRefs: [], sessionRefs: snapshot.sessionRefs,
     goalModeOn: false, activeGoal: "", draftSnapshotRef: { current: snapshot },
     setComposerPrompt: (value: unknown) => prompts.push(value),

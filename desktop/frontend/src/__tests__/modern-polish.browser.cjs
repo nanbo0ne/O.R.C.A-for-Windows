@@ -59,10 +59,15 @@ function installFixture(mock, emitEvent, listenerCount, fixture) {
     calls.push({ method: 'SetEffortForTab', args });
     state.effort = { ...state.effort, current: args[1] };
   };
-  mock.RequestCancelTab = async (...args) => {
-    calls.push({ method: 'RequestCancelTab', args });
-    // Keep cancellation pending until the test explicitly emits turn_done.
-    return { accepted: true, turnId: 'polish-live' };
+  // The controller observes the same turn through both acknowledgement and polling.
+  mock.TurnStatusForTab = async tabId => ({
+    running: state.running && tabId === state.tabId, turnId: state.turnId, cancelRequested: state.cancelRequested,
+  });
+  mock.RequestCancelTurnForTab = async (tabId, turnId) => {
+    calls.push({ method: 'RequestCancelTurnForTab', args: [tabId, turnId] });
+    if (!state.running || tabId !== state.tabId || turnId !== state.turnId) throw new Error('Unexpected cancellation target');
+    state.cancelRequested = true;
+    return { accepted: true, ...await mock.TurnStatusForTab(tabId) };
   };
   mock.ApproveTab = async (...args) => { calls.push({ method: 'ApproveTab', args }); };
   for (const method of ['Submit', 'SubmitToTab', 'SubmitDisplay', 'SubmitDisplayToTab']) {
@@ -114,7 +119,9 @@ async function fixturePage(browser, report, options, fixture = {}) {
 async function emit(page, ...events) {
   await waitForController(page);
   await page.evaluate(events => events.forEach(event => {
-    if (event.kind === 'turn_started') window.__modernPolish.running = true;
+    if (event.kind === 'turn_started') Object.assign(window.__modernPolish, {
+      running: true, cancelRequested: false, turnId: event.turnId, tabId: window.__browserRegression.tabId,
+    });
     if (event.kind === 'turn_done') window.__modernPolish.running = false;
     window.__browserRegression.calls.events.push(structuredClone(event));
     window.__modernPolish.deliveries.push({ kind: event.kind, listeners: window.__modernPolish.subscriptions.map(count => count()) });
@@ -421,12 +428,18 @@ async function menus(page, report, output, locale) {
     qa.check(report, box && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width + 1 && box.y + box.height <= viewport.height + 1,
       `${name} menu stays inside the viewport`, { box, viewport });
     if (name === 'effort') {
+      const focusedLevel = (level, label = level) => page.evaluate(({ level, label }) => {
+        const option = document.activeElement;
+        return option?.matches('.effortsw__menu [role="option"]') && option.dataset.level === level &&
+          option.innerText.trim() === label;
+      }, { level, label });
       await page.keyboard.press('End');
-      qa.check(report, await page.evaluate(() => document.activeElement?.textContent.trim() === 'max'), 'Effort End focuses the last option', { locale });
+      qa.check(report, await focusedLevel('max'), 'Effort End focuses the last option', { locale });
       await page.keyboard.press('Home');
-      qa.check(report, await page.evaluate(() => document.activeElement?.textContent.trim() === 'auto'), 'Effort Home focuses the first option', { locale });
+      qa.check(report, await focusedLevel('auto', locale === 'zh' ? '\u81ea\u52a8' : 'Auto'),
+        'Effort Home focuses the localized automatic option', { locale });
       await page.keyboard.press('ArrowDown');
-      qa.check(report, await page.evaluate(() => document.activeElement?.textContent.trim() === 'low'), 'Effort ArrowDown advances focus', { locale });
+      qa.check(report, await focusedLevel('low'), 'Effort ArrowDown advances focus', { locale });
       await page.keyboard.press('Enter');
       await qa.settle(page);
       const calls = await page.evaluate(() => window.__modernPolish.calls.filter(call => call.method === 'SetEffortForTab'));
@@ -470,9 +483,11 @@ async function modernStates(browser, report, url, output, locale) {
       'Enter resumes through the real controller');
     await page.locator('.composer__input').fill('Keep this draft while the current local fixture runs.');
     await qa.settle(page);
-    qa.check(report, await page.locator('.composer-runstatus__primary--send').isEnabled(), 'Running draft changes primary action to Send');
+    const stop = page.locator('.composer-runstatus__primary--stop');
+    qa.check(report, await stop.isVisible() && await stop.isEnabled() && await page.locator('.composer-runstatus__primary--send').count() === 0,
+      'Running draft keeps Stop available instead of replacing it with Send');
     await matrix(page, report, output, 'draft', locale);
-    await keyboardActivate(page, '.composer-runstatus__primary--send');
+    await page.locator('.composer__input').press('Enter');
     await page.locator('.queued-prompts').waitFor();
     qa.check(report, (await page.locator('.queued-prompts').innerText()).includes('Keep this draft') && await page.locator('.composer__input').inputValue() === '',
       'Keyboard Send queues a running draft and clears the composer');
@@ -486,20 +501,43 @@ async function modernStates(browser, report, url, output, locale) {
       'Controller events render real Todo and approval UI alongside the queue');
     qa.check(report, await page.locator('.composer__input').isDisabled() && await page.locator('.effortsw__trigger').isVisible(),
       'Approval disables composing while preserving the Modern effort control');
-    for (const width of viewportWidths) {
+    // A maximized dock must yield to the approval shelf, then resume on resolution.
+    const dock = page.locator('.layout--workspace-maximized .workbench-dock:visible');
+    const toggle = page.locator('.modern-chrome__workspace-actions button[aria-pressed]');
+    for (const width of [...viewportWidths].reverse()) {
+      const enterCompact = width < 1180 && page.viewportSize().width >= 1180;
+      if (enterCompact) await qa.panels(page, 'modern', false, false);
       await page.setViewportSize({ width, height: 900 });
-      await qa.panels(page, 'modern', true, true);
+      if (width >= 1180) {
+        const panels = await qa.panels(page, 'modern', true, true);
+        qa.check(report, panels.left && panels.right, 'Wide approval fixture keeps both panels visible', { width, locale, panels });
+      } else {
+        await qa.settle(page);
+        if (enterCompact) {
+          await toggle.click();
+          await toggle.waitFor({ state: 'detached' });
+        }
+        await qa.settle(page);
+        qa.check(report, !await page.locator('.workbench-dock').isVisible() &&
+          await page.locator('.footer-shelves .prompt-shelf__actions button').last().isEnabled(),
+          'Compact workspace cannot obscure a pending approval', { width, locale });
+      }
       const measured = await measure(page), dimensions = { scenario: 'queue-todo-approval', state: 'running', locale, width };
       report.cases.push({ ...dimensions, measured });
       assertLayout(report, measured, dimensions);
       qa.check(report, measured.todo?.visible && measured.queue?.visible && measured.approval?.visible && measured.shell.height > 100,
         'All three auxiliary surfaces leave a usable transcript', dimensions);
-      if (width === 760 || width === 820) await qa.screenshot(page, report, output, `modern-${locale}-queue-todo-approval-${width}.png`);
+      if ([760, 820, 1920].includes(width)) await qa.screenshot(page, report, output, `modern-${locale}-queue-todo-approval-${width}.png`);
     }
-    await qa.screenshot(page, report, output, `modern-${locale}-queue-todo-approval-1920.png`);
     // Approval business shortcuts are outside this layout regression. Dismiss
     // through its real Deny action before continuing the pause/stop workflow.
     await page.locator('.footer-shelves .prompt-shelf__actions button').last().click();
+    await dock.waitFor();
+    const replies = await page.evaluate(() => window.__modernPolish.calls.filter(call => call.method === 'ApproveTab'));
+    qa.check(report, replies.length === 1 && replies[0].args[1] === 'polish-approval' && replies[0].args[2] === false,
+      'Deny resolves exactly the pending approval and restores the suspended dock', { locale, replies });
+    await dock.locator('.dock-header > .dock-icon').last().click();
+    await dock.waitFor({ state: 'hidden' });
     await qa.settle(page);
     await page.locator('.queued-prompts__remove').click();
     await keyboardActivate(page, '.composer-runstatus__primary--stop', 'Enter');
@@ -513,7 +551,7 @@ async function modernStates(browser, report, url, output, locale) {
     await menus(page, report, output, locale);
     const calls = await page.evaluate(() => window.__modernPolish.calls);
     report.cases.push({ scenario: 'controller-calls', locale, calls });
-    for (const method of ['PauseTab', 'ResumeTab', 'RequestCancelTab']) {
+    for (const method of ['PauseTab', 'ResumeTab', 'RequestCancelTurnForTab']) {
       qa.check(report, calls.filter(call => call.method === method).length === 1, `${method} is invoked exactly once by the keyboard workflow`, { calls });
     }
     qa.check(report, !calls.some(call => call.method.startsWith('Submit')), 'Queue workflow never submits a new backend turn');
@@ -646,7 +684,7 @@ async function classicBaseline(browser, report, url, output, baselineCSS, locale
 }
 
 async function sourceFingerprint() {
-  const files = ['styles.css', 'components/Composer.tsx', 'components/EffortSwitcher.tsx', 'App.tsx'];
+  const files = ['styles.css', 'workspace.css', 'components/Composer.tsx', 'components/EffortSwitcher.tsx', 'App.tsx'];
   const hashes = {};
   for (const file of files) hashes[file] = createHash('sha256').update(await fs.readFile(path.join(root, 'desktop/frontend/src', file))).digest('hex');
   return hashes;
@@ -663,7 +701,9 @@ async function run() {
   report.baselineCommit = execFileSync('git', ['rev-parse', baselineRef], { cwd: root, encoding: 'utf8' }).trim();
   const baselineCSS = execFileSync('git', ['show', `${baselineRef}:desktop/frontend/src/styles.css`], { cwd: root, encoding: 'utf8', maxBuffer: 5e6 });
   report.sourceAtStart = await sourceFingerprint();
-  const browser = await qa.chromium.launch({ headless: true, executablePath: qa.executablePath });
+  // Concurrent headless Edge instances can stall at the first screenshot on Windows.
+  const browser = await qa.chromium.launch({ headless: true, executablePath: qa.executablePath,
+    args: process.platform === 'win32' ? ['--disable-gpu'] : [] });
   try {
     // Separate scenarios still run when an in-progress product change breaks one.
     for (const [name, scenario] of [

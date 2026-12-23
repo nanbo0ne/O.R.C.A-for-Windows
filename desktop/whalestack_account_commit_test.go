@@ -41,7 +41,7 @@ func TestWhaleFirstSignInPersistsUsableProviderWithoutOverridingOtherSource(t *t
 				}
 				return whaleResponse(`{"data":[{"id":"lens-main","display_name":"Test local weight","context_length":32768}]}`), nil
 			})}
-			_, err := a.completeWhaleStackSignIn(owner, client, whaleStackLogin{Name: "test-user", Email: "fixture@example.invalid", APIKey: "test-synthetic", BaseURL: "https://example.invalid/v1"})
+			_, err := a.completeWhaleStackSignIn(owner, client, whaleStackLogin{Name: "test-user", Email: "fixture@example.invalid", APIKey: "test-synthetic", BaseURL: whaleTestBase})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +118,7 @@ func TestWhaleRefreshCannotRepublishAfterSignOutOrRelogin(t *testing.T) {
 				client := &http.Client{Transport: whaleTransport(func(*http.Request) (*http.Response, error) {
 					return whaleResponse(`{"data":[{"id":"fresh","display_name":"Current weight"}]}`), nil
 				})}
-				_, err := a.completeWhaleStackSignIn(attempt, client, whaleStackLogin{Name: "current-qa", APIKey: "synthetic-whale", BaseURL: "https://whale.invalid/v1"})
+				_, err := a.completeWhaleStackSignIn(attempt, client, whaleStackLogin{Name: "current-qa", APIKey: "synthetic-whale", BaseURL: whaleTestBase})
 				a.endWhaleSignIn(attempt)
 				if err != nil {
 					t.Fatal(err)

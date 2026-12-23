@@ -405,10 +405,10 @@ export function ProjectTree({
         await onTopicsChanged?.();
         return;
       }
-      const topic = await app.CreateTopic(scope, workspaceRoot, "");
+      const tab = await app.EnsureBlankTab(scope, workspaceRoot);
       await refresh();
       await onTopicsChanged?.();
-      await onOpenTopic(scope, workspaceRoot, topic.id);
+      await onOpenTopic(tab.scope, tab.workspaceRoot, tab.topicId);
     } catch {
       /* ignore */
     } finally {
