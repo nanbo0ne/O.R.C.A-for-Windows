@@ -55,7 +55,15 @@ func TestRuntimeInteractiveCommandEvidence(t *testing.T) {
 		Sequence       int
 		ID             string `json:"session_id"`
 		More           bool   `json:"has_more"`
+		Offset         int    `json:"offset"`
+		NextOffset     int    `json:"next_offset"`
+		Archive        *struct {
+			Ref   string
+			From  int `json:"from_offset"`
+			Bytes int
+		}
 	}
+	want := strings.Repeat("0", 40000) + "verified"
 	var output strings.Builder
 	pages := 0
 	page := func(name string, args map[string]any) result {
@@ -66,7 +74,35 @@ func TestRuntimeInteractiveCommandEvidence(t *testing.T) {
 		if got.errMsg != "" || json.Unmarshal([]byte(got.output), &r) != nil || r.ID == "" || r.Sequence != pages {
 			t.Fatalf("%s page %d: %.250s (%s)", name, pages, got.output, got.errMsg)
 		}
-		output.WriteString(r.Output)
+		if r.Offset != output.Len() {
+			t.Fatalf("%s offset=%d, consumed=%d", name, r.Offset, output.Len())
+		}
+		// The process can exit between polls. An archived tail replaces the
+		// inline page with a preview; recover it through the same tool permit.
+		if arc := r.Archive; arc != nil {
+			if arc.From != r.Offset || arc.Bytes <= 0 || arc.Bytes != len(want)-r.Offset || len(got.refs) != 1 || got.refs[0] != arc.Ref {
+				t.Fatalf("bad command archive: %+v", arc)
+			}
+			for pos := 0; pos < arc.Bytes; {
+				read := execute("read_tool_result", map[string]any{"ref": arc.Ref, "offset": pos})
+				var part struct {
+					Text         string
+					Next         int `json:"next_offset"`
+					EOF, Partial bool
+				}
+				if read.errMsg != "" || json.Unmarshal([]byte(read.output), &part) != nil || part.Partial || len(part.Text) == 0 ||
+					part.Next != pos+len(part.Text) || part.Next > arc.Bytes || part.EOF != (part.Next == arc.Bytes) {
+					t.Fatalf("bad archived page at %d: %.200s (%s)", pos, read.output, read.errMsg)
+				}
+				output.WriteString(part.Text)
+				pos = part.Next
+			}
+		} else {
+			output.WriteString(r.Output)
+		}
+		if r.NextOffset != output.Len() {
+			t.Fatalf("%s next_offset=%d, consumed=%d", name, r.NextOffset, output.Len())
+		}
 		return r
 	}
 	r := page("exec_command", map[string]any{"command": cmd, "yield_time_ms": 0})
@@ -81,7 +117,7 @@ func TestRuntimeInteractiveCommandEvidence(t *testing.T) {
 		}
 		r = page("job_output", map[string]any{"session_id": id, "yield_time_ms": 2000})
 	}
-	if r.Status != "completed" || output.String() != strings.Repeat("0", 40000)+"verified" {
+	if r.Status != "completed" || output.String() != want {
 		t.Fatalf("status=%s output bytes=%d", r.Status, output.Len())
 	}
 	if got := claim(); got.errMsg != "" || !strings.Contains(got.output, "host-verified 1") {

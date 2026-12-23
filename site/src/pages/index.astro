@@ -12,6 +12,7 @@ const R2 = `https://orca.aichat.diy/releases/desktop-v${downloadVer}`;
 const fmtN = (n) => Number(n).toLocaleString('en-US');
 const avClass = (i) => 'av' + (i % 5 === 2 ? ' sm' : i % 7 === 3 ? ' lg' : '');
 const half = Math.ceil(community.list.length / 2);
+const compactCrew = community.list.length <= 8;
 const rowA = community.list.slice(0, half);
 const rowB = community.list.slice(half);
 
@@ -202,12 +203,12 @@ const ld = {
     <div class="wrap">
       <div class="sec-head split reveal">
         <span class="kicker"><span class="l-en">Community</span><span class="l-zh">社区共建</span></span>
-        <h2><span class="l-en">Built in the open, with <span class="em">{community.contributors} contributors.</span></span><span class="l-zh">开源共建,感谢 <span class="em">{community.contributors} 位贡献者。</span></span></h2>
+        <h2><span class="l-en">Built in the open, with <span class="em">{community.contributors} {community.contributors === 1 ? 'contributor' : 'contributors'}.</span></span><span class="l-zh">开源共建,感谢 <span class="em">{community.contributors} 位贡献者。</span></span></h2>
         <p><span class="l-en">O.R.C.A is MIT-licensed and developed in public. Every issue, every PR, every late-night review made it what it is — thank you.</span><span class="l-zh">O.R.C.A 采用 MIT 许可,开放开发。每一个 issue、每一条 PR、每一次深夜 review,成就了今天的它——谢谢你们。</span></p>
       </div>
     </div>
-    <div class="crew reveal" aria-hidden="false">
-      <div class="crew-row">
+    <div class:list={["crew reveal", { "crew-compact": compactCrew }]}>
+      <div class={compactCrew ? undefined : "crew-row"}>
         <span class="crew-set">
           {rowA.map((c, i) => (
             <a class={avClass(i)} data-h={`@${c.login}`} href={c.url} target="_blank" rel="noreferrer" aria-label={c.login}>
@@ -216,7 +217,7 @@ const ld = {
           ))}
         </span>
       </div>
-      <div class="crew-row rev">
+      <div class={compactCrew ? undefined : "crew-row rev"}>
         <span class="crew-set">
           {rowB.map((c, i) => (
             <a class={avClass(i + 3)} data-h={`@${c.login}`} href={c.url} target="_blank" rel="noreferrer" aria-label={c.login}>

@@ -338,6 +338,11 @@ body.how-flat .how-stage { position: static; min-height: 0; display: block; }
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
   mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
 }
+.crew-compact {
+  display: flex; justify-content: center; align-items: center; flex-wrap: wrap;
+  padding-inline: 10%; mask-image: none; -webkit-mask-image: none;
+}
+.crew-compact > div, .crew-compact .crew-set { display: contents; }
 .crew-row { display: flex; width: max-content; }
 .crew-set { display: flex; align-items: center; gap: 16px; padding-right: 16px; }
 @media (prefers-reduced-motion: no-preference) {
