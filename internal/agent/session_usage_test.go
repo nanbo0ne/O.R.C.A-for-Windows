@@ -384,7 +384,7 @@ func TestSessionUsageNoReplayPreservesOriginalReceiptSeparately(t *testing.T) {
 			s := NewSession("fixture")
 			sink := &recordSink{}
 			a := New(p, tool.NewRegistry(), s, Options{}, sink)
-			_, _, _, calls, receipt, recoverable, started, err := a.stream(context.Background(), 1, "failed-request")
+			_, _, _, calls, receipt, recoverable, started, err := a.stream(context.Background(), 1, "failed-request", requestFrame{schemas: a.toolSchemas()})
 			if receipt != u || calls != nil || recoverable || !started || !errors.Is(err, cause) || !provider.ReplayForbidden(err) {
 				t.Fatalf("unsafe failed stream: receipt=%p want=%p calls=%v recoverable=%v started=%v err=%v", receipt, u, calls, recoverable, started, err)
 			}

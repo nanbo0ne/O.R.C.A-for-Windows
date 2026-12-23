@@ -4,9 +4,40 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 )
 
 var ErrControllerRetired = errors.New("controller identity retired; start a new conversation")
+
+// SnapshotForClose accepts a stale snapshot only if publication left a complete
+// recovery copy. Other snapshot callers must still see ErrSessionConflict.
+func (c *Controller) SnapshotForClose() (string, error) {
+	err := c.Snapshot()
+	if path := agent.SessionConflictRecoveryPath(err); path != "" {
+		return path, nil
+	}
+	return "", err
+}
+
+// TryRetireIdleForClose reserves the same admission gate as lockTurnStart.
+// A failed write must not permanently retire an otherwise usable idle tab.
+// Busy controllers still need Retire, WaitIdle and a final snapshot in order.
+func (c *Controller) TryRetireIdleForClose() (saved bool, recovery string, err error) {
+	if !c.permissionMu.TryLock() {
+		return false, "", errors.New("permission update in progress")
+	}
+	defer c.permissionMu.Unlock()
+	if c.Retired() || c.Running() || (c.jobs != nil && c.jobs.HasActiveExecutions()) {
+		return false, "", nil
+	}
+	recovery, err = c.SnapshotForClose()
+	if err != nil {
+		return false, "", err
+	}
+	c.Retire()
+	return true, recovery, nil
+}
 
 // Retire permanently closes foreground admission before requesting cancellation.
 // It does not claim that an executing tool has stopped; callers must WaitIdle.

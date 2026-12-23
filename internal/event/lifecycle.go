@@ -28,7 +28,8 @@ type lifecycleSink struct {
 	compactionItemID string
 	lastAgentItemID  string
 	lastMessageID    string
-	answerCommitted  bool
+	finalItemID      string
+	finalMessageID   string
 	tools            map[string]string
 }
 
@@ -86,7 +87,7 @@ func (s *lifecycleSink) resetTurn(id string) {
 	s.turnID = id
 	s.agentItemID, s.messageID, s.reasoningItemID = "", "", ""
 	s.lastAgentItemID, s.lastMessageID, s.compactionItemID = "", "", ""
-	s.answerCommitted = false
+	s.finalItemID, s.finalMessageID = "", ""
 	s.tools = map[string]string{}
 }
 
@@ -106,6 +107,13 @@ func (s *lifecycleSink) Emit(e Event) {
 		s.next.Emit(e)
 		return
 	}
+	if e.Kind == PlanExecutionStarted {
+		if e.TurnID != "" && e.TurnID == s.turnID {
+			s.lastAgentItemID, s.lastMessageID = "", ""
+			s.finalItemID, s.finalMessageID = "", ""
+		}
+		return
+	}
 	if e.Kind == TurnDone && e.TurnID != "" && e.TurnID != s.turnID {
 		// Preserve the old completion for aggregate/history consumers, without
 		// attaching the active turn's answer or clearing its item identities.
@@ -116,13 +124,17 @@ func (s *lifecycleSink) Emit(e Event) {
 		e.TurnID = s.turnID
 	}
 
+	messageType := ItemAgentMessage
+	if e.ItemType == ItemPlan {
+		messageType = ItemPlan
+	}
 	switch e.Kind {
 	case Reasoning:
 		if s.agentItemID == "" {
 			s.agentItemID = lifecycleID("message")
 			s.messageID = lifecycleID("assistant")
 			e.MessageID = s.messageID
-			s.startItem(e, ItemAgentMessage, s.agentItemID)
+			s.startItem(e, messageType, s.agentItemID)
 		}
 		if s.reasoningItemID == "" {
 			s.reasoningItemID = lifecycleID("reasoning")
@@ -136,26 +148,28 @@ func (s *lifecycleSink) Emit(e Event) {
 			s.agentItemID = lifecycleID("message")
 			s.messageID = lifecycleID("assistant")
 			e.MessageID = s.messageID
-			s.startItem(e, ItemAgentMessage, s.agentItemID)
+			s.startItem(e, messageType, s.agentItemID)
 		}
-		e.ItemID, e.MessageID, e.ItemType, e.ItemStatus = s.agentItemID, s.messageID, ItemAgentMessage, ItemStatusStreaming
-		s.deltaItem(e, ItemAgentMessage, s.agentItemID)
+		e.ItemID, e.MessageID, e.ItemType, e.ItemStatus = s.agentItemID, s.messageID, messageType, ItemStatusStreaming
+		s.deltaItem(e, messageType, s.agentItemID)
 	case Message:
 		created := false
 		if s.agentItemID == "" && (e.Text != "" || e.Reasoning != "") {
 			s.agentItemID = lifecycleID("message")
 			s.messageID = lifecycleID("assistant")
 			e.MessageID = s.messageID
-			s.startItem(e, ItemAgentMessage, s.agentItemID)
+			s.startItem(e, messageType, s.agentItemID)
 			created = true
 		}
-		e.ItemID, e.MessageID, e.ItemType, e.ItemStatus = s.agentItemID, s.messageID, ItemAgentMessage, ItemStatusCompleted
+		e.ItemID, e.MessageID, e.ItemType, e.ItemStatus = s.agentItemID, s.messageID, messageType, ItemStatusCompleted
 		if created {
-			s.deltaItem(e, ItemAgentMessage, s.agentItemID)
+			s.deltaItem(e, messageType, s.agentItemID)
 		}
 		s.completeItem(e, ItemReasoning, s.reasoningItemID, false)
-		s.completeItem(e, ItemAgentMessage, s.agentItemID, false)
-		s.lastAgentItemID, s.lastMessageID = s.agentItemID, s.messageID
+		s.completeItem(e, messageType, s.agentItemID, false)
+		if messageType == ItemAgentMessage {
+			s.lastAgentItemID, s.lastMessageID = s.agentItemID, s.messageID
+		}
 		s.agentItemID, s.messageID, s.reasoningItemID = "", "", ""
 	case ToolDispatch:
 		id := s.tools[e.Tool.ID]
@@ -193,7 +207,8 @@ func (s *lifecycleSink) Emit(e Event) {
 		e.ItemID, e.MessageID = s.lastAgentItemID, s.lastMessageID
 		e.FinalItemID, e.FinalMessageID = s.lastAgentItemID, s.lastMessageID
 		e.ItemType, e.ItemStatus = ItemAgentMessage, ItemStatusCompleted
-		s.answerCommitted = e.FinalItemID != "" && e.FinalMessageID != ""
+		// Later candidate messages must not inherit this commit.
+		s.finalItemID, s.finalMessageID = e.FinalItemID, e.FinalMessageID
 	case TurnDone:
 		if e.Outcome == "" {
 			if e.Err != nil {
@@ -202,8 +217,8 @@ func (s *lifecycleSink) Emit(e Event) {
 				e.Outcome = TurnOutcomeSuccess
 			}
 		}
-		if s.answerCommitted {
-			e.FinalItemID, e.FinalMessageID = s.lastAgentItemID, s.lastMessageID
+		if s.finalItemID != "" && s.finalMessageID != "" {
+			e.FinalItemID, e.FinalMessageID = s.finalItemID, s.finalMessageID
 		} else if e.Outcome == TurnOutcomeSuccess && e.TurnID != "" {
 			// A successful turn is only canonical once a visible final answer has
 			// passed readiness and been committed by the agent.

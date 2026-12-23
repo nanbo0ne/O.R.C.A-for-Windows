@@ -147,6 +147,86 @@ func TestCommandSessionWindowsShells(t *testing.T) {
 	}
 }
 
+func TestCommandSessionWindowsPowerShellExit(t *testing.T) {
+	for _, shell := range []string{"powershell", "pwsh"} {
+		t.Run(shell, func(t *testing.T) {
+			if _, err := exec.LookPath(shell); err != nil && shell == "pwsh" {
+				t.Skip("pwsh not installed")
+			}
+			h := newCommandHarness(t)
+			for _, tc := range []struct {
+				command, want string
+				code          int
+			}{
+				{"Write-Output '中文'; exit 17", "中文", 17},
+				{"Write-Output '中文'; cmd.exe /d /c exit 23 # final native failure", "中文", 23},
+				{"Write-Error 'synthetic-failure'; Write-Output 'unexpected-success'", "synthetic-failure", 1},
+				{"cmd.exe /d /c exit 23; Write-Output 'recovered'", "recovered", 0},
+				{"try { throw 'handled' } catch { Write-Output 'caught' }", "caught", 0},
+				{"Write-Error 'ignored' -ErrorAction SilentlyContinue; Write-Output 'ok'", "ok", 0},
+			} {
+				got, err := h.call(t.Context(), "exec_command", map[string]any{"command": tc.command, "shell": shell})
+				status := "completed"
+				if tc.code != 0 {
+					status = "failed"
+				}
+				if (err != nil) != (tc.code != 0) || !got.Terminal || got.Status != status || got.ExitCode == nil ||
+					*got.ExitCode != tc.code || !strings.Contains(got.Output, tc.want) || got.HasMore {
+					t.Fatalf("%s: %+v, err=%v", tc.command, got, err)
+				}
+				if hint := h.m.DrainCompleted(t.Context(), ""); hint != "" {
+					t.Fatalf("already returned terminal result: %s", hint)
+				}
+			}
+		})
+	}
+}
+
+func TestCommandSessionWindowsDefaultCollect(t *testing.T) {
+	h := newCommandHarness(t)
+	r := h.must(t, "exec_command", map[string]any{
+		"command": "[Console]::Write('x'*20000); Start-Sleep -Milliseconds 1100; [Console]::Write('END')",
+	})
+	if r.Status != "completed" || !r.Terminal || !r.HasMore || r.Output != strings.Repeat("x", commandPageSize) ||
+		r.UnreadBytes != 20003-commandPageSize || r.EndOffset != 20003 {
+		t.Fatalf("default launch yielded before exit: %.512v", r)
+	}
+	last := h.must(t, "job_output", map[string]any{"session_id": r.SessionID, "wait": true})
+	if last.HasMore || last.Output != strings.Repeat("x", 20000-commandPageSize)+"END" {
+		t.Fatalf("unread tail changed: %.512v", last)
+	}
+}
+
+func TestCommandSessionWindowsAsyncFailure(t *testing.T) {
+	h := newCommandHarness(t)
+	r := h.must(t, "exec_command", map[string]any{
+		"command":       "[Console]::ReadLine() | Out-Null; [Console]::Write('private-tail'); exit 19",
+		"yield_time_ms": 0,
+	})
+	if r.Terminal || r.Status != "running" {
+		t.Fatalf("unexpected initial result: %+v", r)
+	}
+	s := h.m.lookup(commandOwner{}, r.SessionID)
+	if err := s.send(t.Context(), "go\n", true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("child did not exit")
+	}
+	hint := h.m.DrainCompleted(t.Context(), "")
+	if !strings.Contains(hint, r.SessionID) || !strings.Contains(hint, "failed") ||
+		strings.Contains(hint, "private") || strings.Contains(hint, "Console") || h.m.DrainCompleted(t.Context(), "") != "" {
+		t.Fatalf("wrong completion hint: %q", hint)
+	}
+	result, err := h.call(t.Context(), "job_output", map[string]any{"session_id": r.SessionID, "wait": true})
+	if err == nil || !result.Terminal || result.Status != "failed" || result.ExitCode == nil || *result.ExitCode != 19 ||
+		result.Output != "private-tail" || result.Sequence != 2 || result.Offset != 0 || result.HasMore {
+		t.Fatalf("expected failure after notice, got %+v %v", result, err)
+	}
+}
+
 func TestCommandSessionWindowsStartFailure(t *testing.T) {
 	h := newCommandHarness(t)
 	// Exceed CreateProcess's command-line limit without running a command.

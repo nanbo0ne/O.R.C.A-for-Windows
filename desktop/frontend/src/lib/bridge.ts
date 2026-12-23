@@ -139,6 +139,7 @@ export interface WhaleStackDeviceView {
 // WhaleStackStatusView mirrors the header capsule's account: who is signed in
 // and which relay models the sign-in unlocked. The credential stays in Go.
 export interface WhaleStackStatusView {
+  disabled?: boolean;
   signedIn: boolean;
   email?: string;
   name?: string;
@@ -2345,7 +2346,11 @@ function makeMockApp(): AppBindings {
     async SetAutoPlan(mode: string) {
       settings.autoPlan = mode;
     },
-    async SaveProvider(p: ProviderView) {
+    async SaveProvider(p: ProviderView & { qaDraft?: unknown }) {
+      if (p.qaDraft) {
+        p = { ...p };
+        delete p.qaDraft;
+      }
       p.added = true;
       const i = settings.providers.findIndex((x) => x.name === p.name);
       if (i >= 0) settings.providers[i] = p;

@@ -24,7 +24,7 @@ func NewPresentTool(dir string, gate agent.Gate) tool.Tool { return presentTool{
 func (presentTool) Name() string                           { return "present" }
 func (presentTool) ReadOnly() bool                         { return true }
 func (presentTool) Description() string {
-	return "Verify final local workspace files exist and return Markdown links for the user. Metadata only; does not open, upload, validate file contents or claim completion. Use the returned markdown in the final answer."
+	return "Return Markdown links for final local workspace files. Metadata only; does not open, upload or validate contents. Skip for exact output requests. Include links only when the user's requested format permits them."
 }
 func (presentTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":1024}}},"required":["paths"]}`)

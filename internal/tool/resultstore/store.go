@@ -29,16 +29,18 @@ type entry struct {
 	partial     bool
 	normalized  bool
 	expires     time.Time
+	held        bool
 }
 
 // Store is a bounded, in-memory FIFO. Reads do not extend retention.
 // The zero value is ready for use. Do not copy it after first use.
 type Store struct {
-	mu      sync.Mutex
-	entries []entry
-	bytes   int
-	timer   *time.Timer
-	closed  bool
+	mu         sync.Mutex
+	entries    []entry
+	bytes      int
+	timer      *time.Timer
+	closed     bool
+	deliveries int
 }
 
 // New creates an empty store. Close it when the Agent is retired.
@@ -84,17 +86,39 @@ func (s *Store) schedule() {
 	})
 }
 
+// BeginDelivery protects newly retained structured results until this batch
+// is assembled. Under pressure refuse new archives; the caller can still
+// drain unread process bytes. Close and expiry always take precedence.
+func (s *Store) BeginDelivery() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.deliveries++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.deliveries--
+		if s.deliveries == 0 {
+			for i := range s.entries {
+				s.entries[i].held = false
+			}
+		}
+	}
+}
+
 // Retain stores a complete UTF-8 payload for tools that assemble a paged
 // structured response. Never issue a reference to partial JSON.
 func (s *Store) Retain(raw string) (ref string, ok bool) {
 	if len(raw) > maxResultBytes || !utf8.ValidString(raw) {
 		return "", false
 	}
-	e := s.retain(raw)
+	e := s.retain(raw, true)
 	return e.ref, e.ref != ""
 }
 
-func (s *Store) retain(raw string) entry {
+func (s *Store) retain(raw string, structured bool) entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -115,9 +139,20 @@ func (s *Store) retain(raw string) entry {
 	}
 	now := time.Now()
 	s.expire(now)
-	for len(s.entries) >= maxResults || s.bytes+len(text) > maxStoreBytes {
+	// Budget first, without evicting anything on a failed reservation.
+	discard, used := 0, s.bytes
+	for len(s.entries)-discard >= maxResults || used+len(text) > maxStoreBytes {
+		victim := s.entries[discard]
+		if victim.held {
+			return entry{}
+		}
+		used -= len(victim.text)
+		discard++
+	}
+	for range discard {
 		s.dropFirst()
 	}
+	e.held = structured && s.deliveries > 0
 	// A short slice can otherwise retain an arbitrarily large original buffer.
 	e.text = strings.Clone(text)
 	e.expires = now.Add(lifetime)
@@ -203,7 +238,7 @@ func (s *Store) TrackedPreview(raw string) (body, notice, ref string) {
 	omitted := len(raw) - len(head) - len(tail)
 	notice = fmt.Sprintf("tool output truncated: %d of %d bytes elided", omitted, len(raw))
 	hint := "result unavailable; use a narrower read-only query if possible; do not repeat side effects"
-	if e := s.retain(raw); e.ref != "" {
+	if e := s.retain(raw, false); e.ref != "" {
 		ref = e.ref
 		start := len(head)
 		if e.normalized {

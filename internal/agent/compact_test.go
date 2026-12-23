@@ -320,6 +320,71 @@ func TestTailStartSmallSession(t *testing.T) {
 	}
 }
 
+func TestCompactRetainsWholeToolBatch(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSession("system")
+	s.Add(provider.Message{Role: provider.RoleUser, Content: "initial"})
+	s.Add(provider.Message{Role: provider.RoleAssistant, Content: strings.Repeat("x", 20000)})
+	s.Add(provider.Message{Role: provider.RoleUser, Content: "keep this constraint"})
+	calls := []provider.ToolCall{{ID: "x", Name: "grep"}, {ID: "y", Name: "read_file"}, {ID: "z", Name: "glob"}}
+	s.Add(provider.Message{Role: provider.RoleAssistant, ToolCalls: calls})
+	for _, c := range calls {
+		s.AddToolResult(provider.Message{Role: provider.RoleTool, ToolCallID: c.ID, Name: c.Name, Content: strings.Repeat(c.ID, 3200)}, "done", "")
+	}
+	before := s.Snapshot()
+	p := &fakeProvider{reply: "checkpoint"}
+	a := New(p, tool.NewRegistry(), s, Options{ContextWindow: 8192, RecentKeep: 2, ArchiveDir: dir}, nil)
+	if err := a.compact(t.Context(), "manual", "", true); err != nil {
+		t.Fatal(err)
+	}
+	after := a.requestMessages()
+	if len(after) < 6 || !reflect.DeepEqual(after[len(after)-4:], before[len(before)-4:]) {
+		t.Fatal("tail lost the calling assistant or one of its three tool results")
+	}
+	removed := before[1 : len(before)-(len(after)-2)]
+	if len(p.got) != 2 || p.got[1].Content != renderTranscript(removed) {
+		t.Fatal("a discarded message was not included in the summary request")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("archive entries=%d err=%v", len(entries), err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil || strings.Count(string(data), "\n") != len(removed) || !strings.Contains(string(data), "keep this constraint") {
+		t.Fatalf("archive does not cover the summarized region: %v", err)
+	}
+}
+
+func TestCompactRejectsIncompleteCheckpoint(t *testing.T) {
+	for _, reason := range []string{"length", "content_filter", "repetition_truncation", "tool_calls", "stop", ""} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			s := NewSession("system")
+			for _, text := range []string{"original", "source", "recent", "last"} {
+				s.Add(provider.Message{Role: provider.RoleUser, Content: text})
+			}
+			before := s.Snapshot()
+			p := &fakeProvider{reply: "nonempty checkpoint", usage: &provider.Usage{FinishReason: reason, TotalTokens: 19}}
+			a := New(p, tool.NewRegistry(), s, Options{ArchiveDir: dir}, nil)
+			err := a.compact(t.Context(), "manual", "", true)
+			if reason == "stop" || reason == "" {
+				if err != nil || s.RewriteVersion() != 1 {
+					t.Fatalf("normal completion rejected: %v", err)
+				}
+				return
+			}
+			files, readErr := os.ReadDir(dir)
+			if err == nil || !provider.ReplayForbidden(err) || s.RewriteVersion() != 0 ||
+				!reflect.DeepEqual(s.Snapshot(), before) || readErr != nil || len(files) != 0 {
+				t.Fatalf("incomplete checkpoint committed or retried: err=%v files=%d", err, len(files))
+			}
+			if stats := s.UsageStats(); stats.TotalTokens != 19 || stats.RequestCount != 1 {
+				t.Fatalf("incorrect usage for discarded checkpoint: %+v", stats)
+			}
+		})
+	}
+}
+
 func TestCompactReplacesHistory(t *testing.T) {
 	prov := &fakeProvider{reply: "- goal: do X\n- changed file Y"}
 	bigStep := strings.Repeat("important implementation detail ", 80)

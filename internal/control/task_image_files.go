@@ -19,6 +19,20 @@ func taskImageRelativePath(workspace, path string) (string, error) {
 	if strings.TrimSpace(path) == "" || strings.ContainsAny(path, "\x00\r\n") {
 		return "", fmt.Errorf("invalid image path")
 	}
+	// Keep the logical path for turn membership and approval rules. Do not
+	// stat a private attachment before its read permission is granted.
+	if qaAttachmentDir(workspace) != "" {
+		rel := path
+		if filepath.IsAbs(path) {
+			rel, _ = filepath.Rel(workspace, path)
+		}
+		if isAttachmentRef(rel) {
+			if _, err := qaAttachmentName(rel); err != nil {
+				return "", err
+			}
+			return filepath.FromSlash(rel), nil
+		}
+	}
 	abs, base, ok := resolveAbsRef(path, workspace)
 	if !ok || base == "" {
 		return "", fmt.Errorf("image path is outside the workspace")
@@ -107,6 +121,15 @@ func taskImagePathInfo(root *os.Root, rel string) (os.FileInfo, error) {
 }
 
 func readTaskImage(root *os.Root, rel string) ([]byte, error) {
+	if isAttachmentRef(rel) {
+		if dir := qaAttachmentDir(root.Name()); dir != "" {
+			return readQAAttachment(dir, rel)
+		}
+	}
+	return readPinnedTaskImage(root, rel)
+}
+
+func readPinnedTaskImage(root *os.Root, rel string) ([]byte, error) {
 	before, err := taskImagePathInfo(root, rel)
 	if err != nil {
 		return nil, err
@@ -176,6 +199,9 @@ func validateTaskImageDimensions(width, height int) error {
 }
 
 func snapshotTaskImage(root *os.Root, ext string, raw []byte) (string, error) {
+	if qaAttachmentDir(root.Name()) != "" {
+		return writeAttachmentAt(root.Name(), ext, raw)
+	}
 	if err := config.ValidateProfileDataPath(filepath.Join(root.Name(), ".orca", "attachments")); err != nil {
 		return "", err
 	}
@@ -191,6 +217,17 @@ func snapshotTaskImage(root *os.Root, ext string, raw []byte) (string, error) {
 		defer child.Close()
 		parent = child
 	}
+	path, err := writePinnedAttachment(parent, ext, raw)
+	if err != nil {
+		return "", err
+	}
+	if _, err := taskImagePathInfo(root, path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func createPinnedAttachment(parent *os.Root, ext string) (string, *os.File, error) {
 	for range maxAttachmentCreateAttempts {
 		path := attachmentPath(ext)
 		f, err := parent.OpenFile(filepath.Base(path), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -198,20 +235,26 @@ func snapshotTaskImage(root *os.Root, ext string, raw []byte) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		_, writeErr := f.Write(raw)
-		closeErr := f.Close()
+		return path, f, nil
+	}
+	return "", nil, fmt.Errorf("could not create attachment")
+}
+
+func writePinnedAttachment(parent *os.Root, ext string, raw []byte) (string, error) {
+	path, f, err := createPinnedAttachment(parent, ext)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(raw)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = parent.Remove(filepath.Base(path))
 		if writeErr != nil {
 			return "", writeErr
 		}
-		if closeErr != nil {
-			return "", closeErr
-		}
-		if _, err := taskImagePathInfo(root, path); err != nil {
-			return "", err
-		}
-		return filepath.ToSlash(path), nil
+		return "", closeErr
 	}
-	return "", fmt.Errorf("could not create image snapshot")
+	return filepath.ToSlash(path), nil
 }

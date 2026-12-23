@@ -3318,12 +3318,6 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 			// No longer a tool, but guard anyway: the plan is the assistant's reply.
 		default:
 			m.commitSpacer()
-			if block := diffBlock(e.Tool.Name, e.Tool.Args, e.Tool.FileDiff, m.width, diffScrollbackMaxLines); block != nil {
-				for _, ln := range block {
-					m.commitLine(ln)
-				}
-				break
-			}
 			m.commitLine(toolCard(e.Tool.Name, e.Tool.Args, m.width))
 			m.beginToolRunning(e.Tool.ID)
 		}
@@ -3332,9 +3326,8 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 		m.streamToolOutput(e.Tool.ID, e.Tool.Output)
 
 	case event.ToolResult:
-		// A successful result is silent (it only feeds the model); a blocked/failed
-		// call surfaces a red "⏺ Verb ⊘ <reason>" card. A live-output block (bash)
-		// collapses to a one-line "⎿ N lines" summary first.
+		// Collapse live output first. Render a diff only for a successful write,
+		// with its own header since other dispatches may have intervened.
 		m.collapseToolOutput(e.Tool.ID)
 		if e.Tool.Name == "todo_write" && e.Tool.Err == "" {
 			m.todoArgs = e.Tool.Args
@@ -3342,6 +3335,11 @@ func (m *chatTUI) ingestEvent(e event.Event) {
 		if e.Tool.Err != "" {
 			m.finalizeStreamed()
 			m.commitLine("  " + red("●") + " " + bold(toolDisplayName(e.Tool.Name)) + " " + red("⊘ "+e.Tool.Err))
+		} else if block := diffBlock(e.Tool.Name, e.Tool.Args, e.Tool.FileDiff, m.width, diffScrollbackMaxLines); block != nil {
+			m.finalizeStreamed()
+			for _, ln := range block {
+				m.commitLine(ln)
+			}
 		}
 
 	case event.Usage:

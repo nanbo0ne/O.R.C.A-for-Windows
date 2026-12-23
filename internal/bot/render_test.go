@@ -10,7 +10,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
 )
 
-func TestRenderSinkBuffersStreamingTextUntilTurnDone(t *testing.T) {
+func TestRenderSinkWaitsForCommittedAnswerAndTurnDone(t *testing.T) {
 	fa := newFakeAdapter(PlatformWeixin, "fake-weixin")
 	sink := newRenderSink(context.Background(), fa, "chat-1", ChatDM, "msg-1", slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 
@@ -20,10 +20,15 @@ func TestRenderSinkBuffersStreamingTextUntilTurnDone(t *testing.T) {
 	sink.Emit(event.Event{Kind: event.Text, Text: "处理。"})
 
 	if sent := fa.sentMessages(); len(sent) != 0 {
-		t.Fatalf("streaming text should be buffered, sent = %#v", sent)
+		t.Fatalf("streaming text must stay private, sent = %#v", sent)
 	}
 
-	sink.Emit(event.Event{Kind: event.Message, Text: "你好，我正在处理。"})
+	sink.Emit(event.Event{Kind: event.Message, Text: "候选：已完成。"})
+	sink.Emit(event.Event{Kind: event.AnswerCommitted, Text: "你好，我正在处理。"})
+	if sent := fa.sentMessages(); len(sent) != 0 {
+		t.Fatalf("sent before turn outcome: %#v", sent)
+	}
+	sink.Emit(event.Event{Kind: event.TurnDone})
 	sink.Emit(event.Event{Kind: event.TurnDone})
 
 	sent := fa.sentMessages()
@@ -43,6 +48,7 @@ func TestRenderSinkSendsCompactToolProgress(t *testing.T) {
 	sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: event.Tool{ID: "t1", Name: "read_file", ReadOnly: true}})
 	sink.Emit(event.Event{Kind: event.ToolResult, Tool: event.Tool{ID: "t1", Name: "read_file", Output: strings.Repeat("x", 2000)}})
 	sink.Emit(event.Event{Kind: event.Message, Text: "读取完成。"})
+	sink.Emit(event.Event{Kind: event.AnswerCommitted, Text: "读取完成。"})
 	sink.Emit(event.Event{Kind: event.TurnDone})
 
 	sent := fa.sentMessages()

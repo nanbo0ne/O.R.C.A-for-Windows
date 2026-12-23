@@ -13,10 +13,11 @@ import (
 // Keep the version with the candidate, not the tab: an unsuccessful or
 // superseded build must never acknowledge settings on the live controller.
 type tabControllerBuild struct {
-	ctrl       *control.Controller
-	revision   uint64
-	library    ToolLibrarySettings
-	fullAccess bool
+	ctrl           *control.Controller
+	revision       uint64
+	library        ToolLibrarySettings
+	fullAccess     bool
+	mainAutomation bool
 }
 
 // All initial and replacement Desktop tab controllers use the same identity,
@@ -38,6 +39,8 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 		opts.DisabledMCP = disabled
 	}
 	orca := tab.Scope == scopeAutomation
+	owner := orca && !tab.ReadOnly && !tab.closing && a.tabs[id] == tab
+	root := tab.WorkspaceRoot
 	if tab.sink != nil {
 		opts.Sink = tab.sink
 	}
@@ -62,7 +65,11 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 	}
 	opts.TurnLease = a.sessionGate.Acquire
 	opts.RefreshOnLease = true
-	if orca {
+	// A historical viewer can still build its controller. Only the live main
+	// binding receives cross-conversation tools, context or a trusted grant.
+	built.mainAutomation = owner && topic != "" && topic == automationMainTopicID() &&
+		sameHistoryPath(root, automationWorkspaceRoot()) && sameHistoryPath(opts.WorkspaceRoot, root)
+	if built.mainAutomation {
 		if broker := a.conversationBroker; broker != nil {
 			opts.ExtraTools = append(opts.ExtraTools, broker.Tools(id, topic)...)
 			opts.TurnContext = func() string { return broker.Index(topic) }
@@ -79,6 +86,11 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 	// Observe the very config boot uses, including project overrides.
 	prepare := opts.PrepareRuntimeProviders
 	opts.PrepareRuntimeProviders = func(ctx context.Context, cfg *config.Config, model string) ([]config.ProviderEntry, error) {
+		if qaEnabled() {
+			if err := qaPrepareModels(cfg, model); err != nil {
+				return nil, err
+			}
+		}
 		built.fullAccess = cfg.Desktop.AutomationFullAccess
 		built.library = cfg.ToolLibrary
 		if prepare != nil {
@@ -103,6 +115,9 @@ func (b tabControllerBuild) installLocked(tab *WorkspaceTab) {
 	applyTabModeToController(ctrl, tab.mode)
 	applyTabToolApprovalModeToController(ctrl, tab.toolApprovalMode)
 	if tab.Scope == scopeAutomation {
+		if !b.mainAutomation {
+			tab.ReadOnly = true
+		}
 		granted := b.fullAccess
 		if tab.automationAccessOverride != nil {
 			granted = *tab.automationAccessOverride

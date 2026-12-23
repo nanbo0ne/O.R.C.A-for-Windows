@@ -50,6 +50,17 @@ function commandName(command: string): string {
   return /^[a-z][\w.-]{0,63}$/i.test(executable) ? executable : "";
 }
 
+// Chat only. Reject the whole hint rather than truncating or redacting a
+// potentially sensitive value into something that looks like a safe purpose.
+function commandPurpose(raw: string): string {
+  if (!raw || raw.length > 160 || Array.from(raw).length > 80) return "";
+  const text = raw.normalize("NFKC");
+  if (!/^[\p{L}\p{N} ,、()'-]+[。.]?$/u.test(text) || !/\p{L}/u.test(text)) return "";
+  if (/password|passwd|secret|token|bearer|credential|cookie|authorization|api[ -]?key|private[ -]?key|\b(?:pwd|auth|key)\b|密码|密钥|凭据|令牌|口令|验证码/i.test(text)) return "";
+  if (/\b(?:sk-|gh[pousr]-|xox[baprs]-|AKIA|ASIA[0-9A-Z]{16})|(?=[a-z0-9-]{24,})[a-z-]*\d/i.test(text)) return "";
+  return raw.trim();
+}
+
 function sessionLabel(id: string): string {
   return /^[\w-]+$/.test(id) ? id.slice(0, 11) : "";
 }
@@ -58,8 +69,11 @@ export function subjectOf(name: string, args: string): string {
   const a = parse(args);
   switch (name) {
     case "exec_command":
-    case "host_command":
-      return [shellName(str(a, "shell")), commandName(str(a, "command"))].filter(Boolean).join(" · ");
+    case "host_command": {
+      const program = commandName(str(a, "command"));
+      const purpose = name === "exec_command" && program && commandPurpose(str(a, "description"));
+      return [shellName(str(a, "shell")), program, purpose && t("tool.commandPurpose", { purpose })].filter(Boolean).join(" · ");
+    }
     case "job_output":
     case "write_stdin":
     case "job_kill":
@@ -294,6 +308,16 @@ function countOf(n: number, one: DictKey, other: DictKey): string {
   return t(n === 1 ? one : other, { n });
 }
 
+function byteCount(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+function archivedBytes(value: unknown): number {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return 0;
+  const { ref, bytes, from_offset } = value as Record<string, unknown>;
+  return typeof ref === "string" && ref.trim() && byteCount(from_offset) && byteCount(bytes) ? bytes : 0;
+}
+
 // summarize derives the one-line outcome shown under a finished card (the "⎿"
 // secondary line) — counts from the args for writers, from the output for
 // readers. "" means there's nothing worth a summary line.
@@ -342,12 +366,19 @@ export function summarize(name: string, args: string, output?: string, error?: s
       return output.split("\n", 1)[0].slice(0, 80);
     case "exec_command":
     case "job_output":
+    case "job_kill":
     case "write_stdin": {
       const r = parse(output);
       const shell = shellName(str(r, "shell"));
       const running = r.status === "running" ? t("tool.commandRunning") : "";
       const exit = typeof r.exit_code === "number" ? t("tool.commandExit", { n: r.exit_code }) : running;
-      return [shell, exit, r.has_more === true ? t("tool.moreOutput") : ""].filter(Boolean).join(" · ");
+      const retained = archivedBytes(r.archive);
+      const lost = r.total_dropped_bytes;
+      return [
+        shell, exit, r.has_more === true ? t("tool.moreOutput") : "",
+        retained > 0 ? t("tool.commandArchived", { n: retained }) : "",
+        byteCount(lost) && lost > 0 ? t("tool.commandLost", { n: lost }) : "",
+      ].filter(Boolean).join(" · ");
     }
     case "workflow": {
       const rows = parse(output).items;

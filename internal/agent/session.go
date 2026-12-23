@@ -16,6 +16,8 @@ import (
 type Session struct {
 	mu              sync.RWMutex
 	saveMu          sync.Mutex
+	disk            sessionVersion // protected by mu; inherited by same-path rebuilds
+	carried         bool           // message-only rebuild, awaiting initial controller binding
 	Messages        []provider.Message
 	rewriteVersion  int // bumped each time the log is rewritten (compact/fold)
 	display         *displayState
@@ -39,13 +41,18 @@ func (s *Session) Add(m provider.Message) string {
 
 // AddWithDisplay keeps attachment display references out of the model input.
 func (s *Session) AddWithDisplay(m provider.Message, display string) string {
+	return s.addMessage(m, display, false)
+}
+
+func (s *Session) addMessage(m provider.Message, display string, composed bool) string {
 	m.Files = cloneFileSnapshots(m.Files)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureDisplayLocked()
 	s.Messages = append(s.Messages, m)
 	s.appendDisplayLocked(m)
-	s.display.Entries[len(s.display.Entries)-1].DisplayText = display
+	entry := &s.display.Entries[len(s.display.Entries)-1]
+	entry.DisplayText, entry.Composed = display, composed
 	return s.display.ContextIDs[len(s.display.ContextIDs)-1]
 }
 
@@ -67,6 +74,7 @@ func (s *Session) Replace(msgs []provider.Message) {
 	msgs = cloneMessageFileSnapshots(msgs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.carried = len(msgs) > 0 && len(s.Messages) == 0 && s.display == nil && s.disk.path == ""
 	s.ensureDisplayLocked()
 	// Same-size edits (for example removing an internal goal marker) update
 	// their original display entries without discarding archived conversation.

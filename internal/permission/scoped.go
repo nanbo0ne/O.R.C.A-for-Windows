@@ -30,6 +30,17 @@ func (p Policy) ApprovalSubject(name string, args json.RawMessage) (string, erro
 	if workspaceFileTool(name) {
 		return p.workspaceFileSubject(name, args)
 	}
+	if legacyCommandTool(name) {
+		// Decode only the executed field. Unrelated values (e.g. a number
+		// outside float64 range) must not erase the command from review.
+		var input struct {
+			Command string `json:"command"`
+		}
+		if !unambiguousScopeArgs(args) || json.Unmarshal(args, &input) != nil {
+			return "", errors.New("ambiguous command arguments")
+		}
+		return input.Command, nil
+	}
 	if !scopedTool(name) {
 		return Subject(args), nil
 	}
@@ -137,9 +148,7 @@ func scopedGrant(name, subject string) string {
 	case "exec_command":
 		var cmd commandScope
 		if json.Unmarshal([]byte(subject), &cmd) != nil || !cmd.valid() ||
-			cmd.Workdir == "" || cmd.Shell == "" || cmd.protected() || containsShellSyntax(cmd.Command) ||
-			riskSecretAssignment.MatchString(cmd.Command) || riskBearerToken.MatchString(cmd.Command) ||
-			riskAPIKeyToken.MatchString(cmd.Command) {
+			cmd.Workdir == "" || cmd.Shell == "" || !cmd.cacheable() {
 			return ""
 		}
 	case "view_image", "read_pdf":
@@ -179,7 +188,8 @@ func (p Policy) decideScoped(name string, readOnly bool, subject string) (Decisi
 		if json.Unmarshal([]byte(subject), &cmd) != nil || !cmd.valid() || cmd.Workdir == "" || scopeJSON(cmd) != subject {
 			return Deny, DecisionDenyRule
 		}
-		return p.decideCommand(cmd, subject)
+		decision, source := p.decideCommand(cmd, subject)
+		return p.restrictCommand(cmd, decision, source)
 	default:
 		return p.decideSession(name, subject)
 	}

@@ -117,6 +117,7 @@ func TestToolLibraryProactiveGuidance(t *testing.T) {
 				t.Fatal("proactive flag must only toggle the evidence-first guidance")
 			}
 			if !strings.Contains(off, "document_extract") || !strings.Contains(off, "If a tool fails") ||
+				!strings.Contains(off, "correct the cause") || !strings.Contains(off, "Never retry a denied action") ||
 				strings.Contains(on, "python_repl_exec") || strings.Contains(on, "host_command") {
 				t.Fatal("tool routing disagrees with enabled groups")
 			}

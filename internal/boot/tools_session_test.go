@@ -60,6 +60,38 @@ api_key_env = "DEEPSEEK_ORCA_TEST_KEY_UNSET"
 	}
 }
 
+func TestToolGuideSeparatesReadingFromDiscovery(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Add(profileTestTool{name: "read_file"})
+	guide := sessionToolGuidance(reg)
+	if !strings.Contains(guide, "literal path") || strings.Contains(guide, "glob") {
+		t.Fatalf("constrained read surface: %q", guide)
+	}
+	for _, name := range []string{"glob", "ls", "grep"} {
+		reg.Add(profileTestTool{name: name})
+	}
+	guide = sessionToolGuidance(reg)
+	if strings.Count(guide, "literal path") != 1 || !strings.Contains(guide, "unknown locations") {
+		t.Fatalf("read versus discovery: %q", guide)
+	}
+}
+
+func TestToolGuideDistinguishesTrackingFromDelivery(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Add(profileTestTool{name: "complete_step"})
+	if strings.Contains(sessionToolGuidance(reg), "complete_step") {
+		t.Fatal("offered sign-off without task tracking")
+	}
+	for _, name := range []string{"todo_write", "present"} {
+		reg.Add(profileTestTool{name: name})
+	}
+	for _, part := range []string{"only for an existing todo", "finish directly after verification", "Do not call it for a fixed-format answer"} {
+		if !strings.Contains(sessionToolGuidance(reg), part) {
+			t.Fatalf("tool guidance missing %q", part)
+		}
+	}
+}
+
 func TestRuntimeWorkInstructionsDoNotSuggestDisabledTools(t *testing.T) {
 	reg := tool.NewRegistry()
 	for _, name := range []string{"exec_command", "list_agents"} {

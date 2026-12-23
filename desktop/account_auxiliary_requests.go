@@ -25,6 +25,9 @@ func exactAuxiliaryProvider(cfg *config.Config, ref string) (*config.ProviderEnt
 		return nil, errors.New("auxiliary request has no selected model source")
 	}
 	entry, ok := cfg.ResolveModel(ref)
+	if qaEnabled() && (!ok || !qaLocalProvider(entry) || !entry.Configured()) {
+		return nil, errQALocalModel
+	}
 	if !ok {
 		return nil, fmt.Errorf("selected auxiliary model %q is unavailable; no other source was used", ref)
 	}
@@ -35,6 +38,9 @@ func exactAuxiliaryProvider(cfg *config.Config, ref string) (*config.ProviderEnt
 }
 
 func automaticAuxiliaryAllowed(entry *config.ProviderEntry) error {
+	if qaEnabled() && (!qaLocalProvider(entry) || !entry.Configured()) {
+		return errQALocalModel
+	}
 	if entry.Kind == "deepseekweb-beta" || isWebBetaModel(entry.Name+"/") {
 		return errors.New("automatic auxiliary requests are unavailable for web models; no other source was used")
 	}

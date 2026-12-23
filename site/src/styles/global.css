@@ -127,6 +127,11 @@ body[data-lang="zh"] .hero h1 { font-size: clamp(42px, 5.6vw, 72px); line-height
 }
 .hero .sub b { color: var(--ink); font-weight: 600; }
 
+.release-line {
+  max-width: 680px; margin: 14px auto 0; color: var(--ink-2);
+  font-size: 15px; line-height: 1.6; text-wrap: balance;
+}
+.release-line a { white-space: nowrap; color: var(--accent); text-underline-offset: 3px; }
 .hero-cta { margin-top: 40px; display: flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; }
 
 .install {
@@ -614,6 +619,12 @@ footer { background: var(--bg); border-top: 1px solid var(--line); margin-top: 0
   transition: color 0.2s, background 0.2s;
 }
 .foot-links a:hover { color: var(--ink); background: var(--bg-soft); }
+
+@media (max-width: 480px) {
+  .nav-inner { gap: 8px; padding: 0 14px; }
+  .nav .btn { padding: 9px 12px; white-space: nowrap; }
+  .lang-switch button { padding-inline: 9px; white-space: nowrap; }
+}
 
 @media (max-width: 900px) {
   .wrap { padding: 0 24px; }

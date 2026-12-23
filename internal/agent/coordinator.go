@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/memory"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/nilutil"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/promptprofile"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 )
@@ -47,6 +49,15 @@ func PlannerPromptWithContext(context string) string {
 		return DefaultPlannerPrompt
 	}
 	return DefaultPlannerPrompt + "\n\n# Planning context\n\n" + context
+}
+
+// PlannerPromptForProfile pins only coding context. Assistant and Orca already
+// pass any enabled recall in the composed turn, never in the planner prefix.
+func PlannerPromptForProfile(profile string, mem *memory.Set) string {
+	if profile != promptprofile.RuntimeProfileCoding || mem == nil || mem.Profile == memory.ProfileAssistant {
+		return DefaultPlannerPrompt
+	}
+	return PlannerPromptWithContext(mem.Block())
 }
 
 // Coordinator runs two models in separate sessions to keep each one's prompt
@@ -91,9 +102,6 @@ func NewCoordinator(planner provider.Provider, plannerSession *Session, plannerP
 	// Never borrow the executor's result reader, catalog or process callbacks.
 	plannerOptions.RuntimeTools = nil
 	plannerOptions.Jobs = nil
-	if executor != nil {
-		executor.executorHandoffGuard = true
-	}
 	return &Coordinator{
 		planner:         planner,
 		plannerPrompt:   prompt,
@@ -126,8 +134,14 @@ func (c *Coordinator) RunRich(ctx context.Context, input RichInput) error {
 	defer endTurn()
 	turnID, _ := ParentTurn(ctx)
 	c.sink.Emit(event.Event{Kind: event.TurnStarted, TurnID: turnID})
-	if c.shouldPlan != nil && !c.shouldPlan(input.Text) {
-		return c.execute(ctx, p, input)
+	intent := input.Text
+	turn, framed := controllerTurnFor(ctx, c.executor)
+	if framed {
+		intent = turn.intent
+	}
+	// A closed file list excludes discovery by an independent planner, too.
+	if turn.planMode || turn.files != nil || (c.shouldPlan != nil && !c.shouldPlan(intent)) {
+		return c.execute(ctx, p, input, false)
 	}
 	// The executor consumes the plan, so its work still belongs to the planner's
 	// identity scope even when the executor itself is an ordinary API provider.
@@ -151,11 +165,11 @@ func (c *Coordinator) RunRich(ctx context.Context, input RichInput) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	input.Text = formatHandoff(input.Text, plan)
-	return c.execute(ctx, p, input)
+	input.Text = formatHandoff(input.Text, promptprofile.EscapeHostTags(plan))
+	return c.execute(ctx, p, input, true)
 }
 
-func (c *Coordinator) execute(ctx context.Context, p *plannerState, input RichInput) error {
+func (c *Coordinator) execute(ctx context.Context, p *plannerState, input RichInput, planned bool) error {
 	c.sink.Emit(event.Event{Kind: event.Phase, Text: c.executor.prov.Name() + " · executing"})
 	// Keep the provider task scope, but never cancel an executing turn just
 	// because the next planner must start from a clean slate.
@@ -165,7 +179,7 @@ func (c *Coordinator) execute(ctx context.Context, p *plannerState, input RichIn
 	if err := c.checkPlanner(p); err != nil {
 		return err
 	}
-	return c.executor.RunRich(ctx, input)
+	return c.executor.runRich(ctx, input, planned)
 }
 
 // plan streams a plan from the planner and appends it to the planner session, so
@@ -261,11 +275,15 @@ func plannerSink(sink event.Sink) event.Sink {
 	}
 	return event.FuncSink(func(e event.Event) {
 		switch e.Kind {
-		case event.TurnStarted, event.TurnDone:
+		case event.TurnStarted, event.TurnDone, event.AnswerCommitted:
+			// The plan is intermediate output, not the parent turn's answer.
 			return
-		default:
-			sink.Emit(e)
+		case event.Reasoning, event.Text, event.Message:
+			// Keep the display stream, but only executor messages have a
+			// corresponding assistant entry in the parent session.
+			e.ItemType = event.ItemPlan
 		}
+		sink.Emit(e)
 	})
 }
 

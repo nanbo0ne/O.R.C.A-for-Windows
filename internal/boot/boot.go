@@ -298,48 +298,30 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	riskClassifier := control.NewProviderRiskClassifier(riskProv).WithTelemetry(sink, riskPricing, riskEndpoint)
 
-	sysPrompt, err := cfg.ResolveSystemPrompt()
-	if err != nil {
-		return nil, err
+	spec := promptprofile.SystemSpec{
+		Profile:  runtimeProfile,
+		Language: config.ActiveLanguagePolicy,
+		Vision:   config.BuildVisionPolicy(mainVisionEnabled),
 	}
-	outputStylePrompt := ""
-	historySearch, historyRead := enabledHistoryTools(cfg)
-	// Paired guidance is only usable if the allowlist permits both steps.
-	routingLibrary := cfg.ToolLibrary
-	routingLibrary.ConversationSearchEnabled = historySearch && historyRead
-	toolRoutingPolicy := config.BuildActiveToolRoutingPolicy(routingLibrary)
-	if !codingMode {
-		toolRoutingPolicy = config.BuildWorkToolRoutingPolicy(routingLibrary)
-	}
-	if strings.TrimSpace(sysPrompt) == strings.TrimSpace(config.DefaultAgentSystemPrompt) {
-		sysPrompt = ""
-	}
-	// Output style: fold the selected persona/tone block into the base prompt
-	// before language/memory/skills append, so a "replace" style (keep-coding
-	// false) still keeps those. Applied once, into the cache-stable prefix.
-	if st, ok := outputstyle.Resolve(cfg.Agent.OutputStyle, outputstyle.Dirs()); ok {
-		if codingMode || assistantMode || orcaMode {
-			outputStylePrompt = outputstyle.Apply("", st)
+	// The fixed broker does not inherit a project's custom agent persona.
+	if !orcaMode {
+		custom, err := cfg.ResolveSystemPrompt()
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(custom) != strings.TrimSpace(config.DefaultAgentSystemPrompt) {
+			spec.Custom = custom
 		}
 	}
-	trackingPolicy := config.TaskTrackingPolicy
-	if !trackingToolsEnabled(cfg.Tools.Enabled) {
-		trackingPolicy = ""
+	if st, ok := outputstyle.Resolve(cfg.Agent.OutputStyle, outputstyle.Dirs()); ok {
+		spec.OutputStyle = outputstyle.Apply("", st)
 	}
-	switch runtimeProfile {
-	case RuntimeProfileAssistant:
-		sysPrompt = promptprofile.AssistantSystemPromptWithCustom(sysPrompt, outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
-	case RuntimeProfileOrca:
-		sysPrompt = promptprofile.OrcaSystemPrompt(outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
-	default:
-		sysPrompt = promptprofile.CodingSystemPrompt(sysPrompt, outputStylePrompt, trackingPolicy, toolRoutingPolicy, config.BuildVisionModePolicy(visionMode), config.ActiveLanguagePolicy)
-	}
+	historySearch, historyRead := enabledHistoryTools(cfg)
+	routingLibrary := cfg.ToolLibrary
+	routingLibrary.ConversationSearchEnabled = historySearch && historyRead
 
-	// Persistent memory (ORCA.md / AGENTS.md hierarchy + auto-memory index)
-	// folds into the system prompt exactly here, once: it becomes part of the
-	// durable, cache-stable prefix every turn reuses, so memory costs nothing per
-	// turn. Mid-session changes never touch this prefix — they ride the
-	// controller's transient turn-injection and fold in on the next session.
+	// Load project checks now, but pin the memory block only after tool
+	// registration. Work and control sessions use selective per-turn recall.
 	memoryProfile := memory.ProfileSharedAgent
 	if assistantMode || orcaMode {
 		memoryProfile = memory.ProfileAssistant
@@ -349,9 +331,6 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	mem := memory.Load(memory.Options{CWD: root, UserDir: config.MemoryUserDir(), Profile: memoryProfile, AssistantStoreDir: opts.AssistantMemoryStoreDir})
 	projectChecks := instruction.ExtractHostChecks(mem.Docs)
-	if codingMode {
-		sysPrompt = memory.Compose(sysPrompt, mem)
-	}
 
 	// Skills: discover playbooks (built-in + project/custom/global) and fold their
 	// one-liner index into the same cache-stable prefix — names + descriptions
@@ -374,7 +353,6 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// Keep the unfiltered store for later settings refreshes, without a second
 	// filesystem scan during controller construction.
 	allSkillStore := skill.New(skill.Options{ProjectRoot: root, CustomPaths: cfg.SkillCustomPaths(), ExcludedPaths: cfg.SkillExcludedPaths(), MaxDepth: cfg.SkillMaxDepth(), Stderr: io.Discard})
-	sysPrompt = skill.ApplyIndex(sysPrompt, skills)
 
 	reg := tool.NewRegistry()
 	bashSpec := sandbox.Spec{Mode: cfg.BashMode(), WriteRoots: cfg.WriteRootsForRoot(root), Network: cfg.Sandbox.Network}
@@ -570,8 +548,8 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			}
 		}
 		if len(cgTools) > 0 {
-			sysPrompt += "\n\n" + codegraph.SteerTextForTools(cgTools)
-			skill.SetExtraReadTools(cgTools)
+			spec.ProjectTools = codegraph.SteerTextForTools(cgTools)
+			skillStore.SetExtraReadTools(cgTools)
 		}
 	}
 
@@ -702,10 +680,9 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		}
 		return models
 	}
-	// Unknown models may try their own attachments, never a different provider.
-	imageFallback := ""
-	if route, err := resolveMediaRoute(cfg, metadataStore, modelmeta.ModelRef(entry)); err == nil {
-		imageFallback = route.Model
+	// Use the same role, capability and account checks as view_image.
+	taskImageRoute := func() (agent.MediaRoute, error) {
+		return resolveMediaRoute(cfg, metadataStore, modelmeta.ModelRef(entry))
 	}
 	taskTool := agent.NewTaskTool(execProv, entry.Price, reg, maxSteps,
 		entry.ContextWindow, cfg.Agent.SoftCompactRatio, cfg.Agent.CompactRatio, cfg.Agent.CompactForceRatio,
@@ -715,8 +692,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		WithTranscriptIdentityResolver(subagentIdentity).
 		WithProviderEndpoint(entry.BaseURL).
 		WithProviderEndpointResolver(resolveSubagentEndpoint).
-		WithVisionDefault(cfg.Agent.SubagentModels[config.VisionSubagentRole]).
-		WithVisionFallback(imageFallback).
+		WithTaskImageRoute(taskImageRoute).
 		WithVision(visionMode, visionStatus, imageLoader)
 	for _, t := range agent.NewCollaborationTools(taskTool, cfg) {
 		reg.Add(t)
@@ -728,7 +704,6 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	ws := builtin.Workspace{Dir: root, WriteRoots: cfg.WriteRootsForRoot(root), Bash: bashSpec, BashTimeout: bashTimeout}
 	runtimeTools := installSessionTools(reg, cfg, ws, sessionDir, codingMode, hostTools, taskTool, headlessGate)
-	sysPrompt += sessionToolGuidance(reg)
 	previousCleanup := cleanup
 	cleanup = func() { runtimeTools.Close(); previousCleanup() }
 
@@ -885,6 +860,51 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		}
 	}
 
+	// Custom slash commands (.orca/commands + user dir). Best-effort: a malformed
+	// file is skipped, and a load error never blocks the session.
+	cmds, _ := command.Load(config.CommandDirsForRoot(root)...)
+
+	// Expose the loaded slash commands (skills + custom commands) to the model via
+	// the slash_command tool, so it can invoke a project playbook by name the way a
+	// user types "/name". Skills are added first, then commands, so a command wins
+	// a name clash — matching the prompt's command-over-skill precedence.
+	var slashEntries []command.SlashEntry
+	for _, sk := range skills {
+		if sk.RunAs == skill.RunSubagent {
+			continue // a slash expansion must not inline an isolated playbook
+		}
+		sk := sk
+		slashEntries = append(slashEntries, command.SlashEntry{
+			Name:        sk.Name,
+			Description: sk.Description,
+			Render:      func(args []string) string { return skill.Render(sk, strings.Join(args, " ")) },
+		})
+	}
+	for _, cmd := range cmds {
+		cmd := cmd
+		slashEntries = append(slashEntries, command.SlashEntry{
+			Name:        cmd.Name,
+			Description: cmd.Description,
+			ArgHint:     cmd.ArgHint,
+			Render:      func(args []string) string { return cmd.Render(args) },
+		})
+	}
+	reg.Add(command.NewSlashCommandTool(slashEntries))
+
+	// Assemble once from the final capability set. Plugin descriptions and
+	// changing tool results never become part of this cache-stable prefix.
+	hasTool := func(name string) bool { _, ok := reg.Get(name); return ok }
+	if hasTool("todo_write") && hasTool("complete_step") {
+		spec.Tracking = config.TaskTrackingPolicy
+	}
+	spec.Deferred = runtimeTools.FocusLocalTools()
+	spec.Routing = config.BuildToolRoutingPolicy(routingLibrary, !codingMode, hasTool)
+	spec.ToolGuide = sessionToolGuidance(reg)
+	sysPrompt := spec.Build()
+	if codingMode {
+		sysPrompt = memory.Compose(sysPrompt, mem)
+	}
+	sysPrompt = skill.ApplyIndex(sysPrompt, skills)
 	execSess := agent.NewSession(sysPrompt)
 	var mainImageLoader func(context.Context, provider.ImageContent) (provider.ImageContent, error)
 	if mainVisionEnabled {
@@ -918,42 +938,13 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		ImageLoader:       mainImageLoader,
 	}, sink)
 
-	// Custom slash commands (.orca/commands + user dir). Best-effort: a malformed
-	// file is skipped, and a load error never blocks the session.
-	cmds, _ := command.Load(config.CommandDirsForRoot(root)...)
-
-	// Expose the loaded slash commands (skills + custom commands) to the model via
-	// the slash_command tool, so it can invoke a project playbook by name the way a
-	// user types "/name". Skills are added first, then commands, so a command wins
-	// a name clash — matching the prompt's command-over-skill precedence.
-	var slashEntries []command.SlashEntry
-	for _, sk := range skills {
-		sk := sk
-		slashEntries = append(slashEntries, command.SlashEntry{
-			Name:        sk.Name,
-			Description: sk.Description,
-			Render:      func(args []string) string { return skill.Render(sk, strings.Join(args, " ")) },
-		})
-	}
-	for _, cmd := range cmds {
-		cmd := cmd
-		slashEntries = append(slashEntries, command.SlashEntry{
-			Name:        cmd.Name,
-			Description: cmd.Description,
-			ArgHint:     cmd.ArgHint,
-			Render:      func(args []string) string { return cmd.Render(args) },
-		})
-	}
-	reg.Add(command.NewSlashCommandTool(slashEntries))
-
 	var runner agent.Runner = executor
 	label := entry.Model
 	var classifier *control.ProviderAutoPlanClassifier
 
 	// Two-model collaboration: a distinct planner_model wraps the executor in a
 	// Coordinator with its own session, kept separate for cache stability. The
-	// planner gets the same standing memory context and a filtered read-only
-	// research tool set, so it can inspect rules/code without side effects.
+	// planner shares the executor's memory policy and gets read-only research tools.
 	if pm := cfg.Agent.PlannerModel; pm != "" {
 		pe, ok := cfg.ResolveModel(pm)
 		if !ok {
@@ -967,7 +958,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			if err != nil {
 				return nil, fmt.Errorf("planner %q: %w", pm, err)
 			}
-			plannerSess := agent.NewSession(agent.PlannerPromptWithContext(mem.Block()))
+			plannerSess := agent.NewSession(agent.PlannerPromptForProfile(runtimeProfile, mem))
 			// Coordinator filters the registry and checks the executor's live gate.
 			runner = agent.NewCoordinator(plannerProv, plannerSess, pe.Price, reg, agent.Options{
 				MaxSteps:          cfg.Agent.PlannerMaxSteps,

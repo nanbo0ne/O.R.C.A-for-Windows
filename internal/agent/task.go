@@ -25,7 +25,11 @@ const DefaultTaskSystemPrompt = `你是由父级编程 Agent 调用的 subagent�
 
 var subagentMetaTools = []string{
 	"task",
-	"ask", "bash_output", "wait", "kill_shell", "conversation_dispatch",
+	"ask", "bash_output", "wait", "kill_shell",
+	// These carry the parent controller's identity, even for read-only calls.
+	// Local conversation_search / conversation_history_read keep their own policy.
+	"conversation_list", "conversation_read", "conversation_dispatch", "conversation_wait",
+	"conversation_status", "conversation_cancel", "conversation_create", "automation_history",
 	"exec_command", "write_stdin", "job_list", "job_output", "job_kill",
 	"node_repl_exec", "python_repl_exec", "read_tool_result", "tool_search",
 	"workflow", "read_pdf", "view_image",
@@ -33,7 +37,7 @@ var subagentMetaTools = []string{
 	"list_agents", "list_subagent_models",
 	"create_goal", "get_goal", "update_goal",
 	"request_user_input_async", "send_message_to_user_async",
-	"run_skill",
+	"run_skill", "slash_command",
 	"read_skill",
 	"install_skill",
 	"install_source",
@@ -86,6 +90,7 @@ type TaskTool struct {
 	identityProfile   func(modelRef, effort string) (string, string)
 	visionModel       string
 	visionFallback    string
+	visionRoute       func() (MediaRoute, error)
 	visionMode        string
 	visionCapability  func(modelRef string) string
 	imageLoader       func(context.Context, provider.ImageContent) (provider.ImageContent, error)
@@ -159,6 +164,13 @@ func (t *TaskTool) WithVisionDefault(modelRef string) *TaskTool {
 	return t
 }
 
+// WithTaskImageRoute makes the host's routing decision authoritative for
+// implicit destinations only. An unavailable role must not fall back to task.
+func (t *TaskTool) WithTaskImageRoute(resolve func() (MediaRoute, error)) *TaskTool {
+	t.visionRoute = resolve
+	return t
+}
+
 // WithVisionFallback accepts only a host-verified official fallback, distinct
 // from the explicit vision-role override passed to WithVisionDefault.
 func (t *TaskTool) WithVisionFallback(modelRef string) *TaskTool {
@@ -219,12 +231,8 @@ func (t *TaskTool) ResolveProfile(args json.RawMessage) *event.Profile {
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil
 	}
-	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" &&
-		t.defaultImageModel() == "" {
-		return nil
-	}
 	model, effort := t.effectiveProfileForImages(p.Model, p.Effort, len(p.Images) > 0)
-	if model == "" && effort == "" {
+	if model == "" && (len(p.Images) > 0 || effort == "") {
 		return nil
 	}
 	return &event.Profile{Model: model, Effort: effort}
@@ -239,8 +247,7 @@ func (t *TaskTool) effectiveProfileForImages(model, effort string, hasImages boo
 	effort = strings.TrimSpace(effort)
 	if model == "" && hasImages {
 		model = t.defaultImageModel()
-	}
-	if model == "" {
+	} else if model == "" {
 		model = strings.TrimSpace(t.subagentModel)
 	}
 	if effort == "" {
@@ -250,13 +257,37 @@ func (t *TaskTool) effectiveProfileForImages(model, effort string, hasImages boo
 }
 
 func (t *TaskTool) defaultImageModel() string {
+	return t.defaultImageRoute().Model
+}
+
+func (t *TaskTool) defaultImageRoute() MediaRoute {
+	if t.visionRoute != nil {
+		route, err := t.visionRoute()
+		if err != nil || route.Capability == "unsupported" || route.Endpoint == "" {
+			return MediaRoute{}
+		}
+		return route
+	}
 	if t.visionModel != "" {
-		return t.visionModel
+		// Legacy hosts may pin their own current model without a catalog.
+		// A different provider, however, needs positive vision support.
+		if t.visionModel != t.baseModel {
+			status := "unknown"
+			if t.visionCapability != nil {
+				status = t.visionCapability(t.visionModel)
+			}
+			from, _, _ := strings.Cut(t.baseModel, "/")
+			to, _, qualified := strings.Cut(t.visionModel, "/")
+			if status == "unsupported" || (qualified && to != from && status != "supported") {
+				return MediaRoute{}
+			}
+		}
+		return MediaRoute{Model: t.visionModel}
 	}
 	if t.baseModel != "" && t.visionCapability != nil && t.visionCapability(t.baseModel) == "supported" {
-		return t.baseModel
+		return MediaRoute{Model: t.baseModel}
 	}
-	return t.visionFallback
+	return MediaRoute{Model: t.visionFallback}
 }
 
 func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
@@ -281,8 +312,17 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if p.RunInBackground && (t.foregroundOnly || ctx.Value(collaborationChildKey{}) == true && !t.canCollectBackground()) {
 		return "", errors.New("background task unavailable without wait; use foreground delegation")
 	}
-	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" && t.defaultImageModel() == "" {
-		return "", fmt.Errorf("image task requires a model; provide an explicit model")
+	var route MediaRoute
+	imageCtx := ctx
+	if len(p.Images) > 0 && strings.TrimSpace(p.Model) == "" {
+		route = t.defaultImageRoute()
+		if route.Model == "" {
+			return "", fmt.Errorf("image task requires a model; no verified default destination available")
+		}
+		p.Model = route.Model
+		if t.visionRoute != nil {
+			imageCtx = withMediaDestination(ctx, route.Model, route.Endpoint, route.FallbackFrom)
+		}
 	}
 
 	maxSteps := p.MaxSteps
@@ -305,9 +345,12 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 		return "", fmt.Errorf("none of the requested tools are available to the sub-agent; keep parent-only operations in the parent session")
 	}
 	modelRef, effortRef := t.effectiveProfileForImages(p.Model, p.Effort, len(p.Images) > 0)
-	selectedImages, err := t.selectImages(ctx, p.Images, modelRef)
+	selectedImages, err := t.selectImages(imageCtx, p.Images, modelRef)
 	if err != nil {
 		return "", err
+	}
+	if route.Model != "" && route != t.defaultImageRoute() {
+		return "", fmt.Errorf("image task destination changed during approval; no image sent")
 	}
 	parentID, parent, _, _ := CallContext(ctx)
 	parentTurnID, parentTurnLifetime := ParentTurn(ctx)
@@ -330,6 +373,10 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	// sub-agent's tool activity still streams, nested under this call, because the
 	// nested sink captures the parent ID + stream now (not from the job ctx).
 	if p.RunInBackground {
+		if err := ctx.Err(); err != nil {
+			run.Release()
+			return "", err
+		}
 		jm, ok := jobs.ScopeFromContext(ctx)
 		if !ok {
 			if run != nil {
@@ -361,12 +408,13 @@ func (t *TaskTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			})}
 		}
 		childSink, childDone := taskLifecycleSink(parentID, parent, parentTurnID)
-		job, err := jm.Start("task", label, func(jobCtx context.Context, _ io.Writer) (string, error) {
+		job, err := jm.StartIfActive(ctx, "task", label, func(jobCtx context.Context, _ io.Writer) (string, error) {
 			defer childDone()
 			defer run.Release()
 			if access, ok := ctx.Value(delegationKey{}).(delegatedAccess); ok {
 				jobCtx = context.WithValue(jobCtx, delegationKey{}, access)
 			}
+			jobCtx = carryCommandRefusals(jobCtx, ctx)
 			// Carry attribution and its budget lifetime, not foreground cancellation.
 			if parentTurnID != "" {
 				jobCtx = context.WithValue(jobCtx, parentTurnContextKey{}, parentTurnContext{id: parentTurnID, lifetime: parentTurnLifetime})

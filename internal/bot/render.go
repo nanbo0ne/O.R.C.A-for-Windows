@@ -2,18 +2,18 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
 )
 
 // renderSink renders DeepSeek-Orca event streams into compact IM messages.
-// It buffers assistant text until TurnDone so mobile clients receive a coherent
-// reply instead of many tiny streaming bubbles.
+// Only AnswerCommitted supplies a reply. Text and Message may be incomplete,
+// rejected by readiness checks, or part of a tool step.
 type renderSink struct {
 	ctx      context.Context
 	adapter  Adapter
@@ -21,15 +21,18 @@ type renderSink struct {
 	chatType ChatType
 	replyTo  string
 	logger   *slog.Logger
-	ctrl     *control.Controller
 	onAsk    func(event.Ask)
 
-	buf             strings.Builder
-	finalText       string
+	turnID          string
+	answer          committedAnswer
 	toolNames       map[string]string
 	sentProgress    map[string]bool
 	lastProgressAt  time.Time
 	progressCounter int
+}
+
+type committedAnswer struct {
+	text, itemID, messageID string
 }
 
 func newRenderSink(ctx context.Context, adapter Adapter, chatID string, chatType ChatType, replyTo string, logger *slog.Logger, onAsk func(event.Ask)) *renderSink {
@@ -49,19 +52,24 @@ func newRenderSink(ctx context.Context, adapter Adapter, chatID string, chatType
 func (s *renderSink) Emit(e event.Event) {
 	switch e.Kind {
 	case event.TurnStarted:
-		s.buf.Reset()
-		s.finalText = ""
+		s.turnID = e.TurnID
+		s.answer = committedAnswer{}
 		s.toolNames = make(map[string]string)
 		s.sentProgress = make(map[string]bool)
 		s.lastProgressAt = time.Time{}
 		s.progressCounter = 0
 
-	case event.Text:
-		s.buf.WriteString(e.Text)
-
-	case event.Message:
-		if strings.TrimSpace(e.Text) != "" {
-			s.finalText = e.Text
+	case event.AnswerCommitted:
+		if s.turnID != "" && e.TurnID != "" && e.TurnID != s.turnID {
+			return
+		}
+		if s.turnID == "" {
+			s.turnID = e.TurnID
+		}
+		s.answer = committedAnswer{
+			text:      strings.TrimSpace(e.Text),
+			itemID:    firstNonEmptyBotString(e.FinalItemID, e.ItemID),
+			messageID: firstNonEmptyBotString(e.FinalMessageID, e.MessageID),
 		}
 
 	case event.ToolDispatch:
@@ -110,10 +118,25 @@ func (s *renderSink) Emit(e event.Event) {
 		_ = s.send(msg)
 
 	case event.TurnDone:
-		s.flushFinal()
-		if e.Err != nil && !strings.Contains(e.Err.Error(), "context canceled") {
-			s.sendImmediate(fmt.Sprintf("执行出错：%v", e.Err))
+		if s.turnID != "" && e.TurnID != "" && e.TurnID != s.turnID {
+			return
 		}
+		answer := s.answer
+		s.answer = committedAnswer{}
+		if e.Err != nil {
+			if e.Outcome != event.TurnOutcomeCancelled && !errors.Is(e.Err, context.Canceled) && !strings.Contains(e.Err.Error(), "context canceled") {
+				s.sendImmediate(fmt.Sprintf("执行出错：%v", e.Err))
+			}
+			return
+		}
+		// Older synchronous callers omit Outcome and lifecycle IDs.
+		if e.Outcome != "" && e.Outcome != event.TurnOutcomeSuccess {
+			return
+		}
+		if (e.FinalItemID != "" && e.FinalItemID != answer.itemID) || (e.FinalMessageID != "" && e.FinalMessageID != answer.messageID) {
+			return
+		}
+		s.sendImmediate(answer.text)
 
 	case event.Notice:
 		if e.Level == event.LevelWarn {
@@ -140,19 +163,6 @@ func (s *renderSink) sendProgress(text string) {
 	s.progressCounter++
 	s.lastProgressAt = time.Now()
 	s.sendImmediate(text)
-}
-
-func (s *renderSink) flushFinal() {
-	text := strings.TrimSpace(s.finalText)
-	if text == "" {
-		text = strings.TrimSpace(s.buf.String())
-	}
-	if text == "" {
-		return
-	}
-	s.sendImmediate(text)
-	s.buf.Reset()
-	s.finalText = ""
 }
 
 func (s *renderSink) sendImmediate(text string) {
@@ -197,9 +207,9 @@ func toolProgressText(name string, readOnly bool) string {
 func toolDoneText(name string) string {
 	switch strings.TrimSpace(name) {
 	case "apply_patch", "write_file", "edit_file":
-		return "文件修改已完成。"
+		return "已收到文件修改结果，正在继续处理…"
 	case "bash", "shell", "run_command":
-		return "命令执行已完成。"
+		return "已收到命令结果，正在继续处理…"
 	}
 	return ""
 }

@@ -18,6 +18,38 @@ import (
 	"golang.org/x/text/encoding/unicode"
 )
 
+func TestGlobMultipleRecursiveSegments(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{
+		"src/a.go", "src/one/b.go", "src/one/two/c.go", "lib/src/one/two/three/d.go",
+		"lib/src/one/src/test/e.go", "lib/src/one/test/inner/f.go", "other/g.go", "src/not-go.txt",
+	} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ pattern, want string }{
+		{"**/src/**/*.go", "abcdef"}, {"**/src/**/**/test/**/?.go", "ef"},
+		{"**/src/**/test/*.go", "e"}, {"**/src/*/*.go", "be"}, {"**/src/*.go", "a"},
+		{"src/*/*.go", "b"},
+	} {
+		got := runTool(t, globTool{workDir: root}, map[string]any{"pattern": tc.pattern})
+		paths := strings.Split(got, "\n")
+		if len(paths) != len(tc.want) {
+			t.Fatalf("%s returned %v", tc.pattern, paths)
+		}
+		for _, letter := range tc.want {
+			if !strings.Contains(got, string(os.PathSeparator)+string(letter)+".go") {
+				t.Fatalf("%s missed %c.go", tc.pattern, letter)
+			}
+		}
+	}
+}
+
 func TestGlobRecursiveReadFailure(t *testing.T) {
 	root := t.TempDir()
 	first := filepath.Join(root, "a.log")
@@ -191,6 +223,33 @@ func TestGrepOversizeCancellation(t *testing.T) {
 		cancel()
 		if !errors.Is(err, context.Canceled) || unread.Len() == 0 || g.count != 0 {
 			t.Fatalf("%s: drained or returned cancelled row: err=%v, unread=%d, rows=%d", pattern, err, unread.Len(), g.count)
+		}
+	}
+}
+
+func TestGrepLegacyAfterASCIIPrefix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.txt")
+	pad := strings.Repeat("a", 9000) + strings.Repeat("\u4e2d", 530000)
+	raw, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(pad + "RIGHT_HERE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		pattern string
+		offset  int
+	}{{"RIGHT_HERE", len(pad)}, {"\u4e2d", 9000}} {
+		out := runTool(t, grepTool{}, map[string]any{"path": path, "pattern": tc.pattern})
+		first, _, _ := strings.Cut(out, "\n")
+		_, args, ok := strings.Cut(first, "read_file ")
+		if !ok || !strings.Contains(args, fmt.Sprintf(`"line_byte_offset":%d`, tc.offset)) {
+			t.Fatalf("missing or wrong decoded coordinate: %.200q", first)
+		}
+		page, err := (readFile{}).Execute(t.Context(), json.RawMessage(args))
+		if err != nil || !strings.HasPrefix(page, "1\u2192"+tc.pattern) {
+			t.Fatalf("read_file mismatch: %.60q %v", page, err)
 		}
 	}
 }

@@ -89,7 +89,12 @@ func (g taskImagePolicyGate) Check(ctx context.Context, name string, args json.R
 		if err != nil {
 			return false, "invalid image path", err
 		}
-		for _, alias := range []string{rel, filepath.ToSlash(rel)} {
+		aliases := []string{rel, filepath.ToSlash(rel)}
+		if dir := qaAttachmentDir(g.workspace); dir != "" && isAttachmentRef(rel) {
+			physical := filepath.Join(dir, filepath.Base(rel))
+			aliases = append(aliases, physical, filepath.ToSlash(physical))
+		}
+		for _, alias := range aliases {
 			_, source := g.policy.DecideSubjectDetailed(name, ro, alias)
 			if source == permission.DecisionDenyRule || (source == permission.DecisionAskRule && original != permission.DecisionDenyRule) {
 				values["path"] = alias

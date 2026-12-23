@@ -99,7 +99,13 @@ func (m *CommandSessions) prepare(ctx context.Context, p commandSessionArgs) (*e
 	}
 	if sh.Kind == sandbox.ShellPowerShell {
 		// sandbox.Command already sets -NoProfile, -NonInteractive and UTF-8 output.
-		command = "[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false);\n" + command
+		// A later Write-Output must not hide an unhandled cmdlet error. Explicit
+		// -ErrorAction and try/catch still take precedence. -Command normally
+		// collapses native failures to 1; only forward LASTEXITCODE on failure,
+		// since it can outlive a successful recovery command.
+		command = "[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false);\n" +
+			"$ErrorActionPreference='Stop'\n" + command +
+			"\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
 	}
 
 	// Match bash's sandbox (including the host's warned fallback if unavailable).

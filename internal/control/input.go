@@ -2,22 +2,12 @@ package control
 
 import (
 	"context"
-	"regexp"
 	"strings"
 
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/promptprofile"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/skill"
 )
-
-var reComposeBlock = regexp.MustCompile(`(?s)^\s*(?:<host_context\b[^>]*>.*?</host_context>|<(?:memory-update|background-jobs|system-reminder|workflow-reminder|automation-context)>.*?</(?:memory-update|background-jobs|system-reminder|workflow-reminder|automation-context)>)\s*(?:\n|$)`)
-
-var reservedHostTag = regexp.MustCompile(`(?i)</?host_context\b`)
-
-func escapeReservedHostTags(text string) string {
-	return reservedHostTag.ReplaceAllStringFunc(text, func(tag string) string {
-		return strings.Replace(tag, "<", "&lt;", 1)
-	})
-}
 
 // PlanModeMarker is prepended to every user turn while plan mode is on. It rides
 // in the user message (not the system prompt or tools), so the cache-stable
@@ -46,9 +36,11 @@ const (
 func StripComposePrefixes(content string) string {
 	s := content
 	for {
-		next := reComposeBlock.ReplaceAllStringFunc(s, func(match string) string {
-			return ""
-		})
+		if next, ok := strings.CutPrefix(s, PlanModeMarker); ok {
+			s = strings.TrimLeft(next, "\r\n")
+			continue
+		}
+		next := promptprofile.StripLegacyBlocks(s)
 		if next == s {
 			break
 		}
@@ -98,8 +90,8 @@ var syntheticPrefixes = []string{
 	"上一条助手回复在流式输出期间被中断",
 	"上一条助手回复在完成可见答案文本前被流式中断",
 	"上一条助手回复结束时没有任何可见答案文本",
-	"<context-checkpoint>",
-	"<compaction-summary>",
+	"<context-checkpoint>\nCONTEXT CHECKPOINT\n",
+	"<compaction-summary>\nSummary of ",
 	"Summary of the later conversation (compacted from here on):",
 	"Summary of earlier conversation (compacted up to here):",
 	"[Mid-turn steer queued by the user.",
@@ -110,6 +102,22 @@ var syntheticPrefixes = []string{
 // returning the message to actually send to the model. The frontend keeps
 // showing the raw text as the user bubble.
 func (c *Controller) Compose(text string) string {
+	return c.turnInputs(text).Compose()
+}
+
+// Only the executor's current request may carry the live conversation index.
+// Neither the durable task nor the planner's transcript should contain it.
+func (c *Controller) composeTurn(ctx context.Context, text, raw, display string) (context.Context, string) {
+	turn := c.turnInputs(text)
+	if display == "" {
+		display = raw
+	}
+	ctx = agent.WithControllerTurn(ctx, c.executor, raw, display, turn.AutomationBlock(), turn.Plan != "")
+	turn.Automation = ""
+	return ctx, turn.Compose()
+}
+
+func (c *Controller) turnInputs(text string) promptprofile.TurnInputs {
 	c.mu.Lock()
 	plan := c.planMode
 	goal := c.goal
@@ -124,60 +132,31 @@ func (c *Controller) Compose(text string) string {
 	c.pendingMemory = nil
 	c.mu.Unlock()
 
-	// The model can distinguish genuine host context only because raw user text
-	// cannot introduce the reserved wrapper verbatim.
-	text = escapeReservedHostTags(text)
-
-	if turnContext != nil {
-		if contextBlock := strings.TrimSpace(turnContext()); contextBlock != "" {
-			text = `<host_context type="automation" trust="host">` + "\n" + contextBlock + "\n</host_context>\n\n" + text
-		}
-	}
-
-	if reminder := promptprofile.WorkflowReminder(askWorkflow, stepThinking); reminder != "" {
-		text = reminder + "\n\n" + text
+	turn := promptprofile.TurnInputs{
+		User: text, Changes: notes,
+		Workflow: promptprofile.WorkflowReminder(askWorkflow, stepThinking),
 	}
 	if enhanced || memoryReminder {
-		if reminder := promptprofile.MemoryReminder(mem); reminder != "" {
-			text = reminder + "\n\n" + text
-		}
-	}
-
-	if strings.TrimSpace(goal) != "" && goalStatus == GoalStatusRunning {
-		text = activeGoalBlock(goal) + "\n\n" + text
+		turn.Memory = promptprofile.MemoryReminder(mem)
 	}
 	if plan {
-		text = PlanModeMarker + "\n\n" + text
+		turn.Plan = PlanModeMarker
 	}
-
-	// Memory added mid-session rides the turn (never the cached system prefix),
-	// so it takes effect now without invalidating the prompt cache. It folds into
-	// the system prefix on the next session, where it costs nothing per turn.
-	if len(notes) > 0 {
-		var b strings.Builder
-		b.WriteString("<memory-update>\n")
-		b.WriteString("以下项目记忆变更刚刚完成，并从现在开始生效：\n")
-		for _, n := range notes {
-			b.WriteString("- " + n + "\n")
-		}
-		b.WriteString("</memory-update>\n\n")
-		text = b.String() + text
+	if strings.TrimSpace(goal) != "" && goalStatus == GoalStatusRunning {
+		turn.Goal = activeGoalBlock(goal)
 	}
-
-	// Background jobs that finished since the last turn ride the turn too, so the
-	// model learns of completions even though the user-facing notices don't reach
-	// its context. Like memory, this never touches the cache-stable prefix.
+	if turnContext != nil {
+		turn.Automation = turnContext()
+	}
 	if c.jobs != nil {
-		if note := c.jobs.DrainCompletedNote(); note != "" {
-			text = "<background-jobs>\n" + note + "\n</background-jobs>\n\n" + text
-		}
+		turn.Jobs = c.jobs.DrainCompletedNote()
 	}
-	return text
+	return turn
 }
 
 func activeGoalBlock(goal string) string {
 	goal = strings.TrimSpace(goal)
-	goal = strings.ReplaceAll(goal, activeGoalClose, "<\\/active-goal>")
+	goal = promptprofile.EscapeHostTags(goal)
 	var b strings.Builder
 	b.WriteString(activeGoalOpen)
 	b.WriteString("\n")

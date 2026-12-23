@@ -15,6 +15,7 @@
 package memory
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -64,84 +65,138 @@ type Source struct {
 	Body  string
 }
 
-// discoverDocs walks the memory hierarchy and returns the loaded sources in
-// ascending precedence order: user-global first, then ancestors from the
-// outermost down, then the project root, then project-local. Later sources are
-// more specific, so a model reading top-to-bottom sees the most local guidance
-// last. Discovery is best-effort: missing or unreadable files are skipped.
-func discoverDocs(cwd, userDir string) []Source {
-	var out []Source
-	seen := docSeen{}
+// Direct documents and transitive imports have separate, session-wide limits.
+// An import tree cannot consume the space reserved for higher-priority docs.
+const (
+	docBytes    = 48 << 10
+	importBytes = 16 << 10
+	maxImports  = 64
+)
 
-	// 1. User-global memory (lowest precedence).
+type discovery struct {
+	seen                         docSeen
+	docs                         []Source
+	remaining, imports, attempts int
+	warning                      string
+}
+
+func discoverDocs(cwd, userDir string) ([]Source, string) {
+	d := discovery{remaining: docBytes, imports: importBytes, attempts: maxImports}
 	if userDir != "" {
-		out = append(out, loadFrom(userDir, docNames, ScopeUser, &seen)...)
+		d.loadFrom(userDir, userDir, docNames, ScopeUser)
 	}
-
-	// 2. Ancestor chain, outermost → project root. The project root (cwd) is
-	//    tagged ScopeProject; everything above it ScopeAncestor.
-	for _, dir := range ancestorsToRoot(cwd) {
+	chain := ancestorsToRoot(cwd)
+	for _, dir := range chain {
 		scope := ScopeAncestor
 		if sameDir(dir, cwd) {
 			scope = ScopeProject
 		}
-		out = append(out, loadFrom(dir, docNames, scope, &seen)...)
+		d.loadFrom(chain[0], dir, docNames, scope)
 	}
-
-	// 3. Project-local overrides (highest precedence).
-	out = append(out, loadFrom(cwd, localNames, ScopeLocal, &seen)...)
+	d.loadFrom(chain[0], cwd, localNames, ScopeLocal)
 	if config.IsolatedProfileEnabled() {
-		out = append(out, loadFrom(config.ProjectStatePath(cwd), docNames, ScopeProject, &seen)...)
-		out = append(out, loadFrom(config.ProjectStatePath(cwd), localNames, ScopeLocal, &seen)...)
+		state := config.ProjectStatePath(cwd)
+		d.loadFrom(state, state, docNames, ScopeProject)
+		d.loadFrom(state, state, localNames, ScopeLocal)
 	}
-
-	return out
+	return d.docs, d.warning
 }
 
-// loadFrom loads each present name in dir, in order, expanding @imports relative
-// to dir. A name with no file, or one that fails to read, is silently skipped.
-func loadFrom(dir string, names []string, scope Scope, seen *docSeen) []Source {
-	var out []Source
+func (d *discovery) loadFrom(root, dir string, names []string, scope Scope) {
 	for _, name := range names {
 		path := filepath.Join(dir, name)
-		body, info, ok := readDoc(path)
-		if !ok {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
 			continue
 		}
-		if seen != nil && !seen.add(info) {
+		body, info, err := readDocument(root, path, &d.remaining)
+		if err != nil {
+			if d.warning == "" {
+				d.warning = "Memory incomplete: " + string(scope) + " " + name + " (" + err.Error() + "). Confirm missing constraints before affected work."
+			}
 			continue
 		}
-		body = resolveImports(body, dir, map[string]bool{absOf(path): true}, 0)
-		out = append(out, Source{Path: path, Scope: scope, Body: body})
+		if body == "" || !d.seen.add(info) {
+			continue
+		}
+		body = d.expand(root, dir, body, []os.FileInfo{info})
+		d.docs = append(d.docs, Source{Path: path, Scope: scope, Body: body})
 	}
-	return out
 }
 
-// readDoc opens path once and returns both its trimmed body and file identity.
-// The shared file handle keeps the content and identity tied to the same target,
-// which matters when a discovered memory path is a symlink.
-func readDoc(path string) (string, os.FileInfo, bool) {
-	if !config.ProfileDiscoveryAllowed(path) {
-		return "", nil, false
+var (
+	errBoundary = errors.New("blocked or unreadable document")
+	errBudget   = errors.New("document budget exceeded")
+)
+
+// Check both the requested path and the resolved target. Reopen relative to
+// the trusted root, so swapping a child link cannot redirect the actual read.
+func readDocument(root, path string, budget *int) (string, os.FileInfo, error) {
+	if *budget <= 0 {
+		return "", nil, errBudget
 	}
-	f, err := os.Open(path)
+	f, info, err := openDocument(root, path)
 	if err != nil {
-		return "", nil, false
+		return "", nil, err
 	}
 	defer f.Close()
+	if info.Size() > int64(*budget) {
+		return "", nil, errBudget
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(*budget)+1))
+	*budget -= len(b)
+	if err != nil {
+		return "", nil, errBoundary
+	}
+	if *budget < 0 {
+		return "", nil, errBudget
+	}
+	return strings.TrimSpace(string(b)), info, nil
+}
+
+func openDocument(root, path string) (*os.File, os.FileInfo, error) {
+	root, path = absOf(root), absOf(path)
+	if !localDocument(root, path) || !config.ProfileDiscoveryAllowed(path) {
+		return nil, nil, errBoundary
+	}
+	base, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, nil, errBoundary
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil || !localDocument(base, target) || !config.ProfileDiscoveryAllowed(target) {
+		return nil, nil, errBoundary
+	}
+	before, err := os.Stat(target)
+	if err != nil || !before.Mode().IsRegular() {
+		return nil, nil, errBoundary
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return nil, nil, errBoundary
+	}
+	f, err := os.OpenInRoot(base, rel)
+	if err != nil {
+		return nil, nil, errBoundary
+	}
 	info, err := f.Stat()
-	if err != nil {
-		return "", nil, false
+	if err != nil || !os.SameFile(before, info) {
+		f.Close()
+		return nil, nil, errBoundary
 	}
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return "", nil, false
+	return f, info, nil
+}
+
+func localDocument(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) || strings.Contains(rel, ":") {
+		return false
 	}
-	body := strings.TrimSpace(string(b))
-	if body == "" {
-		return "", nil, false
+	for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/") {
+		if part == ".git" || part == ".orca" || part == ".deepseek-orca" || part == ".env" || strings.HasPrefix(part, ".env.") {
+			return false
+		}
 	}
-	return body, info, true
+	return true
 }
 
 // docSeen tracks physical files already loaded during discovery. Paths are not
@@ -203,37 +258,37 @@ func gitRoot(dir string) string {
 	}
 }
 
-// resolveImports inlines lines that are exactly "@<path>" by replacing them with
-// the referenced file's content. Paths resolve relative to baseDir, with a
-// leading ~ expanded to home and absolute paths honored as-is. Recurses up to
-// maxImportDepth with cycle detection via seen (absolute paths). An import that
-// cannot be read is left as-is so the user can see what failed.
-func resolveImports(body, baseDir string, seen map[string]bool, depth int) string {
-	if depth >= maxImportDepth {
-		return body
-	}
+// Track only the current ancestry: two independent branches may legitimately
+// include the same file. Budget warnings never echo a blocked absolute path.
+func (d *discovery) expand(root, dir, body string, stack []os.FileInfo) string {
 	lines := strings.Split(body, "\n")
 	for i, line := range lines {
 		target, ok := importTarget(line)
 		if !ok {
 			continue
 		}
-		path := resolvePath(target, baseDir)
-		if !config.ProfileDiscoveryAllowed(path) {
+		if d.attempts == 0 {
+			lines[i] = ""
+			d.warning = "Memory incomplete: import count limit reached. Confirm missing constraints before affected work."
 			continue
 		}
-		abs := absOf(path)
-		if seen[abs] {
-			lines[i] = line + "  <!-- skipped: import cycle -->"
+		d.attempts--
+		if len(stack) > maxImportDepth {
+			lines[i] = "[memory import skipped: depth limit]"
 			continue
 		}
-		b, err := os.ReadFile(path)
+		path := resolvePath(target, dir)
+		content, info, err := readDocument(root, path, &d.imports)
 		if err != nil {
-			continue // leave the @line untouched; nothing to inline
+			lines[i] = "[memory import skipped: " + err.Error() + "]"
+			continue
 		}
-		seen[abs] = true
-		lines[i] = resolveImports(strings.TrimSpace(string(b)), filepath.Dir(path), seen, depth+1)
-		delete(seen, abs)
+		seen := docSeen{infos: stack}
+		if !seen.add(info) {
+			lines[i] = "[memory import skipped: import cycle]"
+			continue
+		}
+		lines[i] = d.expand(root, filepath.Dir(path), content, seen.infos)
 	}
 	return strings.Join(lines, "\n")
 }

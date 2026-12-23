@@ -24,10 +24,11 @@ func init() { tool.RegisterBuiltin(completeStep{}) }
 type completeStep struct{}
 
 type stepEvidence struct {
-	Kind    string   `json:"kind"`
-	Summary string   `json:"summary"`
-	Command string   `json:"command,omitempty"`
-	Paths   []string `json:"paths,omitempty"`
+	Kind      string   `json:"kind"`
+	Summary   string   `json:"summary"`
+	Command   string   `json:"command,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	Paths     []string `json:"paths,omitempty"`
 }
 
 // validEvidenceKinds are the evidence forms a completion may cite. "checkpoint"
@@ -42,7 +43,7 @@ var validEvidenceKinds = map[string]bool{
 func (completeStep) Name() string { return "complete_step" }
 
 func (completeStep) Description() string {
-	return "Record the evidence-backed completion of ONE step of an approved plan. Call it as you finish each step instead of silently moving on: it signs the step off with PROOF it is done — the verification you ran (command + result), the diff/files you changed, or a manual check. A completion with no evidence is REJECTED, so don't claim a step is done until you can show why. Keep the task list moving with todo_write (set the next step in_progress); use complete_step for the formal, evidenced sign-off of the finished one. Fields: `step` (which step — its title or number, matching the task list), `result` (what is now true/changed), `evidence` (≥1 item, each with `kind` = verification|diff|files|manual and a `summary`, plus optional `command`/`paths`), and optional `notes`."
+	return "Sign off ONE step of an approved plan, not ordinary ad hoc work. Match the step title or number. Cite verified results, changed files, or a manual check; keep todo_write in sync. For command evidence prefer the completed exec_command session_id over retyping commands, especially multiline ones. Never rerun a command merely to cite it."
 }
 
 func (completeStep) Schema() json.RawMessage {
@@ -60,7 +61,8 @@ func (completeStep) Schema() json.RawMessage {
       "properties":{
         "kind":{"type":"string","enum":["verification","diff","files","manual"],"description":"verification = a command/test was run; diff = a concrete code change; files = files created/edited/inspected; manual = a manual check."},
         "summary":{"type":"string","description":"The evidence itself: the test result, what the diff does, or what was confirmed."},
-        "command":{"type":"string","description":"The command run, for verification evidence (e.g. \"go test ./...\")."},
+        "session_id":{"type":"string","description":"For verification: completed, fully read exec_command session in this turn. Use instead of command."},
+        "command":{"type":"string","description":"Alternatively, exact full successful command including quotes and line breaks. Never split or reformat."},
         "paths":{"type":"array","items":{"type":"string"},"description":"Files this evidence refers to."}
       },
       "required":["kind","summary"]
@@ -136,12 +138,23 @@ func (completeStep) Execute(ctx context.Context, args json.RawMessage) (string, 
 
 func verifyStepEvidence(ctx context.Context, items []stepEvidence) (hostVerified int, manualUnverified int, err error) {
 	ledger, ok := evidence.FromContext(ctx)
+	for i, e := range items {
+		if e.SessionID != "" {
+			if e.Kind != "verification" || !ok || !ledger.HasSuccessfulSession(e.SessionID, e.Command) {
+				return 0, 0, fmt.Errorf("evidence %d: session_id needs a matching successful, fully read exec_command receipt in this turn and project; if command is supplied it must match exactly", i+1)
+			}
+		}
+	}
 	if !ok {
 		return 0, 0, nil
 	}
 	for i, e := range items {
 		switch e.Kind {
 		case "verification":
+			if e.SessionID != "" {
+				hostVerified++
+				continue
+			}
 			command := strings.TrimSpace(e.Command)
 			if command == "" {
 				return 0, 0, fmt.Errorf("evidence %d: verification command is required for host verification", i+1)
@@ -149,7 +162,7 @@ func verifyStepEvidence(ctx context.Context, items []stepEvidence) (hostVerified
 			// A transcript records what the model requested, not whether the
 			// process ran to completion. Only host receipts attest an exit.
 			if !ledger.HasSuccessfulCommand(command) {
-				return 0, 0, fmt.Errorf("evidence %d: verification command %q has no matching successful bash receipt or completed exec_command receipt in this turn", i+1, command)
+				return 0, 0, fmt.Errorf("evidence %d: verification command %q has no matching successful bash receipt or completed exec_command receipt in this turn; use the original session_id for a completed exec_command, not a rewritten command", i+1, command)
 			}
 			hostVerified++
 		case "diff":

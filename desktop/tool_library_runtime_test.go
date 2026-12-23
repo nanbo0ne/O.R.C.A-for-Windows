@@ -68,7 +68,13 @@ func (p *libraryProbe) Stream(ctx context.Context, r provider.Request) (<-chan p
 		}
 	}
 	out := make(chan provider.Chunk, 2)
-	out <- provider.Chunk{Type: provider.ChunkText, Text: "synthetic answer"}
+	if last := r.Messages[len(r.Messages)-1]; last.Role == provider.RoleUser && strings.Contains(last.Content, "discover-native-fixture") {
+		out <- provider.Chunk{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{
+			ID: "discover-native", Name: "tool_search", Arguments: `{"query":"host_command"}`,
+		}}
+	} else {
+		out <- provider.Chunk{Type: provider.ChunkText, Text: "synthetic answer"}
+	}
 	out <- provider.Chunk{Type: provider.ChunkDone}
 	close(out)
 	return out, nil
@@ -138,6 +144,13 @@ func libraryTab(t *testing.T, app *App, id, scope string) *WorkspaceTab {
 		ID: id, TopicID: id, Scope: scope, WorkspaceRoot: t.TempDir(), Ready: true,
 		model: "fake/synthetic", promptMode: promptModeAssistant, mode: "normal",
 		toolApprovalMode: control.ToolApprovalAsk,
+	}
+	if scope == scopeAutomation {
+		main, err := app.ensureAutomationMainTopic()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tab.TopicID, tab.WorkspaceRoot = main.ID, automationWorkspaceRoot()
 	}
 	app.tabs[id] = tab
 	app.tabOrder = append(app.tabOrder, id)
@@ -297,6 +310,7 @@ func TestToolLibraryOrcaRebuildAndLease(t *testing.T) {
 
 func TestToolLibraryWorkspaceOverrideAndFailedRefresh(t *testing.T) {
 	a, p := libraryFixture(t)
+	a.ctx = nil // Synchronous test tab; no Wails frontend.
 	tab := libraryTab(t, a, "overlaid", "project")
 	project := projectConfigPathForRoot(tab.WorkspaceRoot)
 	const overlay = "[tool_library]\nhost_system_tools_enabled = true\n"
@@ -328,9 +342,13 @@ func TestToolLibraryWorkspaceOverrideAndFailedRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	task := &DispatchTask{ID: "dispatch", Status: "queued", targetTabID: tab.ID, targetCtrl: old, targetSessionPath: old.SessionPath(), done: make(chan struct{})}
+	// The replacement controller publishes its committed answer through the
+	// tab sink, just as it does for a normal workspace dispatch.
+	tab.sink = &tabEventSink{tabID: tab.ID, app: a}
 	a.conversationBroker.tasks[task.ID] = task
 	a.conversationBroker.runDispatch(task, tab, &sync.Mutex{}, "dispatch-fixture")
-	if task.Status != "completed" || task.targetCtrl != tab.Ctrl || tab.Ctrl == old {
+	waitForAutosaveIdle(t, tab)
+	if task.Status != "completed" || task.Result != "synthetic answer" || task.targetCtrl != tab.Ctrl || tab.Ctrl == old {
 		t.Fatalf("dispatch did not bind refreshed target: %s %s", task.Status, task.Error)
 	}
 	if r := p.next(t); !libraryHas(r, "exec_command") || libraryHas(r, "web_search") || libraryHas(r, "conversation_dispatch") {
@@ -522,13 +540,18 @@ func TestToolLibraryPatchKeepsOverridesLocal(t *testing.T) {
 	}
 	want.ProactiveToolUseEnabled = false
 	check()
-	if err := a.SubmitToTab(tab.ID, "effective tools"); err != nil {
+	if err := a.SubmitToTab(tab.ID, "discover-native-fixture"); err != nil {
 		t.Fatal(err)
+	}
+	first := p.next(t)
+	if !libraryHas(first, "exec_command") || !libraryHas(first, "tool_search") || libraryHas(first, "host_command") ||
+		libraryHas(first, "read_pdf") || libraryHas(first, "web_search") {
+		t.Fatal("initial catalog must defer the fallback shell and respect the effective project overlays")
 	}
 	r := p.next(t)
 	waitLibraryIdle(t, tab.Ctrl)
 	if !libraryHas(r, "host_command") || libraryHas(r, "read_pdf") || libraryHas(r, "web_search") {
-		t.Fatal("rebuild ignored effective project overlays")
+		t.Fatal("discovery lost the native fallback or exposed disabled tools")
 	}
 	// Reversing only the masked user flag must preserve this controller.
 	before := tab.Ctrl

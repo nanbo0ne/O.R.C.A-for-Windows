@@ -128,7 +128,7 @@ func (c *Controller) detectRefs(line string) []ref {
 		}
 	}
 	exists := func(p string) bool {
-		if c.cpRoot != "" {
+		if c.cpRoot != "" || (isAttachmentRef(p) && qaAttachmentDir(c.cpRoot) != "") {
 			absPath, _, ok := resolveAbsRef(p, c.cpRoot)
 			if !ok {
 				return false
@@ -286,7 +286,7 @@ func pathTokenCandidates(token string) []string {
 
 func fileRefExists(path, baseDir string) bool {
 	statPath := path
-	if baseDir != "" {
+	if baseDir != "" || (isAttachmentRef(path) && qaAttachmentDir(baseDir) != "") {
 		absPath, _, ok := resolveAbsRef(path, baseDir)
 		if !ok {
 			return false
@@ -360,43 +360,34 @@ func (c *Controller) resolveRefsWithImages(ctx context.Context, line string, vis
 }
 
 func (c *Controller) prepareVisionImage(path string) (provider.ImageContent, error) {
-	absPath := path
-	if c.cpRoot != "" {
-		resolved, _, ok := resolveAbsRef(path, c.cpRoot)
-		if !ok {
-			return provider.ImageContent{}, fmt.Errorf("path is outside the workspace")
-		}
-		absPath = resolved
-	}
 	storedPath := filepath.ToSlash(path)
 	if !isAttachmentRef(path) {
+		absPath := path
+		if c.cpRoot != "" {
+			resolved, _, ok := resolveAbsRef(path, c.cpRoot)
+			if !ok {
+				return provider.ImageContent{}, fmt.Errorf("path is outside the workspace")
+			}
+			absPath = resolved
+		}
 		var err error
 		storedPath, err = SnapshotImageFile(absPath, c.cpRoot)
 		if err != nil {
 			return provider.ImageContent{}, err
 		}
-		absPath = filepath.Join(c.cpRoot, filepath.FromSlash(storedPath))
 	}
-	raw, mime, err := readImageFile(absPath)
-	if err != nil {
-		return provider.ImageContent{}, err
-	}
-	return provider.ImageContent{Path: storedPath, Name: filepath.Base(path), MediaType: mime, Size: int64(len(raw)), Data: base64.StdEncoding.EncodeToString(raw)}, nil
+	return loadImageRef(c.cpRoot, provider.ImageContent{Path: storedPath, Name: filepath.Base(path)})
 }
 
 func LoadImageContent(ctx context.Context, workspaceRoot string, image provider.ImageContent) (provider.ImageContent, error) {
 	if err := ctx.Err(); err != nil {
 		return provider.ImageContent{}, err
 	}
-	path := image.Path
-	if workspaceRoot != "" {
-		resolved, _, ok := resolveAbsRef(path, workspaceRoot)
-		if !ok {
-			return provider.ImageContent{}, fmt.Errorf("path is outside the workspace")
-		}
-		path = resolved
-	}
-	raw, mime, err := readImageFile(path)
+	return loadImageRef(workspaceRoot, image)
+}
+
+func loadImageRef(workspaceRoot string, image provider.ImageContent) (provider.ImageContent, error) {
+	raw, mime, err := readImageRef(image.Path, workspaceRoot)
 	if err != nil {
 		return provider.ImageContent{}, err
 	}
@@ -404,6 +395,20 @@ func LoadImageContent(ctx context.Context, workspaceRoot string, image provider.
 	image.Size = int64(len(raw))
 	image.Data = base64.StdEncoding.EncodeToString(raw)
 	return image, nil
+}
+
+func readImageRef(path, workspaceRoot string) ([]byte, string, error) {
+	if dir := qaAttachmentDir(workspaceRoot); dir != "" && isAttachmentRef(path) {
+		return readQAImage(dir, path)
+	}
+	if workspaceRoot != "" {
+		resolved, _, ok := resolveAbsRef(path, workspaceRoot)
+		if !ok {
+			return nil, "", fmt.Errorf("path is outside the workspace")
+		}
+		path = resolved
+	}
+	return readImageFile(path)
 }
 
 func appendRefBlock(b *strings.Builder, tag, attr, body string) {
@@ -433,7 +438,12 @@ func readFileRef(path, baseDir string) (content string, isDir bool, err error) {
 		return readFileRefUnscoped(absPath)
 	}
 
-	root, rerr := os.OpenRoot(absBase)
+	qa := isAttachmentRef(path) && qaAttachmentDir(baseDir) != ""
+	openRoot := os.OpenRoot
+	if qa {
+		openRoot = openTaskImageRoot
+	}
+	root, rerr := openRoot(absBase)
 	if rerr != nil {
 		return "", false, rerr
 	}
@@ -444,7 +454,15 @@ func readFileRef(path, baseDir string) (content string, isDir bool, err error) {
 		return "", false, rerr
 	}
 
-	info, err := root.Stat(rel)
+	var info os.FileInfo
+	if qa {
+		info, err = taskImagePathInfo(root, rel)
+		if err == nil && !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("invalid QA attachment type")
+		}
+	} else {
+		info, err = root.Stat(rel)
+	}
 	if err != nil {
 		return "", false, err
 	}
@@ -461,6 +479,20 @@ func readFileRef(path, baseDir string) (content string, isDir bool, err error) {
 		return b.String(), true, nil
 	}
 
+	var f *os.File
+	if qa {
+		// Do not let a hard link turn a logical attachment into a profile read.
+		f, err = root.Open(rel)
+		if err != nil {
+			return "", false, err
+		}
+		defer f.Close()
+		opened, err := f.Stat()
+		if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) || checkTaskImageHandle(f, opened) != nil {
+			return "", false, fmt.Errorf("invalid QA attachment file")
+		}
+	}
+
 	if strings.EqualFold(filepath.Ext(rel), ".pdf") {
 		return readPDFRef(absPath, info.Size()), false, nil
 	}
@@ -472,11 +504,13 @@ func readFileRef(path, baseDir string) (content string, isDir bool, err error) {
 		return text, false, nil
 	}
 
-	f, err := root.Open(rel)
-	if err != nil {
-		return "", false, err
+	if f == nil {
+		f, err = root.Open(rel)
+		if err != nil {
+			return "", false, err
+		}
+		defer f.Close()
 	}
-	defer f.Close()
 
 	buf := make([]byte, maxFileRefBytes+1)
 	n, rerr := io.ReadFull(f, buf)
@@ -630,6 +664,12 @@ func walkRootDir(root *os.Root, dir string, b *strings.Builder, n *int, depth in
 // as-is and the caller falls back to plain os.Stat/os.Open so CLI usage
 // (where there is no controller-scoped workspace) keeps working.
 func resolveAbsRef(path, baseDir string) (absPath, absBase string, ok bool) {
+	if isAttachmentRef(path) {
+		if dir := qaAttachmentDir(baseDir); dir != "" {
+			abs, err := qaAttachmentPath(dir, path)
+			return abs, dir, err == nil
+		}
+	}
 	if baseDir == "" {
 		return path, "", config.ProfileDiscoveryAllowed(path)
 	}

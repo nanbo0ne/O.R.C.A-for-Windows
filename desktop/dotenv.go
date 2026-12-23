@@ -243,6 +243,8 @@ func upsertEnvFile(path, key, value string) error {
 	var lines []string
 	if b, err := os.ReadFile(path); err == nil {
 		lines = strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	} else if qaEnabled() && !os.IsNotExist(err) {
+		return err
 	}
 	replaced := false
 	for i, ln := range lines {
@@ -250,10 +252,12 @@ func upsertEnvFile(path, key, value string) error {
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		if k, _, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) == key {
+		if k, _, ok := strings.Cut(t, "="); ok && (strings.TrimSpace(k) == key || qaEnabled() && strings.EqualFold(strings.TrimSpace(k), key)) {
 			lines[i] = key + "=" + value
 			replaced = true
-			break
+			if !qaEnabled() {
+				break
+			}
 		}
 	}
 	if !replaced {
@@ -285,6 +289,10 @@ func upsertEnvFile(path, key, value string) error {
 		os.Remove(tmpPath)
 		return err
 	}
+	if qaEnabled() {
+		// QA credentials are resolved by the isolated config, not os.Environ.
+		return nil
+	}
 	return os.Setenv(key, value)
 }
 
@@ -299,6 +307,9 @@ func removeEnvFile(path, key string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if qaEnabled() {
+				return nil
+			}
 			return os.Unsetenv(key)
 		}
 		return err
@@ -344,6 +355,9 @@ func removeEnvFile(path, key string) error {
 	if err := fileutil.ReplaceFile(tmpPath, path); err != nil {
 		os.Remove(tmpPath)
 		return err
+	}
+	if qaEnabled() {
+		return nil
 	}
 	return os.Unsetenv(key)
 }

@@ -120,7 +120,7 @@ func TestNoReplayPreservesPartialProgressWithoutExecutingTools(t *testing.T) {
 						var calls []provider.ToolCall
 						var gotUsage *provider.Usage
 						var recoverable, toolStarted bool
-						text, stored, signature, calls, gotUsage, recoverable, toolStarted, err = a.stream(context.Background(), 1, "synthetic-request")
+						text, stored, signature, calls, gotUsage, recoverable, toolStarted, err = a.stream(context.Background(), 1, "synthetic-request", requestFrame{schemas: a.toolSchemas()})
 						if text != tc.text || stored.content != wantStored || !reflect.DeepEqual(stored.protocol, wantProtocol) || signature != tc.signature {
 							t.Error("stream discarded received progress or crossed the protocol/display reasoning boundary")
 						}

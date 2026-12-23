@@ -112,6 +112,10 @@ func main() {
 	if restartWait > 0 {
 		time.Sleep(restartWait)
 	}
+	if err := initializeQA(); err != nil {
+		println("QA isolation error:", err.Error())
+		os.Exit(2)
+	}
 	if err := initializeBeta(); err != nil {
 		println("Beta isolation error:", err.Error())
 		return
@@ -124,7 +128,9 @@ func main() {
 		println("Browser preview isolation error:", err.Error())
 		return
 	}
-	addExecutableDirToPATH()
+	if !qaEnabled() {
+		addExecutableDirToPATH()
+	}
 
 	app := NewApp()
 	desktopStyle := config.LoadForEdit(config.UserConfigPath()).DesktopUIStyle()
@@ -155,7 +161,9 @@ func main() {
 		AssetServer:      &assetserver.Options{Assets: assets, Middleware: app.workspaceMediaMiddleware()},
 		OnStartup: func(ctx context.Context) {
 			app.startup(ctx)
-			startWebBetaBackground(app)
+			if !qaEnabled() {
+				startWebBetaBackground(app)
+			}
 		},
 		OnDomReady:    app.domReady,
 		OnBeforeClose: app.beforeClose,

@@ -302,7 +302,7 @@ func TestRuntimeContextEstimateDoesNotVetoLargeTextAndPreflightCancelIsNotAReque
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, _, _, _, _, _, err := a.stream(ctx, 1, "never-dispatched")
+	_, _, _, _, _, _, _, err := a.stream(ctx, 1, "never-dispatched", requestFrame{schemas: a.toolSchemas()})
 	if !errors.Is(err, context.Canceled) || len(p.requests) != 1 || s.UsageStats().RequestCount != 1 {
 		t.Fatal("preflight cancellation became a billed request")
 	}

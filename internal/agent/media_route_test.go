@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent/testutil"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/permission"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 )
 
 type mediaApprovalRecorder struct {
@@ -174,5 +176,180 @@ func TestMediaImageRouteRechecksSlotAfterBeginTask(t *testing.T) {
 	})
 	if _, err := view.Execute(ctx, []byte(`{"path":"sample.png"}`)); err == nil || !released {
 		t.Fatalf("changed task was not stopped and released: err=%v released=%v", err, released)
+	}
+}
+
+func TestMediaImageDirectRechecksApproval(t *testing.T) {
+	img := mediaTestImage(t)
+	for _, kind := range []string{"slot", "endpoint", "capability", "model", "fallback", "expired", "denied"} {
+		t.Run(kind, func(t *testing.T) {
+			route := MediaRoute{Model: "local/base", Endpoint: "https://test.invalid", Capability: "supported", Generation: 2}
+			main := testutil.NewMock("local")
+			task := mediaTask(main).WithProviderEndpoint(route.Endpoint)
+			view := NewViewImageTool(task).WithMediaRoute(func(string) (MediaRoute, error) { return route, nil })
+			ctx, end := WithParentTurn(context.Background())
+			defer end()
+			direct := &directImage{agent: &Agent{prov: main, providerEndpoint: route.Endpoint}}
+			ctx = context.WithValue(context.WithoutCancel(ctx), directImageKey{}, direct)
+			approvals := 0
+			ctx = WithTaskImageResolver(ctx, func(context.Context, []string, string) ([]provider.ImageContent, error) {
+				approvals++
+				switch kind {
+				case "slot":
+					route.Generation++
+				case "endpoint":
+					route.Endpoint = "https://other.invalid"
+				case "capability":
+					route.Capability = "unknown"
+				case "model":
+					route.Model = "local/other"
+				case "fallback":
+					route.FallbackFrom = "local/text"
+				case "expired":
+					end()
+				case "denied":
+					return []provider.ImageContent{img}, errors.New("image_send denied")
+				}
+				return []provider.ImageContent{img}, nil
+			})
+			out, err := view.Execute(ctx, []byte(`{"path":"sample.png"}`))
+			if approvals != 1 || out != "" || err == nil || direct.image.Data != "" || len(main.Requests()) != 0 ||
+				!strings.Contains(err.Error(), "No visual evidence") || strings.Contains(err.Error(), img.Data) {
+				t.Fatalf("invalidated approval reached delivery: approvals=%d err=%v", approvals, err)
+			}
+		})
+	}
+}
+
+type mediaDispatchSink struct{ event.Sink }
+
+func (s mediaDispatchSink) EmitRequestLifecycle(e event.Event) { s.Emit(e) }
+
+func TestMediaImageDispatchRecheck(t *testing.T) {
+	img := mediaTestImage(t)
+	for _, change := range []string{"stable", "slot", "model", "endpoint", "capability", "fallback", "effort", "identity", "policy", "lookup error"} {
+		t.Run(change, func(t *testing.T) {
+			main := testutil.NewMock("local", testutil.Turn{ToolCalls: []provider.ToolCall{
+				{ID: "first", Name: "view_image", Arguments: `{"path":"sample.png"}`},
+				{ID: "second", Name: "view_image", Arguments: `{"path":"second.png"}`},
+			}}, testutil.Turn{Text: "done"})
+			route := MediaRoute{Model: "local/base", Endpoint: "https://host.invalid?key=private-example", Capability: "supported", Generation: 9}
+			task := mediaTask(main).WithProviderEndpoint(route.Endpoint)
+			var lookupErr error
+			effort := "medium"
+			task.WithTranscriptIdentityResolver(func(model, _ string) (string, string) { return model, effort })
+			reg := tool.NewRegistry()
+			reg.Add(NewViewImageTool(task).WithMediaRoute(func(string) (MediaRoute, error) { return route, lookupErr }))
+			var starts, approvals int
+			var a *Agent
+			sink := event.FuncSink(func(e event.Event) {
+				if e.Kind != event.ChildStarted || !IsRequestLifecycle(e) {
+					return
+				}
+				starts++
+				if starts != 2 {
+					return
+				}
+				// Both tool results are already complete; mutate only after
+				// request assembly, just before the provider would see pixels.
+				if approvals != 2 {
+					t.Fatalf("unexpected approvals: %d", approvals)
+				}
+				switch change {
+				case "slot":
+					route.Generation++
+				case "model":
+					route.Model = "local/other"
+				case "endpoint":
+					route.Endpoint = "https://other.invalid?key=private-example"
+				case "capability":
+					route.Capability = "unknown"
+				case "fallback":
+					route.FallbackFrom = "local/text"
+				case "effort":
+					effort = "high"
+				case "identity":
+					a.SetUsageIdentity("local/other")
+				case "policy":
+					a.SetGate(permission.NewGate(permission.New("deny", nil, nil, nil), nil))
+				case "lookup error":
+					lookupErr = errors.New(route.Endpoint)
+				}
+			})
+			a = New(main, reg, NewSession(""), Options{ProviderEndpoint: route.Endpoint}, mediaDispatchSink{sink})
+			ctx := WithTaskImageResolver(context.Background(), func(_ context.Context, names []string, _ string) ([]provider.ImageContent, error) {
+				approvals++
+				approved := img
+				approved.Name = names[0]
+				return []provider.ImageContent{approved}, nil
+			})
+			err := a.Run(ctx, "inspect")
+			reqs := main.Requests()
+			if starts != 2 || approvals != 2 {
+				t.Fatalf("starts=%d approvals=%d err=%v", starts, approvals, err)
+			}
+			if change == "stable" {
+				if err != nil || len(reqs) != 2 {
+					t.Fatalf("unchanged approval failed: requests=%d err=%v", len(reqs), err)
+				}
+				messages := reqs[1].Messages
+				last := messages[len(messages)-1]
+				if len(last.Images) != 2 || last.Images[0].Name != "sample.png" || last.Images[1].Name != "second.png" ||
+					!strings.Contains(last.Content, "Direct view_image pixels") {
+					t.Fatal("missing or reordered direct pixels")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "[view_image: blocked]") ||
+				strings.Contains(err.Error(), "private-example") || strings.Contains(err.Error(), img.Data) || len(reqs) != 1 {
+				t.Fatalf("unsafe dispatch: requests=%d err=%v", len(reqs), err)
+			}
+			if err := a.Run(ctx, "continue without images"); err != nil {
+				t.Fatal(err)
+			}
+			reqs = main.Requests()
+			if len(reqs) != 2 || approvals != 2 {
+				t.Fatal("unexpected retry or approval")
+			}
+			for _, m := range reqs[1].Messages {
+				if len(m.Images) != 0 || strings.Contains(m.Content, img.Data) || strings.Contains(m.Content, "private-example") {
+					t.Fatal("blocked request leaked into next turn")
+				}
+			}
+		})
+	}
+}
+
+func TestMediaImageDispatchScope(t *testing.T) {
+	img := mediaTestImage(t)
+	main := testutil.NewMock("local")
+	reg := tool.NewRegistry()
+	reg.Add(NewViewImageTool(mediaTask(main)))
+	a := New(main, reg, NewSession(""), Options{}, nil)
+	ctx, end := WithParentTurn(WithParentSession(context.Background(), "owner"))
+	defer end()
+	ctx = WithTaskImageResolver(ctx, func(context.Context, []string, string) ([]provider.ImageContent, error) {
+		return []provider.ImageContent{img}, nil
+	})
+	out := a.executeOne(ctx, provider.ToolCall{ID: "inspect", Name: "view_image", Arguments: `{"path":"sample.png"}`})
+	frame := requestFrame{images: []queuedImage{out.image}}
+	if out.errMsg != "" || out.image.Data != img.Data || frame.checkImages(ctx, a) != nil {
+		t.Fatalf("valid approval did not survive queue: %s", out.errMsg)
+	}
+	other := New(main, reg, NewSession(""), Options{}, nil)
+	next, cancel := WithParentTurn(WithParentSession(context.Background(), "owner"))
+	defer cancel()
+	if frame.checkImages(ctx, other) == nil || frame.checkImages(next, a) == nil ||
+		frame.checkImages(WithParentSession(ctx, "other"), a) == nil {
+		t.Fatal("approval crossed agent, turn or session")
+	}
+	frame.images = append(frame.images, queuedImage{ImageContent: img})
+	if frame.checkImages(ctx, a) == nil {
+		t.Fatal("unbound second image survived batch validation")
+	}
+	frame.images = frame.images[:1]
+	end()
+	if frame.checkImages(context.WithoutCancel(ctx), a) == nil {
+		t.Fatal("expired parent turn survived dispatch")
 	}
 }

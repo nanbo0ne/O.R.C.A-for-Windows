@@ -1700,13 +1700,16 @@ export function useController() {
   }, [dispatchTo, loadSessionDataForTab]);
 
   const closeTab = useCallback(async (tabId: string) => {
-    try {
-      await app.CloseTab(tabId);
-      statesRef.current.delete(tabId);
-      bump();
-      if (tabId === activeTabId) await syncActiveTabFromBackend(true);
-    } catch { /* ignore */ }
-  }, [activeTabId, bump, syncActiveTabFromBackend]);
+    const epoch = statesRef.current.get(tabId)?.sessionEpoch;
+    const warning = await requestTabClose(tabId);
+    if (warning) {
+      if (statesRef.current.get(tabId)?.sessionEpoch === epoch) dispatchTo(tabId, warning);
+      return;
+    }
+    statesRef.current.delete(tabId);
+    bump();
+    if (tabId === activeRef.current?.id) await syncActiveTabFromBackend(true);
+  }, [bump, dispatchTo, syncActiveTabFromBackend]);
 
   const reorderTabs = useCallback(async (tabIds: string[]) => {
     try {
@@ -1726,4 +1729,24 @@ export function useController() {
     switchTab, openProjectTab, openGlobalTab, openAutomationTab, ensureBlankTab, closeTab, reorderTabs,
     rotateSession, syncActiveTab: syncActiveTabFromBackend,
   };
+}
+
+export async function requestTabClose(
+  tabId: string,
+  backend: Pick<typeof app, "CloseTab" | "ListTabs"> = app,
+): Promise<Action | undefined> {
+  try {
+    await backend.CloseTab(tabId);
+  } catch {
+    // Activating the next tab can fail after removal. Only a nonempty list
+    // can confirm removal; never display a bridge error containing file paths.
+    let tabs: TabMeta[];
+    try {
+      tabs = asArray(await backend.ListTabs());
+    } catch {
+      tabs = [];
+    }
+    if (tabs.length && !tabs.some((tab) => tab.id === tabId)) return;
+    return { type: "local_notice", level: "warn", text: t(tabs.length === 1 ? "tabBar.closeLast" : "tabBar.closeFailed") };
+  }
 }

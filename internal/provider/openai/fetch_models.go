@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/netclient"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 )
 
@@ -108,7 +109,11 @@ func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoin
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := cli.Do(req)
+	client, err := netclient.NewModelHTTPClient(netclient.ProxySpec{}, netclient.TransportOptions{}, cli)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if requestErr, ok := err.(*url.Error); ok {
 			err = requestErr.Err

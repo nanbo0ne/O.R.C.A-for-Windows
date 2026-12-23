@@ -43,7 +43,7 @@ func TestSubagentCatalogPreservesOverridesAndDisabledNames(t *testing.T) {
 		for _, entry := range tools {
 			names = append(names, entry.Name())
 		}
-		if !reflect.DeepEqual(names, []string{"explore", "review"}) {
+		if !reflect.DeepEqual(names, []string{"explore"}) {
 			t.Fatalf("disabled precedence changed: %v", names)
 		}
 		if _, err := catalogTool(t, tools, "explore").Execute(context.Background(), json.RawMessage(`{"task":"synthetic"}`)); err != nil {
@@ -52,8 +52,8 @@ func TestSubagentCatalogPreservesOverridesAndDisabledNames(t *testing.T) {
 		if ran.Scope != ScopeProject || ran.Model != "project-model" || strings.TrimSpace(ran.Body) != "project" || !reflect.DeepEqual(ran.AllowedTools, []string{"read_file"}) {
 			t.Fatalf("override or content changed: %+v", ran)
 		}
-		if _, err := catalogTool(t, tools, "review").Execute(context.Background(), json.RawMessage(`{"task":"synthetic"}`)); err == nil || !strings.Contains(err.Error(), "overridden as inline") {
-			t.Fatalf("inline override must not spawn a subagent: %v", err)
+		if inline, ok := store.Read("review"); !ok || inline.RunAs != RunInline || inline.Body != "inline" {
+			t.Fatal("inline override must remain available without a subagent wrapper")
 		}
 	}
 }
@@ -90,6 +90,11 @@ func TestSubagentCatalogRegistrationDoesNotRescanAndExecutionDoes(t *testing.T) 
 	if profile := resolver.ResolveProfile(args); profile == nil || profile.Model != "new-model" {
 		t.Fatalf("must re-read current profile: %+v", profile)
 	}
+	writeSkill(t, root, ".orca/skills/explore.md", renderSkillFile("explore", "now inline", "inline", RunInline, "", "", nil))
+	if _, err := entry.Execute(context.Background(), args); err == nil || !strings.Contains(err.Error(), "overridden as inline") || calls != 1 {
+		t.Fatal("stale wrapper must not spawn an inline override")
+	}
+	writeSkill(t, root, ".orca/skills/explore.md", renderSkillFile("explore", "fixture", "new body", RunSubagent, "new-model", "", nil))
 	store.disabled["explore"] = true
 	if _, err := entry.Execute(context.Background(), args); err == nil || resolver.ResolveProfile(args) != nil || calls != 1 {
 		t.Fatal("disabled current skill was executed/resolved from snapshot")

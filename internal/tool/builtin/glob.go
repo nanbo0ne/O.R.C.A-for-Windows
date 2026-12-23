@@ -27,7 +27,7 @@ func (globTool) Description() string {
 }
 
 func (globTool) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern (supports ** for recursive matching)"},"after":{"type":"string","description":"Exact continuation path from the previous page, not a search root."}},"required":["pattern"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string","description":"One pattern with * ? [] or recursive **. No brace expansion. Prefer **/name.ext for a known basename; repeat after the file tree changes."},"after":{"type":"string","description":"Exact continuation path from the previous page, not a search root."}},"required":["pattern"]}`)
 }
 
 func (globTool) ReadOnly() bool { return true }
@@ -226,6 +226,7 @@ func globRecursive(ctx context.Context, pattern, after string) (string, error) {
 }
 
 func (r *globResults) visit(ctx context.Context, root, suffix string) fs.WalkDirFunc {
+	pattern := strings.Split(suffix, string(os.PathSeparator))
 	return func(path string, d os.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // abort promptly on cancel — a huge tree is interruptible
@@ -247,7 +248,7 @@ func (r *globResults) visit(ctx context.Context, root, suffix string) fs.WalkDir
 			if rerr != nil {
 				return rerr
 			}
-			if !matchGlobSuffix(rel, suffix) {
+			if !matchGlobSuffix(rel, pattern) {
 				return nil
 			}
 		}
@@ -258,29 +259,35 @@ func (r *globResults) visit(ctx context.Context, root, suffix string) fs.WalkDir
 	}
 }
 
-// matchGlobSuffix checks if path matches the suffix pattern after **.
-// It tries matching at each directory level: if the pattern is "*.go",
-// it matches "foo.go" and "dir/foo.go". If the pattern is "test/*.go",
-// it matches "test/foo.go" and "dir/test/foo.go".
-func matchGlobSuffix(path, pattern string) bool {
-	// Direct match of the full relative path.
-	if matched, _ := filepath.Match(pattern, path); matched {
-		return true
+// The walk root already consumed the first **. Each later ** may consume
+// zero or more whole components. Retry only the most recent wildcard, so
+// multiple recursive segments never branch into an exponential search.
+func matchGlobSuffix(path string, pattern []string) bool {
+	if len(pattern) == 1 {
+		matched, _ := filepath.Match(pattern[0], filepath.Base(path))
+		return matched
 	}
-	// Try matching at each directory level.
 	parts := strings.Split(path, string(os.PathSeparator))
-	for i := range parts {
-		sub := strings.Join(parts[i:], string(os.PathSeparator))
-		if matched, _ := filepath.Match(pattern, sub); matched {
-			return true
+	i, j := 0, 0
+	retry, consumed := 0, 0 // implicit leading **
+	for i < len(parts) {
+		if j < len(pattern) {
+			if pattern[j] == "**" {
+				j++
+				retry, consumed = j, i
+				continue
+			}
+			if matched, _ := filepath.Match(pattern[j], parts[i]); matched {
+				i++
+				j++
+				continue
+			}
 		}
+		consumed++
+		i, j = consumed, retry
 	}
-	// Also try matching just the filename against the pattern (for patterns
-	// like "*.go" that should match any .go file at any depth).
-	if !strings.Contains(pattern, string(os.PathSeparator)) {
-		if matched, _ := filepath.Match(pattern, filepath.Base(path)); matched {
-			return true
-		}
+	for j < len(pattern) && pattern[j] == "**" {
+		j++
 	}
-	return false
+	return j == len(pattern)
 }

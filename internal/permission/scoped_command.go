@@ -33,6 +33,17 @@ func (c commandScope) protected() bool {
 	return false
 }
 
+// A one-shot approval must not generate a grant or reuse an older one.
+func (c commandScope) cacheable() bool {
+	return !c.protected() && !containsShellSyntax(c.Command) &&
+		!riskSecretAssignment.MatchString(c.Command) && !riskBearerToken.MatchString(c.Command) &&
+		!riskAPIKeyToken.MatchString(c.Command)
+}
+
+func oneShotLegacyCommand(tool, subject string) bool {
+	return legacyCommandTool(tool) && !legacyCommand(tool, subject).cacheable()
+}
+
 // Splitting only adds deny/ask candidates. Never reconstruct an allow from
 // pieces of shell input, or use a Bash prefix to authorize another shell.
 func commandParts(command string) []string {
@@ -72,6 +83,75 @@ func commandMatch(r Rule, command string, fold bool) bool {
 	return !r.Literal && prefix && (command == base || strings.HasPrefix(command, base+" "))
 }
 
+func legacyCommandTool(name string) bool {
+	return name == "bash" || name == "host_command"
+}
+
+func legacyCommand(tool, command string) commandScope {
+	c := commandScope{Command: command}
+	if tool == "bash" {
+		c.Shell = "bash"
+	}
+	return c
+}
+
+// Apply cross-entry restrictions after local rules so a new ask can never
+// replace a deny, including a deny-mode fallback. Grants are not shared.
+func (p Policy) restrictCommand(c commandScope, decision Decision, source DecisionSource) (Decision, DecisionSource) {
+	if c.commandRuleMatches(p.Deny) {
+		return Deny, DecisionDenyRule
+	}
+	// Known dangerous actions take precedence over broad allows, including
+	// grants from earlier versions. Explicit ask/deny rules stay authoritative.
+	if source != DecisionDenyRule && source != DecisionAskRule && c.protected() {
+		if p.Mode == Deny {
+			return Deny, DecisionFallback
+		}
+		return Ask, DecisionAskRule
+	}
+	if decision != Deny && c.commandRuleMatches(p.Ask) {
+		return Ask, DecisionAskRule
+	}
+	return decision, source
+}
+
+// Only exec_command subjects carry a workdir. Their ordinary shell rules
+// were already checked by restricted; also check literal scopes across
+// shell changes. Legacy subjects cannot establish a different workdir.
+func (c commandScope) commandRuleMatches(rules []Rule) bool {
+	if c.Command == "" {
+		return false
+	}
+	var parts []string
+	for _, r := range rules {
+		tool := shellRule(r.Tool)
+		if r.Subject == "" || (!legacyCommandTool(tool) && tool != "exec_command") {
+			continue
+		}
+		if tool == "exec_command" && r.Literal && strings.HasPrefix(r.Subject, "{") {
+			var target commandScope
+			if json.Unmarshal([]byte(r.Subject), &target) == nil && target.valid() &&
+				target.Workdir != "" && scopeJSON(target) == r.Subject {
+				if c.Workdir != "" && c.Workdir != target.Workdir {
+					continue
+				}
+				r.Subject = target.Command
+			}
+		} else if c.Workdir != "" {
+			continue
+		}
+		if parts == nil {
+			parts = commandParts(c.Command)
+		}
+		for _, command := range parts {
+			if commandMatch(r, command, c.Shell != "bash") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c commandScope) restricted(rules []Rule, subject string) bool {
 	parts := commandParts(c.Command)
 	for _, r := range rules {
@@ -102,11 +182,6 @@ func (p Policy) decideCommand(c commandScope, subject string) (Decision, Decisio
 	case c.restricted(p.Deny, subject):
 		return Deny, DecisionDenyRule
 	case c.restricted(p.Ask, subject):
-		return Ask, DecisionAskRule
-	case c.protected():
-		if p.Mode == Deny {
-			return Deny, DecisionFallback
-		}
 		return Ask, DecisionAskRule
 	}
 	for _, r := range p.Allow {

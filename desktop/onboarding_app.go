@@ -21,6 +21,9 @@ type OnboardingState struct {
 }
 
 func (a *App) GetOnboardingState() OnboardingState {
+	if qaEnabled() {
+		return OnboardingState{Platform: a.Platform(), Providers: []ProviderView{}}
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return OnboardingState{Required: true, Platform: a.Platform(), Providers: officialProviderViews(map[string]bool{})}
@@ -57,6 +60,9 @@ func (a *App) CompleteOnboarding() error {
 // ConnectProviderPreset validates a curated provider without creating a chat
 // session, persists its isolated credential, and makes its models available.
 func (a *App) ConnectProviderPreset(presetID, apiKey string) ([]string, error) {
+	if qaEnabled() {
+		return nil, errQARestricted
+	}
 	preset, ok := config.ProviderPresetByID(presetID)
 	if !ok {
 		return nil, fmt.Errorf("unknown provider preset %q", presetID)

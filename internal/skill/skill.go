@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/frontmatter"
@@ -55,7 +56,8 @@ const (
 type Skill struct {
 	Name        string // canonical identifier; matches the directory / filename stem
 	Description string // one-liner shown in the pinned index
-	Body        string // full markdown body (post-frontmatter), loaded eagerly
+	Body        string // populated for file-backed skills only by Read
+	catalog     *Store // re-resolve a catalog entry before slash expansion
 	Scope       Scope  // where it came from
 	Path        string // absolute path to the SKILL.md / <name>.md, or "(builtin)"
 	// AllowedTools, when non-empty, scopes a subagent skill's tool registry to
@@ -95,6 +97,8 @@ type Store struct {
 	maxDepth        int
 	disableBuiltins bool
 	stderr          io.Writer
+	extraMu         sync.RWMutex
+	extraReadTools  []string
 }
 
 // New builds a Store. Relative custom paths and a relative project root are made
@@ -289,7 +293,7 @@ func (s *Store) ListAll() []Skill {
 		}
 	}
 	if !s.disableBuiltins {
-		for _, sk := range builtinSkills() {
+		for _, sk := range s.builtins() {
 			if _, dup := byName[sk.Name]; !dup {
 				byName[sk.Name] = sk
 			}
@@ -306,6 +310,11 @@ func (s *Store) ListAll() []Skill {
 // Read resolves one skill by name, scanning the roots in priority order then the
 // built-ins. ok is false when no such skill exists or the file is unreadable.
 func (s *Store) Read(name string) (Skill, bool) {
+	sk, err := s.read(name)
+	return sk, err == nil
+}
+
+func (s *Store) metadata(name string) (Skill, bool) {
 	if !IsValidName(name) {
 		return Skill{}, false
 	}
@@ -327,7 +336,7 @@ func (s *Store) discoverRoot(r Root) []Skill {
 }
 
 func (s *Store) scanDir(dir string, scope Scope, depth int, seen map[string]bool, out *[]Skill) {
-	if !config.ProfileDiscoveryAllowed(dir) {
+	if _, err := s.resolveSkillPath(dir, scope); err != nil {
 		return
 	}
 	key := filepath.Clean(dir)
@@ -425,39 +434,45 @@ func (s *Store) readEntry(dir string, scope Scope, e os.DirEntry) (Skill, bool) 
 	return Skill{}, false
 }
 
-// parse reads and decodes one skill file. The frontmatter `name:` overrides the
-// filename stem when valid; a missing `description:` is a warning, not a failure
-// (the skill loads but won't appear in the model's index).
+// Catalog discovery needs frontmatter only. Keep a store reference so slash
+// entries recheck current precedence, exclusions and profile before rendering.
 func (s *Store) parse(path, stem string, scope Scope) (Skill, bool) {
-	if !config.ProfileDiscoveryAllowed(path) {
-		return Skill{}, false
-	}
-	b, err := os.ReadFile(path)
+	f, _, err := s.openSkill(path, scope)
 	if err != nil {
+		fmt.Fprintf(s.stderr, "warning: skill %q blocked or unreadable\n", stem)
 		return Skill{}, false
 	}
-	content := strings.TrimPrefix(strings.ReplaceAll(string(b), "\r\n", "\n"), "\uFEFF")
-	fm, body := splitFrontmatter(content)
+	defer f.Close()
+	header, err := readHeader(f)
+	if err != nil {
+		fmt.Fprintf(s.stderr, "warning: skill %q metadata unavailable: %v\n", stem, err)
+		return Skill{}, false
+	}
+	sk := parseSkill(path, stem, scope, header)
+	sk.catalog = s
+	if sk.Description == "" {
+		fmt.Fprintf(s.stderr, "warning: skill %q has no description\n", sk.Name)
+	}
+	return sk, true
+}
 
+func parseSkill(path, stem string, scope Scope, content string) Skill {
+	fm, body := splitFrontmatter(strings.TrimPrefix(content, "\uFEFF"))
 	name := stem
 	if v := fm["name"]; v != "" && IsValidName(v) {
 		name = v
 	}
-	desc := strings.TrimSpace(fm["description"])
-	if desc == "" {
-		fmt.Fprintf(s.stderr, "warning: skill %q at %s has no description: — it will load but won't appear in the skills index\n", name, path)
-	}
 	return Skill{
 		Name:         name,
-		Description:  desc,
-		Body:         loadBodyWithReferences(path, strings.TrimSpace(body)),
+		Description:  strings.TrimSpace(fm["description"]),
+		Body:         strings.TrimSpace(body),
 		Scope:        scope,
 		Path:         path,
 		AllowedTools: parseAllowedTools(fm["allowed-tools"]),
 		RunAs:        parseRunAs(fm["runas"], fm["context"], fm["agent"]),
 		Model:        strings.TrimSpace(fm["model"]),
 		Effort:       strings.TrimSpace(fm["effort"]),
-	}, true
+	}
 }
 
 // Create scaffolds a new skill stub at the chosen scope. Refuses to overwrite.
@@ -512,52 +527,6 @@ func (s *Store) CreateWithContent(name string, scope Scope, content string) (str
 		return "", err
 	}
 	return folder, nil
-}
-
-// loadBodyWithReferences appends a directory-layout skill's sibling
-// references/*.md files to its body (Anthropic Skills compatibility), so depth
-// material is available without on-demand resolution. Flat skills have no
-// references dir and are returned unchanged.
-func loadBodyWithReferences(skillPath, body string) string {
-	if filepath.Base(skillPath) != SkillFile {
-		return body
-	}
-	refsDir := filepath.Join(filepath.Dir(skillPath), "references")
-	if !config.ProfileDiscoveryAllowed(refsDir) {
-		return body
-	}
-	entries, err := os.ReadDir(refsDir)
-	if err != nil {
-		return body
-	}
-	var names []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".md") {
-			names = append(names, e.Name())
-		}
-	}
-	if len(names) == 0 {
-		return body
-	}
-	sort.Strings(names)
-	var b strings.Builder
-	b.WriteString(body)
-	for _, n := range names {
-		if !config.ProfileDiscoveryAllowed(filepath.Join(refsDir, n)) {
-			continue
-		}
-		content, err := os.ReadFile(filepath.Join(refsDir, n))
-		if err != nil {
-			continue
-		}
-		trimmed := strings.TrimSpace(string(content))
-		if trimmed == "" {
-			continue
-		}
-		slug := strings.TrimSuffix(n, filepath.Ext(n))
-		b.WriteString("\n\n## Reference: " + slug + "\n\n" + trimmed)
-	}
-	return b.String()
 }
 
 // parseAllowedTools splits a comma-separated `allowed-tools` value into trimmed,

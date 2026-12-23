@@ -17,7 +17,6 @@ import (
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/transform"
 
-	fileenc "github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil/encoding"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/proc"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 )
@@ -42,9 +41,9 @@ func (grepTool) Name() string { return "grep" }
 
 func (g grepTool) Description() string {
 	if g.rg != "" {
-		return "Search for a regular expression in a file, or recursively under a directory — ripgrep-backed, so it honors .gitignore. Returns matching lines as path:line:text, up to 200 per page. Continue with the returned offset on unchanged files."
+		return "Search for a regular expression in a file, or recursively under a directory — ripgrep-backed, so it honors .gitignore. Returns matching lines as path:line:text, up to 200 per page. Continue a truncated result with its offset. A complete search omits nonmatching files; do not repeat it to find them."
 	}
-	return "Search for a regular expression in a file, or recursively under a directory (skips hidden files and files matched by .gitignore). Returns matching lines as path:line:text, up to 200 per page. Continue with the returned offset on unchanged files."
+	return "Search for a regular expression in a file, or recursively under a directory (skips hidden files and files matched by .gitignore). Returns matching lines as path:line:text, up to 200 per page. Continue a truncated result with its offset. A complete search omits nonmatching files; do not repeat it to find them."
 }
 
 func (grepTool) Schema() json.RawMessage {
@@ -84,6 +83,7 @@ func (g grepTool) Execute(ctx context.Context, args json.RawMessage) (string, er
 	}
 
 	out := grepResults{skip: p.Offset}
+	var sample textFileSample
 
 	// searchFile returns io.EOF as a sentinel once the cap is reached.
 	searchFile := func(file string) error {
@@ -94,32 +94,15 @@ func (g grepTool) Execute(ctx context.Context, args json.RawMessage) (string, er
 		}
 		defer f.Close()
 
-		// Peek the first 8 KiB to reject binaries cheaply without reading
-		// the entire file into memory. Check BOM first (UTF-16 files have
-		// 0x00 for ASCII), then NUL.
-		peek := make([]byte, 8*1024)
-		n, readErr := io.ReadFull(f, peek)
-		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		src, err := sample.stream(f)
+		if err != nil {
 			out.incomplete = true
 			return nil
 		}
-		peek = peek[:n]
-
-		bomKind := fileenc.DetectQuick(peek)
-		if bomKind != fileenc.UTF16LE && bomKind != fileenc.UTF16BE && bomKind != fileenc.UTF8BOM {
-			if bytes.IndexByte(peek, 0) >= 0 {
-				if _, ok := fileenc.DetectUTF16NoBOM(peek); !ok {
-					return nil // binary, skip
-				}
-			}
+		if src == nil {
+			return nil // binary
 		}
-
-		// A pull decoder stops with the scan, even on early quota exit.
-		enc := detectFileSample(peek, readErr != nil)
-		if enc == fileenc.UTF8BOM {
-			peek = peek[3:] // align first-line byte offsets with read_file
-		}
-		return out.scan(ctx, decodedFileStream(peek, f, enc), file, re)
+		return out.scan(ctx, src, file, re)
 	}
 
 	info, err := os.Stat(p.Path)

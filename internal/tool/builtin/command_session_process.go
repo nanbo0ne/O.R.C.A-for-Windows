@@ -21,11 +21,14 @@ type commandSession struct {
 	done   chan struct{}
 	input  chan commandInput
 
-	mu      sync.Mutex
-	change  chan struct{}
-	stopped bool
-	result  commandResult
-	output  commandBuffer
+	mu              sync.Mutex
+	change          chan struct{}
+	pressure        chan struct{}
+	reportedRunning bool
+	terminalRead    bool
+	stopped         bool
+	result          commandResult
+	output          commandBuffer
 }
 
 type commandInput struct {
@@ -34,25 +37,29 @@ type commandInput struct {
 }
 
 type commandResult struct {
-	SessionID    string `json:"session_id"`
-	Sequence     uint64 `json:"sequence"`
-	Status       string `json:"status"`
-	Shell        string `json:"shell"`
-	Sandboxed    bool   `json:"sandboxed"`
-	ExitCode     *int   `json:"exit_code,omitempty"`
-	StdinClosed  bool   `json:"stdin_closed"`
-	Pending      int    `json:"stdin_pending_bytes,omitempty"`
-	InputError   string `json:"stdin_error,omitempty"`
-	OutputError  string `json:"output_error,omitempty"`
-	Dropped      int64  `json:"dropped_bytes,omitempty"`
-	TotalDropped int64  `json:"total_dropped_bytes,omitempty"`
-	FirstOffset  int64  `json:"first_offset"`
-	Offset       int64  `json:"offset"`
-	NextOffset   int64  `json:"next_offset"`
-	EndOffset    int64  `json:"end_offset"`
-	UnreadOffset *int64 `json:"unread_offset,omitempty"`
-	HasMore      bool   `json:"has_more"`
-	Output       string `json:"output"`
+	SessionID    string                 `json:"session_id"`
+	Sequence     uint64                 `json:"sequence"`
+	Status       string                 `json:"status"`
+	Terminal     bool                   `json:"terminal"`
+	UnreadBytes  int                    `json:"unread_bytes"`
+	NextAction   string                 `json:"next_action"`
+	Shell        string                 `json:"shell"`
+	Sandboxed    bool                   `json:"sandboxed"`
+	ExitCode     *int                   `json:"exit_code,omitempty"`
+	StdinClosed  bool                   `json:"stdin_closed"`
+	Pending      int                    `json:"stdin_pending_bytes,omitempty"`
+	InputError   string                 `json:"stdin_error,omitempty"`
+	OutputError  string                 `json:"output_error,omitempty"`
+	Dropped      int64                  `json:"dropped_bytes,omitempty"`
+	TotalDropped int64                  `json:"total_dropped_bytes,omitempty"`
+	FirstOffset  int64                  `json:"first_offset"`
+	Offset       int64                  `json:"offset"`
+	NextOffset   int64                  `json:"next_offset"`
+	EndOffset    int64                  `json:"end_offset"`
+	UnreadOffset *int64                 `json:"unread_offset,omitempty"`
+	HasMore      bool                   `json:"has_more"`
+	Output       string                 `json:"output"`
+	Archive      *archivedCommandOutput `json:"archive,omitempty"`
 }
 
 func (m *CommandSessions) start(parent context.Context, owner commandOwner, p commandSessionArgs) (*commandSession, error) {
@@ -77,10 +84,24 @@ func (m *CommandSessions) start(parent context.Context, owner commandOwner, p co
 	return session, err
 }
 
+type commandLaunchKey struct{}
+type commandLaunchCheck func(shell, dir string, atProjectRoot bool) error
+
+// WithCommandLaunchCheck binds host-only bookkeeping to the exact launch.
+// The resolved directory never enters tool output or model-supplied arguments.
+func WithCommandLaunchCheck(ctx context.Context, check func(shell, dir string, atProjectRoot bool) error) context.Context {
+	return context.WithValue(ctx, commandLaunchKey{}, commandLaunchCheck(check))
+}
+
 func (m *CommandSessions) launch(ctx context.Context, cancel context.CancelFunc, owner commandOwner, p commandSessionArgs) (*commandSession, error) {
 	cmd, shell, wrapped, err := m.prepare(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if check, _ := ctx.Value(commandLaunchKey{}).(commandLaunchCheck); check != nil {
+		if err := check(shell, cmd.Dir, cmd.Dir == m.project); err != nil {
+			return nil, err
+		}
 	}
 	// Own both pipes explicitly. Wait must observe leader exit even when a
 	// grandchild still holds the handles; only then can we reap and drain it.

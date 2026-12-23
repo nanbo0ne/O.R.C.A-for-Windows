@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/boot"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
@@ -439,19 +440,33 @@ func sideChatControllerContext(ctrl *control.Controller) string {
 	if ctrl == nil {
 		return "（主对话尚未就绪）"
 	}
-	history := historyMessages(ctrl.History(), sessionDisplayResolver(controllerSessionDir(ctrl), ctrl.SessionPath()))
+	history, originals := ctrl.VisibleContext()
+	resolve := sessionDisplayResolver(controllerSessionDir(ctrl), ctrl.SessionPath())
 	if len(history) == 0 {
 		return "（主对话暂无可见消息）"
 	}
 	visible := make([]HistoryMessage, 0, len(history))
-	for _, m := range history {
+	for i, m := range history {
 		if m.Role != "user" && m.Role != "assistant" {
 			continue
+		}
+		if m.Role == provider.RoleUser {
+			if original, ok := originals[i]; ok {
+				m.Content = original
+			} else {
+				if _, steer := agent.SteerDisplayText(m.Content); steer {
+					continue
+				}
+				m.Content = control.StripComposePrefixes(agent.HandoffTask(resolve(m.Content)))
+				if control.IsSyntheticUserMessage(m.Content) {
+					continue
+				}
+			}
 		}
 		if strings.TrimSpace(m.Content) == "" {
 			continue
 		}
-		visible = append(visible, m)
+		visible = append(visible, HistoryMessage{Role: string(m.Role), Content: m.Content})
 	}
 	if len(visible) == 0 {
 		return "（主对话暂无可见用户或 AI 消息）"

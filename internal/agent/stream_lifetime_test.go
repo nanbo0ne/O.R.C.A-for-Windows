@@ -139,7 +139,7 @@ func TestStreamTerminalReleasesRequestBeforeNextToolOrTurn(t *testing.T) {
 			defer cancel()
 			returned := make(chan error, 1)
 			go func() {
-				_, _, _, _, _, _, _, err := a.stream(ctx, 1, "synthetic-request")
+				_, _, _, _, _, _, _, err := a.stream(ctx, 1, "synthetic-request", requestFrame{schemas: a.toolSchemas()})
 				returned <- err
 			}()
 			select {

@@ -4,7 +4,7 @@ import { asArray } from "../lib/array";
 import { useDeferredClose } from "../lib/useMountTransition";
 import { app, onComputerUseChanged, onLocalAIChanged, openExternal } from "../lib/bridge";
 import { normalizeLangPref, useI18n, useT, type DictKey, type LangPref } from "../lib/i18n";
-import { mergedFetchedProviderModels, providerDefaultModel, providerModelCandidates } from "../lib/providerModels";
+import { mergedFetchedProviderModels, providerDefaultModel, providerModelCandidates, qaProviderCredentials } from "../lib/providerModels";
 import { DEEPSEEK_EFFORT_LEVELS, isOfficialDeepSeekProvider, officialModelInfo, providerModelIDs, providerModelLabel, providerModelRef } from "../lib/modelCatalog";
 import { TEXT_SIZES, applyTextSize, getTextSize, type TextSize } from "../lib/textSize";
 import { FONT_FAMILIES, applyFontFamily, getFontFamily, type FontFamily } from "../lib/fontFamily";
@@ -624,7 +624,7 @@ function botSettingsMeta(bot: BotSettingsView, t: ReturnType<typeof useT>): stri
 function allRefs(s: SettingsView): string[] {
   const out: string[] = [];
   for (const p of s.providers) {
-    if (!p.added || !p.keySet) continue;
+    if (!p.added || !(p.keySet || (s.portableQA && p.keyless))) continue;
     for (const m of providerModelIDs(p, p.models)) out.push(`${p.name}/${m}`);
   }
   return [...new Set(out)];
@@ -941,7 +941,7 @@ function GeneralSection({ s, busy, apply }: SectionProps) {
           ))}
         </div>
       </SettingsField>
-      <SettingsField label={t("settings.autoCheckUpdates")} hint={t("settings.autoCheckUpdatesHint")}>
+      {!s.portableQA && <SettingsField label={t("settings.autoCheckUpdates")} hint={t("settings.autoCheckUpdatesHint")}>
         <div className="settings-update-control">
           <ToggleSegment
             value={s.checkUpdates}
@@ -953,7 +953,7 @@ function GeneralSection({ s, busy, apply }: SectionProps) {
           </button>
           {updateStatus && <span className="settings-update-control__status" role="status">{updateStatus}</span>}
         </div>
-      </SettingsField>
+      </SettingsField>}
       <SettingsField label={t("settings.currentVersion")}>
         <span className="settings-update-control__status">{currentVersion || "-"}</span>
       </SettingsField>
@@ -1958,7 +1958,7 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
   };
 
   useEffect(() => {
-    if (subtab !== "usage") return;
+    if (s.portableQA || subtab !== "usage") return;
     const groups = providerAccessGroups(s.providers.filter((p) => p.added), t);
     const candidates = groups
       .map((group) => {
@@ -1988,7 +1988,7 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
         }
       }
     });
-  }, [backgroundApply, s.providers, subtab, t]);
+  }, [backgroundApply, s.portableQA, s.providers, subtab, t]);
 
   return (
     <>
@@ -2477,6 +2477,7 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
     try {
       await apply(async () => {
         await app.SetProviderKey(apiKeyEnv, value);
+        if (s.portableQA) return;
         try {
           const fetched = await app.FetchProviderModels({ ...probe, apiKeyEnv });
           if (fetched.length > 0) {
@@ -2539,12 +2540,12 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
       title={t("settings.providerAccess")}
       description={t("settings.providerAccessHint")}
       actions={
-        <button className="btn btn--small" disabled={busy || adding !== null} onClick={() => setAdding("official")}>
+        <button className="btn btn--small" disabled={busy || adding !== null} onClick={() => setAdding(s.portableQA ? "custom" : "official")}>
           {t("settings.addProvider")}
         </button>
       }
     >
-      <div style={{ marginBottom: 14, padding: "12px 14px", borderRadius: 12, border: "1px solid var(--border-subtle, #e3e7ec)", display: "flex", flexDirection: "column", gap: 10 }}>
+      {!s.portableQA && <div style={{ marginBottom: 14, padding: "12px 14px", borderRadius: 12, border: "1px solid var(--border-subtle, #e3e7ec)", display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <strong style={{ fontSize: 13 }}>{t("settings.whalestackTitle")}</strong>
           <span style={{ fontSize: 12, opacity: 0.65 }}>{whaleReady ? t("settings.whalestackReady") : t("settings.whalestackHint")}</span>
@@ -2563,16 +2564,16 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
           </form>
         )}
         {whaleError && <span style={{ color: "#dc2626", fontSize: 12 }}>{whaleError}</span>}
-      </div>
+      </div>}
       <div className="provider-access-grid">
         {groups.length === 0 && adding === null && (
           <div className="provider-empty">
             <strong>{t("settings.providerAccessEmptyTitle")}</strong>
             <span>{t("settings.providerAccessEmptyHint")}</span>
             <div className="provider-empty__actions">
-              <button type="button" className="btn btn--small" disabled={busy} onClick={() => setAdding("official")}>
+              {!s.portableQA && <button type="button" className="btn btn--small" disabled={busy} onClick={() => setAdding("official")}>
                 {t("settings.addProvider.officialChoice")}
-              </button>
+              </button>}
               <button type="button" className="btn btn--small" disabled={busy} onClick={() => setAdding("custom")}>
                 {t("settings.addProvider.customChoice")}
               </button>
@@ -2582,17 +2583,22 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
         {adding !== null && (
           <AddProviderPanel
             mode={adding}
+            customOnly={s.portableQA}
             kinds={s.providerKinds}
             busy={busy}
             onMode={setAdding}
             onCancel={() => setAdding(null)}
             onAddOfficial={(kind, key) => apply(() => app.AddOfficialProviderAccess(kind, key)).then(() => setAdding(null))}
-            onAddCustom={(pv) => apply(() => app.SaveProvider(pv)).then(() => setAdding(null))}
+            onAddCustom={(pv) => apply(async () => {
+              await app.SaveProvider(pv);
+              setAdding(null);
+            })}
           />
         )}
         {adding === null && groups.map((group) => (
           <ProviderAccessCard
             key={group.id}
+            portableQA={s.portableQA}
             group={group}
             busy={busy}
             fetching={fetchingProvider === group.id || group.providers.some((p) => fetchingProvider === p.name)}
@@ -2603,7 +2609,8 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
             kinds={s.providerKinds}
             onEdit={setEditing}
             onCancelEdit={() => setEditing(null)}
-            onSave={(pv) => apply(() => app.SaveProvider(pv)).then(() => {
+            onSave={(pv) => apply(async () => {
+              await app.SaveProvider(pv);
               setEditing(null);
               setGroupModelDraft(group.id, null);
             })}
@@ -2661,6 +2668,7 @@ const OFFICIAL_PROVIDER_CHOICES: Array<{ kind: OfficialProviderKind; labelKey: D
 
 function AddProviderPanel({
   mode,
+  customOnly,
   kinds,
   busy,
   onMode,
@@ -2669,6 +2677,7 @@ function AddProviderPanel({
   onAddCustom,
 }: {
   mode: AddProviderMode;
+  customOnly?: boolean;
   kinds: string[];
   busy: boolean;
   onMode: (mode: AddProviderMode) => void;
@@ -2692,7 +2701,7 @@ function AddProviderPanel({
       </button>
     </div>
   );
-  const modeSwitch = (
+  const modeSwitch = !customOnly && (
     <div className="provider-add-segmented" role="tablist" aria-label={t("settings.addProvider.chooseTitle")}>
       <button
         type="button"
@@ -2717,7 +2726,7 @@ function AddProviderPanel({
     </div>
   );
 
-  if (mode === "official") {
+  if (!customOnly && mode === "official") {
     return (
       <div className="provider-add-panel">
         {header}
@@ -2770,6 +2779,7 @@ function AddProviderPanel({
         {modeSwitch}
         <div className="provider-add-panel__hint">{t("settings.addProvider.customHint")}</div>
         <ProviderEditor
+          portableQA={customOnly}
           kinds={kinds}
           busy={busy}
           onCancel={onCancel}
@@ -2783,6 +2793,7 @@ function AddProviderPanel({
 
 function ProviderAccessCard({
   group,
+  portableQA,
   busy,
   fetching,
   fetchResult,
@@ -2804,6 +2815,7 @@ function ProviderAccessCard({
   onDelete,
 }: {
   group: ProviderAccessGroup;
+  portableQA?: boolean;
   busy: boolean;
   fetching: boolean;
   fetchResult?: ProviderFetchResult;
@@ -2826,6 +2838,8 @@ function ProviderAccessCard({
 }) {
   const t = useT();
   const editableProvider = group.providers[0];
+  const keyless = portableQA && editableProvider?.keyless;
+  const configured = group.keySet || keyless;
   const isDefault = group.providers.some((p) => p.name === defaultProvider);
   const editingProvider = group.providers.find((p) => editing === p.name);
   const primaryProviderExpanded = Boolean(editableProvider && editing === editableProvider.name);
@@ -2840,8 +2854,8 @@ function ProviderAccessCard({
             <span className={`badge ${group.builtIn ? "badge--project" : "badge--neutral"}`}>
               {group.builtIn ? t("settings.builtinProviderBadge") : t("settings.customProviderBadge")}
             </span>
-            <span className={`badge ${group.keySet ? "badge--project" : "badge--feedback"}`}>
-              {group.keySet ? t("settings.keySet") : t("settings.noKey")}
+            <span className={`badge ${configured ? "badge--project" : "badge--feedback"}`}>
+              {keyless ? t("settings.providerKeyless") : group.keySet ? t("settings.keySet") : t("settings.noKey")}
             </span>
           </div>
           <div className="provider-access-card__desc">{group.description}</div>
@@ -2859,7 +2873,7 @@ function ProviderAccessCard({
           )}
           <button
             className="btn btn--small"
-            disabled={busy || fetching || !group.baseUrl || !group.apiKeyEnv || !group.keySet}
+            disabled={busy || fetching || !group.baseUrl || (!keyless && (!group.apiKeyEnv || !group.keySet))}
             onClick={onRefresh}
           >
             {fetching ? t("settings.fetchingModels") : t("settings.fetchModels")}
@@ -2890,8 +2904,8 @@ function ProviderAccessCard({
       </div>
 
       <div className="provider-card-block">
-        <div className="provider-card-block__label">{t(group.keySet ? "settings.enabledModels" : "settings.modelList")}</div>
-        <div className="provider-model-chips" aria-label={t(group.keySet ? "settings.enabledModels" : "settings.modelList")}>
+        <div className="provider-card-block__label">{t(configured ? "settings.enabledModels" : "settings.modelList")}</div>
+        <div className="provider-model-chips" aria-label={t(configured ? "settings.enabledModels" : "settings.modelList")}>
           {visibleModels.length > 0 ? visibleModels.map((model) => (
             <span className="provider-model-chip" key={model}>
               {providerModelLabel(`${group.providers.find((provider) => provider.models.includes(model))?.name || ""}/${model}`, group.providers.find((provider) => provider.models.includes(model)), model)}
@@ -2903,7 +2917,7 @@ function ProviderAccessCard({
             </span>
           )}
         </div>
-        {!group.keySet && (
+        {!configured && (
           <div className="provider-card-status provider-card-status--warn">
             {t("settings.modelsRequireKey")}
           </div>
@@ -2952,6 +2966,8 @@ function ProviderAccessCard({
 
       {editingProvider && (
         <ProviderEditor
+          key={editingProvider.name}
+          portableQA={portableQA}
           initial={editingProvider}
           kinds={kinds}
           busy={busy}
@@ -3147,6 +3163,7 @@ function apiKeyEnvFromProviderName(name: string): string {
 
 function ProviderEditor({
   initial,
+  portableQA,
   kinds,
   busy,
   onCancel,
@@ -3155,6 +3172,7 @@ function ProviderEditor({
   onClearKey,
 }: {
   initial?: ProviderView;
+  portableQA?: boolean;
   kinds: string[];
   busy: boolean;
   onCancel: () => void;
@@ -3222,26 +3240,34 @@ function ProviderEditor({
     if (defaultEffort === level) setDefaultEffort("");
   };
 
+  const credentials = async (probe: boolean) => {
+    if (portableQA) return qaProviderCredentials(initial, baseUrl, apiKeyEnv, keyDraft, keyless);
+    const key = keyDraft.trim();
+    const env = apiKeyEnv.trim() || apiKeyEnvFromProviderName(name);
+    if (probe && !apiKeyEnv.trim()) setApiKeyEnv(env);
+    if (key) await app.SetProviderKey(env, key);
+    return {
+      apiKeyEnv: env,
+      modelsUrl,
+      keySet: Boolean(key || initial?.keySet),
+      keyless: keyless || (!key && !initial?.keySet),
+    };
+  };
+
   const fetchModels = async () => {
     setFetchingModels(true);
     setFetchStatus(null);
     setFetchErr(null);
     try {
-      const effectiveApiKeyEnv = apiKeyEnv.trim() || apiKeyEnvFromProviderName(name);
-      if (!apiKeyEnv.trim()) setApiKeyEnv(effectiveApiKeyEnv);
-      if (keyDraft.trim()) await app.SetProviderKey(effectiveApiKeyEnv, keyDraft.trim());
       const fetched = await app.FetchProviderModels({
         name: name.trim() || t("settings.newProviderDraftName"),
         builtIn: initial?.builtIn ?? false,
         added: initial?.added ?? true,
         kind: kind.trim() || "openai",
         baseUrl: baseUrl.trim(),
-        modelsUrl,
         models: [],
         default: "",
-        apiKeyEnv: effectiveApiKeyEnv,
-        keySet: Boolean(keyDraft.trim()) || (initial?.keySet ?? false),
-        keyless: keyless || (!keyDraft.trim() && !(initial?.keySet ?? false)),
+        ...await credentials(true),
         balanceUrl: balanceUrl.trim(),
         contextWindow: Number(ctx) || 0,
         modelContextWindows: initial?.modelContextWindows,
@@ -3252,8 +3278,10 @@ function ProviderEditor({
       if (fetched.length === 0) throw new Error(t("settings.fetchModelsEmpty"));
       const candidates = providerModelIDs(providerIdentity, fetched);
       setModels(candidates.join(", "));
-      if (keyDraft.trim()) setKeyDraft("");
-      else if (!(initial?.keySet ?? false)) setKeyless(true);
+      if (!portableQA) {
+        if (keyDraft.trim()) setKeyDraft("");
+        else if (!initial?.keySet) setKeyless(true);
+      }
       setDefaultEffort((v) => v);
       setFetchStatus(t("settings.fetchModelsSuccess", { n: candidates.length }));
     } catch (e) {
@@ -3268,9 +3296,7 @@ function ProviderEditor({
       .split(",")
       .map((m) => m.trim())
       .filter(Boolean));
-    const effectiveApiKeyEnv = apiKeyEnv.trim() || apiKeyEnvFromProviderName(name);
-    if (keyDraft.trim()) await app.SetProviderKey(effectiveApiKeyEnv, keyDraft.trim());
-    onSave({
+    await onSave({
       name: name.trim(),
       builtIn: initial?.builtIn ?? false,
       added: initial?.added ?? true,
@@ -3278,10 +3304,7 @@ function ProviderEditor({
       baseUrl: baseUrl.trim(),
       models: ms,
       default: ms[0] ?? "",
-      apiKeyEnv: effectiveApiKeyEnv,
-      modelsUrl,
-      keySet: Boolean(keyDraft.trim()) || (initial?.keySet ?? false),
-      keyless: keyless || (!keyDraft.trim() && !(initial?.keySet ?? false)),
+      ...await credentials(false),
       balanceUrl: balanceUrl.trim(),
       contextWindow: Number(ctx) || 0,
       modelContextWindows: initial?.modelContextWindows,
@@ -3352,11 +3375,11 @@ function ProviderEditor({
         <label className="set-label">{t("settings.providerApiKeyEnv")}</label>
         <input
           className="mem-input"
-          placeholder={apiKeyEnvFromProviderName(name)}
+          placeholder={portableQA ? t("common.auto") : apiKeyEnvFromProviderName(name)}
           value={apiKeyEnv}
           onChange={(e) => setApiKeyEnv(e.target.value)}
         />
-        <div className="mem-hint">{t("settings.providerApiKeyEnvHint")}</div>
+        <div className="mem-hint">{t(portableQA ? "settings.qaProviderEnvHint" : "settings.providerApiKeyEnvHint")}</div>
         <label className="set-label">{t("settings.providerBalanceUrl")}</label>
         <input className="mem-input" placeholder={t("settings.balanceUrlPlaceholder")} value={balanceUrl} onChange={(e) => setBalanceUrl(e.target.value)} />
         <div className="mem-hint">{t("settings.balanceUrlHint")}</div>
@@ -3454,24 +3477,34 @@ function ProviderEditor({
   return (
     <div className={`provider-editor${isNewCustomProvider ? " provider-editor--wizard" : ""}`}>
       <label className="set-label">{t("settings.customProviderName")}</label>
-      <input className="mem-input" placeholder={t("settings.customProviderNamePlaceholder")} value={name} onChange={(e) => setName(e.target.value)} disabled={!!initial} />
+      <input className="mem-input" placeholder={t("settings.customProviderNamePlaceholder")} value={name} onChange={(e) => {
+        if (portableQA && name.trim() && e.target.value.trim() !== name.trim()) setKeyDraft("");
+        setName(e.target.value);
+      }} disabled={!!initial || (portableQA && (busy || fetchingModels))} />
       <label className="set-label">{t("settings.providerProtocol")}</label>
       {protocolField}
       <label className="set-label">{t("settings.providerBaseUrlLabel")}</label>
-      <input className="mem-input" placeholder={t("settings.providerBaseUrl")} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
-      {!initial && (
+      <input className="mem-input" placeholder={t("settings.providerBaseUrl")} value={baseUrl} disabled={portableQA && (busy || fetchingModels)} onChange={(e) => {
+        if (portableQA && baseUrl.trim() && e.target.value.trim() !== baseUrl.trim()) setKeyDraft("");
+        setBaseUrl(e.target.value);
+      }} />
+      {(!initial || portableQA) && (
         <>
           <label className="set-label">{t("settings.providerKey")}</label>
           <input
             className="mem-input"
             type="password"
-            placeholder={t("settings.providerKeyPlaceholder")}
+            placeholder={t(portableQA ? (initial?.keySet ? "settings.qaProviderKeepKey" : "settings.qaProviderKey") : "settings.providerKeyPlaceholder")}
             value={keyDraft}
-            onChange={(e) => setKeyDraft(e.target.value)}
+            disabled={portableQA && (busy || fetchingModels)}
+            onChange={(e) => {
+              setKeyDraft(e.target.value);
+              if (portableQA && e.target.value.trim()) setKeyless(false);
+            }}
           />
         </>
       )}
-      {initial && onSaveKey && apiKeyEnv.trim() && (
+      {!portableQA && initial && onSaveKey && apiKeyEnv.trim() && (
         <>
           <label className="set-label">{t("settings.providerKey")}</label>
           <KeyField
@@ -3483,7 +3516,10 @@ function ProviderEditor({
         </>
       )}
       <label className="set-check">
-        <input type="checkbox" checked={keyless} onChange={(e) => setKeyless(e.target.checked)} />
+        <input type="checkbox" checked={keyless} disabled={portableQA && (busy || fetchingModels)} onChange={(e) => {
+          setKeyless(e.target.checked);
+          if (portableQA && e.target.checked) setKeyDraft("");
+        }} />
         {t("settings.providerKeyless")}
       </label>
       <div className="mem-hint">{t("settings.providerKeylessHint")}</div>
@@ -3521,7 +3557,7 @@ function ProviderEditor({
         <button className="btn btn--small" onClick={onCancel} disabled={busy}>
           {t("common.cancel")}
         </button>
-        <button className="btn btn--primary btn--small" onClick={() => void save()} disabled={busy || !name.trim() || !baseUrl.trim() || !models.trim()}>
+        <button className="btn btn--primary btn--small" onClick={() => void save()} disabled={busy || (portableQA && fetchingModels) || !name.trim() || !baseUrl.trim() || !models.trim()}>
           {t("common.save")}
         </button>
       </div>

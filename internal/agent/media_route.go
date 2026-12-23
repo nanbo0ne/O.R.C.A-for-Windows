@@ -16,6 +16,21 @@ type MediaRoute struct {
 	FallbackFrom    string
 }
 
+// Retain the exact approval destination without carrying a raw URL (which
+// may contain credentials) in the pending image queue.
+type mediaRouteFingerprint struct {
+	model, capability, fallbackFrom, effort string
+	endpoint                                [sha256.Size]byte
+	generation                              int64
+}
+
+func (r MediaRoute) fingerprint(effort string) mediaRouteFingerprint {
+	return mediaRouteFingerprint{
+		model: r.Model, capability: r.Capability, fallbackFrom: r.FallbackFrom, effort: effort,
+		endpoint: sha256.Sum256([]byte(r.Endpoint)), generation: r.Generation,
+	}
+}
+
 // WithMediaRoute restricts only this view_image/read_pdf pair. In particular it
 // never changes the task's permissive attachment policy.
 func (v *ViewImageTool) WithMediaRoute(resolve func(baseModel string) (MediaRoute, error)) *ViewImageTool {

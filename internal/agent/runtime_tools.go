@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/jobs"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/resultstore"
@@ -20,12 +21,33 @@ type RuntimeTools struct {
 	ResetProcesses func()
 	CloseProcesses func()
 	BindContext    func(context.Context, string, Gate) context.Context
+	DrainCommands  func(context.Context, string) string
 }
 
 func newResultRuntime(reg *tool.Registry) *RuntimeTools {
 	r := &RuntimeTools{reg: reg, results: resultstore.New()}
 	reg.Add(r.results.Tool())
 	return r
+}
+
+// FocusLocalTools enables progressive discovery and returns the names that
+// need indexing in the stable prompt. The registry and gates stay intact.
+func (r *RuntimeTools) FocusLocalTools() []string {
+	if r == nil || r.catalog == nil {
+		return nil
+	}
+	r.catalog.EnableFocusedSurface()
+	return r.catalog.DeferredLocalNames()
+}
+
+func (a *Agent) commandNotice(ctx context.Context) string {
+	if a.runtimeTools == nil || a.runtimeTools.DrainCommands == nil {
+		return ""
+	}
+	if a.jobs != nil {
+		ctx = jobs.WithManager(ctx, a.jobs)
+	}
+	return a.runtimeTools.DrainCommands(ctx, ParentSession(ctx))
 }
 
 func NewRuntimeTools(reg *tool.Registry) *RuntimeTools {
@@ -93,6 +115,7 @@ func (a *Agent) invalidateToolState() {
 	defer a.gateMu.Unlock()
 	a.toolEpoch++
 	a.runtimeTools.reset(false)
+	a.evidence.RetireCommands()
 }
 
 type toolPermit struct {

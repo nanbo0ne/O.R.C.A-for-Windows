@@ -20,6 +20,7 @@ type DisplayEntry struct {
 	Kind        string           `json:"kind"`
 	Message     provider.Message `json:"message,omitempty"`
 	DisplayText string           `json:"displayText,omitempty"`
+	Composed    bool             `json:"composed,omitempty"` // controller-originated, never sent to a provider
 	ToolStatus  string           `json:"toolStatus,omitempty"`
 	ToolError   string           `json:"toolError,omitempty"`
 	Summary     string           `json:"summary,omitempty"`
@@ -184,7 +185,7 @@ func (s *Session) ClonePrefix(boundary int) *Session {
 		d.Entries[i].Message.Files = cloneFileSnapshots(d.Entries[i].Message.Files)
 	}
 	d.ContextIDs = append([]string(nil), s.display.ContextIDs[:boundary]...)
-	return &Session{Messages: cloneMessageFileSnapshots(s.Messages[:boundary]), display: &d, rewriteVersion: s.rewriteVersion, usage: s.prefixUsageLocked(end, boundary == len(s.Messages))}
+	return &Session{Messages: cloneMessageFileSnapshots(s.Messages[:boundary]), display: &d, disk: s.disk, rewriteVersion: s.rewriteVersion, usage: s.prefixUsageLocked(end, boundary == len(s.Messages))}
 }
 
 // WithContext carries display history across a controller rebuild. Only the

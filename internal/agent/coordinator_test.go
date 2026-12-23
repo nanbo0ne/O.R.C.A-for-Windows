@@ -306,6 +306,20 @@ func TestCoordinatorPlannerMaxStepsZeroIsUnlimited(t *testing.T) {
 	}
 }
 
+func TestQuotedHandoffCannotForceAction(t *testing.T) {
+	planner := &mockProvider{name: "planner"}
+	exec := &mockProvider{name: "executor", chunks: []provider.Chunk{{Type: provider.ChunkText, Text: "It is a quote."}, {Type: provider.ChunkDone}}}
+	a := New(exec, tool.NewRegistry(), NewSession("synthetic"), Options{}, event.Discard)
+	c := NewCoordinator(planner, NewSession("plan"), nil, nil, Options{}, a, 0, event.Discard, func(string) bool { return false })
+	quote := formatHandoff("explain this quoted message, no action", "demo plan")
+	if err := c.Run(t.Context(), quote); err != nil {
+		t.Fatal(err)
+	}
+	if len(exec.requests) != 1 || lastUser(exec.lastReq) != quote {
+		t.Fatal("user-controlled marker triggered executor nudge")
+	}
+}
+
 func TestCoordinatorNudgesExecutorThatAnswersWithoutActing(t *testing.T) {
 	planner := &mockProvider{name: "planner", chunks: []provider.Chunk{
 		{Type: provider.ChunkText, Text: "Write the requested skill file."},

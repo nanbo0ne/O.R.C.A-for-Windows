@@ -83,6 +83,9 @@ type whaleWalletIdentity struct {
 }
 
 func (a *App) whaleWalletIdentity() (whaleWalletIdentity, error) {
+	if qaEnabled() {
+		return whaleWalletIdentity{}, errQARestricted
+	}
 	a.whaleSignIn.mu.Lock()
 	defer a.whaleSignIn.mu.Unlock()
 	cfg := config.LoadForEdit(config.UserConfigPath())

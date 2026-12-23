@@ -36,6 +36,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/diff"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/evidence"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/hook"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/i18n"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/jobs"
@@ -460,6 +461,9 @@ func New(opts Options) *Controller {
 		granted:                    map[string]bool{},
 		automationAccessNoticeTurn: -1,
 	}
+	if c.executor != nil {
+		c.executor.Session().BindCarriedSnapshot(opts.SessionPath)
+	}
 	// Checkpoints: bind a store to the session and route writer pre-edits into it.
 	c.bindSessionUsage()
 	c.rebindCheckpoints(opts.SessionPath)
@@ -747,7 +751,9 @@ func (c *Controller) runGoalLoopWithRichDisplay(ctx context.Context, input agent
 	}
 	defer release()
 	if c.refreshOnLease {
-		c.refreshSessionFromDisk()
+		if err := c.refreshSessionFromDisk(); err != nil {
+			return err
+		}
 	}
 	ctx = agent.WithParentSession(ctx, c.parentSessionID())
 	ctx = c.withTaskImages(ctx, true)
@@ -785,39 +791,39 @@ func (c *Controller) resetPlanner(sessionChanged bool) {
 
 func (c *Controller) setExecutorSession(s *agent.Session) {
 	changed := s == nil || c.SessionIdentity() != s.ConversationID()
+	if changed {
+		c.mu.Lock()
+		c.pendingMemory = nil
+		c.goal, c.goalStatus, c.goalBlock = "", GoalStatusStopped, ""
+		c.goalTurns, c.goalBlocks = 0, 0
+		c.mu.Unlock()
+	}
 	c.executor.SetSession(s)
 	c.resetPlanner(changed)
 }
 
-func (c *Controller) refreshSessionFromDisk() {
+func (c *Controller) refreshSessionFromDisk() error {
 	if c.executor == nil {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	path := c.sessionPath
 	c.mu.Unlock()
 	if strings.TrimSpace(path) == "" {
-		return
+		return nil
 	}
+	current := c.executor.Session()
 	loaded, err := agent.LoadSession(path)
 	if err != nil {
-		return
-	}
-	disk := loaded.Snapshot()
-	current := c.executor.Session().Snapshot()
-	if len(disk) == len(current) && (len(disk) == 0 || sameMessageBoundary(disk[len(disk)-1], current[len(current)-1])) {
-		// A background controller can replace a conversation at the same
-		// path with an equally long transcript and identical final answer.
-		if loaded.ConversationID() == c.SessionIdentity() {
-			return
+		if os.IsNotExist(err) && !current.WasSavedAt(path) {
+			return nil
 		}
+		return fmt.Errorf("refresh session: %w", err)
 	}
-	c.setExecutorSession(c.resumedContext(loaded))
-}
-
-func sameMessageBoundary(a, b provider.Message) bool {
-	return a.Role == b.Role && a.Content == b.Content && a.ReasoningContent == b.ReasoningContent &&
-		a.ToolCallID == b.ToolCallID && a.Name == b.Name && len(a.ToolCalls) == len(b.ToolCalls) && len(a.Images) == len(b.Images) && len(a.Files) == len(b.Files)
+	if !current.SameDiskVersion(loaded) {
+		c.setExecutorSession(c.resumedContext(loaded))
+	}
+	return nil
 }
 
 func (c *Controller) runTurnWithRawDisplay(ctx context.Context, input, raw, display string) error {
@@ -831,7 +837,7 @@ func (c *Controller) runTurnWithRichDisplay(ctx context.Context, rich agent.Rich
 	c.maybeSessionStart(ctx)
 	c.maybeAutoPlan(ctx, raw)
 	ctx = agent.WithParentSession(ctx, c.parentSessionID())
-	input = c.Compose(input)
+	ctx, input = c.composeTurn(ctx, input, raw, display)
 	ctx = c.withTaskImages(ctx, true)
 	startMessages := c.messageCount()
 	defer c.snapshotActivityIfChanged(startMessages)
@@ -881,8 +887,16 @@ func (c *Controller) runTurnWithRichDisplay(ctx context.Context, rich agent.Rich
 	if !allow {
 		return nil // keep planning; plan mode stays on
 	}
+	turnID, _ := agent.ParentTurn(ctx)
+	c.sink.Emit(event.Event{Kind: event.PlanExecutionStarted, TurnID: turnID})
 	c.SetPlanMode(false)
 	seededTodos := c.seedPlanTodos(proposal)
+	var execution *agent.Session
+	var start int
+	if seededTodos != "" && c.executor != nil {
+		execution = c.executor.Session()
+		start = len(execution.DisplaySnapshot())
+	}
 	// The plan is the go-ahead: don't re-prompt for each write of the approved
 	// work. Auto-approve writers for the duration of this execution turn only.
 	c.mu.Lock()
@@ -896,7 +910,11 @@ func (c *Controller) runTurnWithRichDisplay(ctx context.Context, rich agent.Rich
 	if err := c.runner.Run(ctx, planApprovedMessage); err != nil {
 		return err
 	}
-	c.completePlanTodos(seededTodos)
+	if execution != nil && ctx.Err() == nil && c.executor.Session() == execution {
+		if entries := execution.DisplaySnapshot(); len(entries) > start {
+			c.updatePlanTodos(seededTodos, entries[start:])
+		}
+	}
 	return nil
 }
 
@@ -1429,6 +1447,7 @@ func (c *Controller) Run(ctx context.Context, input string) error {
 	c.maybeSessionStart(ctx)
 	ctx = agent.WithParentSession(ctx, c.parentSessionID())
 	ctx = c.withTaskImages(ctx, false)
+	ctx, input = c.composeTurn(ctx, input, input, "")
 	startMessages := c.messageCount()
 	defer c.snapshotActivityIfChanged(startMessages)
 	if c.hooks.Enabled() {
@@ -1949,7 +1968,7 @@ func (c *Controller) ClearSession() error {
 	if running {
 		return fmt.Errorf("cannot clear while a turn is running")
 	}
-	if err := removeSessionArtifacts(oldPath); err != nil {
+	if err := c.executor.Session().WithCurrentFile(oldPath, removeSessionArtifacts); err != nil {
 		return err
 	}
 	c.hooks.SessionEnd(context.Background())
@@ -2462,7 +2481,7 @@ func (c *Controller) snapshot(markActivity bool) error {
 			return err
 		}
 	}
-	if err := s.Save(path); err != nil {
+	if err := s.SaveSnapshot(path); err != nil {
 		return err
 	}
 	if markActivity {
@@ -2483,6 +2502,9 @@ func (c *Controller) snapshotActivityIfChanged(startMessages int) {
 		return
 	}
 	if err := c.SnapshotActivity(); err != nil {
+		if errors.Is(err, agent.ErrSessionConflict) {
+			c.notice(err.Error())
+		}
 		slog.Warn("controller: activity snapshot", "err", err)
 	}
 }
@@ -2530,6 +2552,14 @@ func (c *Controller) History() []provider.Message {
 // without copying a transcript just to decide whether a topic is blank.
 func (c *Controller) HasConversationContent() bool {
 	return c.executor != nil && c.executor.Session().HasContent()
+}
+
+// VisibleContext supplies retained messages with their exact local user text.
+func (c *Controller) VisibleContext() ([]provider.Message, map[int]string) {
+	if c.executor == nil {
+		return nil, nil
+	}
+	return c.executor.Session().VisibleContext()
 }
 
 // DisplayHistory is independent of the reduced context sent to the provider.
@@ -3333,7 +3363,7 @@ func (g gateApprover) approve(ctx context.Context, tool, subject string, manualR
 	// move an approval dialog into a later, unrelated user turn.
 	if _, origin := agent.ParentTurn(ctx); origin != nil {
 		if origin.Err() != nil {
-			return false, false, nil
+			return false, false, permission.ErrApprovalUnavailable
 		}
 		promptCtx, cancel := context.WithCancel(ctx)
 		stop := context.AfterFunc(origin, cancel)
@@ -3431,11 +3461,7 @@ func riskReviewErrorType(err error) string {
 	}
 }
 
-type seedTodo struct {
-	Content string `json:"content"`
-	Status  string `json:"status"`
-	Level   int    `json:"level,omitempty"`
-}
+type seedTodo = evidence.TodoItem
 
 // seedPlanTodos turns an approved plan into a starter task list and emits it as a
 // synthetic todo_write event, so the live task panel populates the instant the
@@ -3454,17 +3480,14 @@ func (c *Controller) seedPlanTodos(plan string) string {
 	return args
 }
 
-func (c *Controller) completePlanTodos(args string) {
-	if args == "" {
-		return
-	}
-	done := completedPlanTodosJSON(args)
+func (c *Controller) updatePlanTodos(args string, entries []agent.DisplayEntry) {
+	done := signedPlanTodosJSON(args, entries)
 	if done == "" {
 		return
 	}
 	t := event.Tool{ID: "plan-seed", Name: "todo_write", Args: done, ReadOnly: true}
 	c.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: t})
-	t.Output = "approved plan finished"
+	t.Output = "task list updated from verified plan steps"
 	c.sink.Emit(event.Event{Kind: event.ToolResult, Tool: t})
 }
 
@@ -3485,15 +3508,81 @@ func PlanTodosJSON(plan string) string {
 	return string(b)
 }
 
-func completedPlanTodosJSON(args string) string {
+// The display timeline retains host-recorded tool outcomes across compaction.
+// Only match successful sign-offs to calls made after approval. A real
+// todo_write supersedes the seed and must never be overwritten by it.
+func signedPlanTodosJSON(args string, entries []agent.DisplayEntry) string {
 	var p struct {
 		Todos []seedTodo `json:"todos"`
 	}
 	if err := json.Unmarshal([]byte(args), &p); err != nil || len(p.Todos) == 0 {
 		return ""
 	}
+	ledger := evidence.NewLedger()
+	ledger.Record(evidence.Receipt{ToolName: "todo_write", Success: true, Todos: p.Todos})
+	calls := make(map[string]string)
+	seen := make(map[string]bool)
+	changed := false
+	for _, entry := range entries {
+		m := entry.Message
+		if m.Role == provider.RoleAssistant {
+			clear(calls)
+			clear(seen)
+			for _, call := range m.ToolCalls {
+				if call.ID == "" {
+					continue
+				}
+				// An ID shared by any calls in this batch cannot bind a receipt.
+				if seen[call.ID] {
+					delete(calls, call.ID)
+					continue
+				}
+				seen[call.ID] = true
+				if call.Name == "complete_step" {
+					calls[call.ID] = call.Arguments
+				}
+			}
+			continue
+		}
+		if m.Role != provider.RoleTool || entry.ToolStatus != "done" || entry.ToolError != "" {
+			continue
+		}
+		if m.Name == "todo_write" {
+			return ""
+		}
+		raw, ok := calls[m.ToolCallID]
+		if m.Name != "complete_step" || !ok {
+			continue
+		}
+		delete(calls, m.ToolCallID)
+		// The built-in validates these evidence kinds against the current
+		// turn ledger. Manual claims alone are explicitly unverified.
+		var signoff struct {
+			Step     string
+			Evidence []struct{ Kind string }
+		}
+		if json.Unmarshal([]byte(raw), &signoff) != nil {
+			continue
+		}
+		for _, proof := range signoff.Evidence {
+			if proof.Kind != "verification" && proof.Kind != "diff" && proof.Kind != "files" {
+				continue
+			}
+			if match, _ := ledger.MatchLatestTodoStep(signoff.Step); match.Found {
+				p.Todos[match.Index-1].Status = "completed"
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return ""
+	}
 	for i := range p.Todos {
-		p.Todos[i].Status = "completed"
+		if p.Todos[i].Status != "completed" {
+			p.Todos[i].Status = "in_progress"
+			break
+		}
 	}
 	b, err := json.Marshal(map[string]any{"todos": p.Todos})
 	if err != nil {
@@ -3628,7 +3717,13 @@ func parseRewind(args string, cps []checkpoint.Meta) (int, RewindScope, error) {
 // answers or ctx is cancelled. A prior session grant for the same approval scope
 // short-circuits. promptMu serialises outstanding prompts.
 func (c *Controller) requestApproval(ctx context.Context, tool, subject string) (bool, bool, error) {
-	return c.requestApprovalWithReview(ctx, tool, subject, false)
+	allow, remember, err := c.requestApprovalWithReview(ctx, tool, subject, false)
+	// Direct callers expect a normal denial. Only the Gate needs to
+	// distinguish an unavailable approval from a live user's refusal.
+	if errors.Is(err, permission.ErrApprovalUnavailable) {
+		return false, false, nil
+	}
+	return allow, remember, err
 }
 
 func (c *Controller) requestApprovalWithReview(ctx context.Context, tool, subject string, manualReview bool) (bool, bool, error) {
@@ -3640,7 +3735,7 @@ func (c *Controller) requestApprovalWithReview(ctx context.Context, tool, subjec
 		if notify {
 			c.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: "Orca automation access is not enabled. Confirm full access once in the desktop app to use computer tools."})
 		}
-		return false, false, nil
+		return false, false, permission.ErrApprovalUnavailable
 	}
 	// YOLO/full access and the just-approved-plan execution window auto-allow
 	// approval-gated tools without prompting. Plan approval is a user decision,

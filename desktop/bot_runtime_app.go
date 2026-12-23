@@ -27,6 +27,9 @@ type BotRuntimeStatusView struct {
 }
 
 func (a *App) restartDesktopBotGateway() {
+	if qaEnabled() {
+		return
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		a.setBotRuntimeStatus("error", "读取机器人配置失败："+err.Error())
@@ -36,6 +39,9 @@ func (a *App) restartDesktopBotGateway() {
 }
 
 func (a *App) restartDesktopBotGatewayWhenIdle() {
+	if qaEnabled() {
+		return
+	}
 	a.mu.Lock()
 	gw := a.botGateway
 	if gw == nil || gw.ActiveCount() == 0 {
@@ -78,6 +84,9 @@ func (a *App) restartDesktopBotGatewayWhenIdle() {
 }
 
 func (a *App) startDesktopBotGatewayOnStartup() {
+	if qaEnabled() {
+		return
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		a.setBotRuntimeStatus("error", "读取机器人配置失败："+err.Error())
@@ -87,6 +96,9 @@ func (a *App) startDesktopBotGatewayOnStartup() {
 }
 
 func (a *App) migrateDesktopBotPromptMode() {
+	if qaEnabled() {
+		return
+	}
 	cfg, path, err := a.loadDesktopUserConfigForEdit()
 	if err != nil || cfg == nil {
 		return
@@ -104,6 +116,9 @@ func (a *App) migrateDesktopBotPromptMode() {
 }
 
 func (a *App) startDesktopBotGateway(cfg *config.Config) {
+	if qaEnabled() {
+		return
+	}
 	a.stopDesktopBotGateway()
 	if cfg == nil {
 		a.setBotRuntimeStatus("error", "机器人配置为空。")
@@ -245,6 +260,9 @@ func (a *App) setBotRuntimeStatus(status, message string) {
 }
 
 func (a *App) GetBotRuntimeStatus() (BotRuntimeStatusView, error) {
+	if qaEnabled() {
+		return BotRuntimeStatusView{Status: "disabled", Channels: []string{}}, nil
+	}
 	cfg, _ := config.Load()
 	channels := []string{}
 	if cfg != nil {

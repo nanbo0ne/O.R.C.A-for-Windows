@@ -72,6 +72,19 @@ type Job struct {
 	done       chan struct{}
 }
 
+// ExecutionStatus leaves output untouched. Even a cancelled job is busy
+// until its worker and process tree have actually unwound.
+func (j *Job) ExecutionStatus() Status {
+	select {
+	case <-j.done:
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		return j.status
+	default:
+		return Running
+	}
+}
+
 // Manager is the session's background-job table. It is safe for concurrent use.
 type Manager struct {
 	sink    event.Sink
@@ -120,10 +133,25 @@ func (m *Manager) Start(kind, label string, run func(ctx context.Context, out io
 }
 
 func (m *Manager) start(owner *Scope, kind, label string, run func(context.Context, io.Writer) (string, error)) *Job {
+	j, _ := m.admit(context.Background(), owner, kind, label, run)
+	return j
+}
+
+// StartIfActive checks the caller only at admission. Once registered, the job
+// belongs to the session, even if the foreground turn ends immediately.
+func (s *Scope) StartIfActive(ctx context.Context, kind, label string, run func(context.Context, io.Writer) (string, error)) (*Job, error) {
+	return s.manager.admit(ctx, s, kind, label, run)
+}
+
+func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string, run func(context.Context, io.Writer) (string, error)) (*Job, error) {
 	m.mu.Lock()
+	if err := caller.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	if owner != nil && (owner != m.current || m.stopped) {
 		m.mu.Unlock()
-		return nil
+		return nil, fmt.Errorf("background job session is closed")
 	}
 	owner = m.current
 	m.seq++
@@ -137,7 +165,7 @@ func (m *Manager) start(owner *Scope, kind, label string, run func(context.Conte
 		cancel()
 		close(j.done)
 		m.mu.Unlock()
-		return j
+		return j, nil
 	}
 	m.active[j.done] = struct{}{}
 	m.mu.Unlock()
@@ -181,7 +209,7 @@ func (m *Manager) start(owner *Scope, kind, label string, run func(context.Conte
 		}
 		j.mu.Unlock()
 	}()
-	return j
+	return j, nil
 }
 
 // recordCompletion queues the finished-job summary for DrainCompletedNote and

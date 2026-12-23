@@ -59,8 +59,15 @@ func TestBuildActiveToolRoutingPolicyRespectsToolLibrarySettings(t *testing.T) {
 	if !strings.Contains(policy, "Use web_fetch only when you already have a specific URL") {
 		t.Fatalf("policy missing web_fetch fallback when web search disabled:\n%s", policy)
 	}
-	if !strings.Contains(policy, "host_command") {
-		t.Fatalf("policy should still include enabled host tools:\n%s", policy)
+	if !strings.Contains(policy, "automation_create") || strings.Contains(policy, "host_command") {
+		t.Fatalf("default policy should include enabled host tools but not promote another shell:\n%s", policy)
+	}
+	for _, work := range []bool{false, true} {
+		onlyNative := BuildToolRoutingPolicy(settings, work, func(name string) bool { return name == "host_command" })
+		both := BuildToolRoutingPolicy(settings, work, func(name string) bool { return name == "host_command" || name == "exec_command" })
+		if !strings.Contains(onlyNative, "host_command") || strings.Contains(both, "host_command") {
+			t.Fatalf("work=%v: native fallback not aligned with available tools: %s vs %s", work, onlyNative, both)
+		}
 	}
 }
 

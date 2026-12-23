@@ -118,6 +118,9 @@ func validateBetaDirectory(dir string) error {
 }
 
 func disabledDesktopUpdateReason() string {
+	if qaEnabled() {
+		return "updates are disabled in portable QA"
+	}
 	if betaEnabled() {
 		return "updates are disabled in ORCA beta until a beta-only signed feed is configured"
 	}

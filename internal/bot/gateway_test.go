@@ -523,7 +523,11 @@ func TestGatewayGuidePersistsOnlyAfterSuccessfulTurn(t *testing.T) {
 			return SessionChoice{TopicID: "auto-guide", Path: path, Title: "指南", WorkspaceRoot: dir}, nil
 		},
 		BuildSession: func(ctx context.Context, choice sessionChoice, sink event.Sink) (*control.Controller, error) {
-			return control.New(control.Options{Runner: gatewayRunnerFunc(func(context.Context, string) error { ran.Store(true); return nil }), SessionPath: choice.Path, Sink: sink}), nil
+			return control.New(control.Options{Runner: gatewayRunnerFunc(func(context.Context, string) error {
+				ran.Store(true)
+				sink.Emit(event.Event{Kind: event.AnswerCommitted, Text: "提交回复"})
+				return nil
+			}), SessionPath: choice.Path, Sink: sink}), nil
 		},
 		AfterGuideSent: func(Platform) error {
 			if !ran.Load() {
@@ -539,7 +543,7 @@ func TestGatewayGuidePersistsOnlyAfterSuccessfulTurn(t *testing.T) {
 	if marked != 1 {
 		t.Fatalf("guide persisted %d times, want once", marked)
 	}
-	if sent := adapter.sentMessages(); len(sent) != 1 || !strings.Contains(sent[0].Text, "使用指南") {
+	if sent := adapter.sentMessages(); len(sent) != 3 || sent[0].Text != "提交回复" || !strings.Contains(sent[1].Text, "使用指南") || sent[2].Text != "提交回复" {
 		t.Fatalf("guide messages = %#v", sent)
 	}
 }

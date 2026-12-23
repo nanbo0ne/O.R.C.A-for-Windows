@@ -10,6 +10,50 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/instruction"
 )
 
+func TestCompleteStepVerifiesCommandSession(t *testing.T) {
+	ledger := evidence.NewLedger()
+	ctx := evidence.WithLedger(context.Background(), ledger)
+	cmd := "echo first\necho second"
+	use := func(ctx context.Context, id, command, kind string, ok bool) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"step": "one", "result": "check", "evidence": []stepEvidence{{Kind: kind, Summary: "two lines", SessionID: id, Command: command}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := completeStep{}.Execute(ctx, raw)
+		if ok != (err == nil) || ok && !strings.Contains(got, "host-verified 1") {
+			t.Fatalf("verification %q: %s, %v", id, got, err)
+		}
+	}
+	start := func(id, workdir, status string, exit any, more bool, loss int) {
+		t.Helper()
+		args, _ := json.Marshal(map[string]string{"command": cmd, "workdir": workdir})
+		result, _ := json.Marshal(map[string]any{"session_id": id, "status": status, "has_more": more, "exit_code": exit, "total_dropped_bytes": loss})
+		ledger.RecordCommandResult("exec_command", args, string(result), nil, "")
+	}
+	start("later", ".", "running", nil, false, 0)
+	start("partial", ".", "completed", 0, true, 0)
+	start("bad", ".", "failed", 1, false, 0)
+	start("dropped", ".", "completed", 0, false, 10)
+	start("other", "subdir", "completed", 0, false, 0)
+	ledger.Record(evidence.Receipt{ToolName: "exec_command", Success: true, Command: cmd, Args: json.RawMessage(`{"session_id":"forged"}`)})
+	for _, id := range []string{"later", "partial", "missing", "bad", "dropped", "other", "forged"} {
+		use(ctx, id, "", "verification", false)
+	}
+	ledger.RecordCommandResult("job_output", json.RawMessage(`{"session_id":"later"}`), `{"session_id":"later","status":"completed","exit_code":0}`, nil, "")
+	use(ctx, "later", "", "verification", true)
+	use(ctx, "later", cmd, "verification", true)
+	use(ctx, "later", "echo first; echo second", "verification", false)
+	use(ctx, "later", "", "manual", false)
+	use(context.Background(), "later", "", "verification", false)
+	start("immediate", ".", "completed", 0, false, 0)
+	use(ctx, "immediate", "", "verification", true)
+	start("immediate", ".", "completed", 0, false, 0)
+	use(ctx, "immediate", "", "verification", false)
+	ledger.Reset()
+	use(ctx, "later", "", "verification", false)
+}
+
 func TestCompleteStepRejectsMissingEvidence(t *testing.T) {
 	_, err := completeStep{}.Execute(context.Background(),
 		json.RawMessage(`{"step":"Add the parser","result":"parser added","evidence":[]}`))

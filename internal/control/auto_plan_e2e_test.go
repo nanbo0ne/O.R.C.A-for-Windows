@@ -2,6 +2,8 @@ package control
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -107,12 +109,26 @@ func TestAutoPlanGateEndToEnd(t *testing.T) {
 	}
 }
 
-func TestApprovedPlanSeedClearsAfterExecutionWithoutModelTodoWrite(t *testing.T) {
-	prov := &scriptedTurns{turns: [][]provider.Chunk{
-		textTurn("Plan:\n1. Add the config field\n2. Wire it into boot"),
-		textTurn("Done."),
-	}}
-	ag := agent.New(prov, tool.NewRegistry(), agent.NewSession(""), agent.Options{}, event.Discard)
+func approvedPlanSeedResults(t *testing.T, calls ...provider.ToolCall) []string {
+	t.Helper()
+	prov := &scriptedTurns{turns: [][]provider.Chunk{textTurn("Plan:\n1. Inspect config\n2. Inspect boot")}}
+	reg := tool.NewRegistry()
+	reg.Add(fakeControlTool{name: "read_file"})
+	for _, name := range []string{"complete_step", "todo_write"} {
+		builtin, ok := tool.LookupBuiltin(name)
+		if !ok {
+			t.Fatalf("missing %s", name)
+		}
+		reg.Add(builtin)
+	}
+	for i, call := range calls {
+		call.ID = fmt.Sprintf("fixture-%d", i)
+		prov.turns = append(prov.turns, []provider.Chunk{
+			{Type: provider.ChunkToolCall, ToolCall: &call}, {Type: provider.ChunkDone},
+		})
+	}
+	prov.turns = append(prov.turns, textTurn("Done."))
+	ag := agent.New(prov, reg, agent.NewSession(""), agent.Options{}, event.Discard)
 
 	approvalID := make(chan string, 1)
 	var planSeedResults []string
@@ -139,6 +155,74 @@ func TestApprovedPlanSeedClearsAfterExecutionWithoutModelTodoWrite(t *testing.T)
 		t.Fatalf("runTurnWithRaw: %v", err)
 	}
 
+	return planSeedResults
+}
+
+func signedPlanStep(step, path string) []provider.ToolCall {
+	return []provider.ToolCall{
+		{Name: "read_file", Arguments: fmt.Sprintf(`{"file_path":%q}`, path)},
+		{Name: "complete_step", Arguments: fmt.Sprintf(`{"step":%q,"result":"checked","evidence":[{"kind":"files","summary":"inspected","paths":[%q]}]}`, step, path)},
+	}
+}
+
+func TestApprovedPlanSeedRequiresExecutionEvidence(t *testing.T) {
+	first := signedPlanStep("Inspect config", "config.txt")
+	for _, tc := range []struct {
+		name  string
+		calls []provider.ToolCall
+	}{
+		{"reply only", nil},
+		{"read only", first[:1]},
+		{"unverified", []provider.ToolCall{{Name: "complete_step", Arguments: `{"step":"1","result":"claimed","evidence":[{"kind":"manual","summary":"trust me"}]}`}}},
+		{"unmatched", signedPlanStep("unrelated", "config.txt")},
+		{"explicit todos", append(first, provider.ToolCall{Name: "todo_write", Arguments: `{"todos":[{"content":"Inspect config","status":"completed"}]}`})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results := approvedPlanSeedResults(t, tc.calls...)
+			if len(results) != 1 || strings.Contains(results[0], `"completed"`) {
+				t.Fatalf("unexpected synthetic completion: %v", results)
+			}
+		})
+	}
+}
+
+func TestApprovedPlanSeedPartialSignoff(t *testing.T) {
+	steps := signedPlanStep("Inspect config", "config.txt")
+	results := approvedPlanSeedResults(t, append(steps, steps[1])...)
+	var p struct{ Todos []seedTodo }
+	if len(results) != 2 || json.Unmarshal([]byte(results[1]), &p) != nil || len(p.Todos) != 2 ||
+		p.Todos[0].Status != "completed" || p.Todos[1].Status != "in_progress" {
+		t.Fatalf("partial progress = %v", results)
+	}
+}
+
+func TestApprovedPlanSeedRejectsUnboundOrFailedReceipts(t *testing.T) {
+	args := PlanTodosJSON("1. Inspect config\n2. Inspect boot")
+	call := signedPlanStep("Inspect config", "config.txt")[1]
+	call.ID = "sign-off"
+	request := agent.DisplayEntry{Message: provider.Message{
+		Role: provider.RoleAssistant, ToolCalls: []provider.ToolCall{call},
+	}}
+	for _, tc := range []struct{ id, status, toolErr string }{
+		{"other", "done", ""},
+		{call.ID, "stopped", "cancelled"},
+		{call.ID, "error", "missing evidence"},
+		{call.ID, "done", "rejected"},
+		{call.ID, "", ""},
+	} {
+		result := agent.DisplayEntry{
+			Message:    provider.Message{Role: provider.RoleTool, ToolCallID: tc.id, Name: call.Name},
+			ToolStatus: tc.status, ToolError: tc.toolErr,
+		}
+		if got := signedPlanTodosJSON(args, []agent.DisplayEntry{request, result}); got != "" {
+			t.Errorf("invalid receipt %+v advanced seed: %s", tc, got)
+		}
+	}
+}
+
+func TestApprovedPlanSeedClearsAfterExecutionWithoutModelTodoWrite(t *testing.T) {
+	calls := append(signedPlanStep("Inspect config", "config.txt"), signedPlanStep("2", "boot.txt")...)
+	planSeedResults := approvedPlanSeedResults(t, calls...)
 	if len(planSeedResults) != 2 {
 		t.Fatalf("plan-seed todo results = %d, want seed then completion: %#v", len(planSeedResults), planSeedResults)
 	}

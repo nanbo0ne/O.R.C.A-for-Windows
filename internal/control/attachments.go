@@ -53,24 +53,7 @@ func SaveAttachmentDataURLAt(workspaceRoot, origName, dataURL string) (string, e
 	if !safeAttachmentExt.MatchString(ext) {
 		ext = ".bin"
 	}
-	root, err := workspaceRootPath(workspaceRoot)
-	if err != nil {
-		return "", err
-	}
-	rel, f, err := createAttachmentFileAt(root, ext)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	}
-	return filepath.ToSlash(rel), nil
+	return writeAttachmentAt(workspaceRoot, ext, raw)
 }
 
 func SaveImageDataURL(dataURL string) (string, error) {
@@ -115,28 +98,7 @@ func SaveImageBytesAt(workspaceRoot, declaredMime string, raw []byte) (string, e
 		return "", fmt.Errorf("unsupported image type: %s", declaredMime)
 	}
 	ext := imageExt(mime)
-	root, err := workspaceRootPath(workspaceRoot)
-	if err != nil {
-		return "", err
-	}
-	rel, f, err := createAttachmentFileAt(root, ext)
-	if err != nil {
-		return "", err
-	}
-	if n, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	} else if n != len(raw) {
-		_ = f.Close()
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", io.ErrShortWrite
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	}
-	return filepath.ToSlash(rel), nil
+	return writeAttachmentAt(workspaceRoot, ext, raw)
 }
 
 func SaveImageFile(path string) (string, error) {
@@ -227,6 +189,22 @@ func SaveAttachmentFile(path string) (string, error) {
 	return SaveAttachmentFileAt(path, ".")
 }
 
+// CopyWorkspaceImage relocates a fork's image without treating its logical
+// attachment reference as an external project's physical .orca directory.
+func CopyWorkspaceImage(path, sourceWorkspace, destination string) (string, error) {
+	if dir := qaAttachmentDir(sourceWorkspace); dir != "" && isAttachmentRef(path) {
+		raw, mime, err := readQAImage(dir, path)
+		if err != nil {
+			return "", err
+		}
+		return SaveImageBytesAt(destination, mime, raw)
+	}
+	if sourceWorkspace != "" && !filepath.IsAbs(path) {
+		path = filepath.Join(sourceWorkspace, filepath.FromSlash(path))
+	}
+	return SaveAttachmentFileAt(path, destination)
+}
+
 // SaveAttachmentFileAt copies a file into workspaceRoot without changing the
 // process working directory.
 func SaveAttachmentFileAt(path, workspaceRoot string) (string, error) {
@@ -271,24 +249,7 @@ func SaveAttachmentFileAt(path, workspaceRoot string) (string, error) {
 	if !safeAttachmentExt.MatchString(ext) {
 		ext = ".bin"
 	}
-	root, err := workspaceRootPath(workspaceRoot)
-	if err != nil {
-		return "", err
-	}
-	rel, dst, err := createAttachmentFileAt(root, ext)
-	if err != nil {
-		return "", err
-	}
-	if _, err := dst.Write(raw); err != nil {
-		_ = dst.Close()
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	}
-	if err := dst.Close(); err != nil {
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
-		return "", err
-	}
-	return filepath.ToSlash(rel), nil
+	return writeAttachmentAt(workspaceRoot, ext, raw)
 }
 
 func SaveClipboardImage() (string, error) {
@@ -356,6 +317,13 @@ func ImageDataURL(path string) (string, error) {
 // ImageDataURLAt reads an image attachment relative to workspaceRoot without
 // changing the process working directory.
 func ImageDataURLAt(path, workspaceRoot string) (string, error) {
+	if dir := qaAttachmentDir(workspaceRoot); dir != "" {
+		raw, mime, err := readQAImage(dir, path)
+		if err != nil {
+			return "", err
+		}
+		return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw), nil
+	}
 	clean, err := cleanAttachmentPathAt(path, workspaceRoot)
 	if err != nil {
 		return "", err
@@ -412,6 +380,9 @@ func cleanAttachmentPathAt(path, workspaceRoot string) (string, error) {
 	rootDir, err := workspaceRootPath(workspaceRoot)
 	if err != nil {
 		return "", err
+	}
+	if dir := qaAttachmentDir(rootDir); dir != "" {
+		return qaAttachmentPath(dir, path)
 	}
 	clean := filepath.Clean(filepath.FromSlash(path))
 	root := filepath.Join(".orca", "attachments")
@@ -472,6 +443,13 @@ func ensureAttachmentRootAt(workspaceRoot string) error {
 	if err != nil {
 		return err
 	}
+	if dir := qaAttachmentDir(rootDir); dir != "" {
+		parent, err := openQAAttachmentDir(dir, true)
+		if err != nil {
+			return err
+		}
+		return parent.Close()
+	}
 	root := filepath.Join(rootDir, ".orca", "attachments")
 	if err := config.ValidateProfileDataPath(root); err != nil {
 		return err
@@ -514,15 +492,15 @@ func saveDarwinClipboardClass(class, workspaceRoot string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, f, err := createAttachmentFileAt(root, ".bin")
+	_, f, err := createAttachmentFileAt(root, ".bin")
 	if err != nil {
 		return "", err
 	}
+	abs := f.Name()
 	if err := f.Close(); err != nil {
-		_ = os.Remove(filepath.Join(root, filepath.FromSlash(rel)))
+		_ = os.Remove(abs)
 		return "", err
 	}
-	abs := filepath.Join(root, filepath.FromSlash(rel))
 	script := fmt.Sprintf(`
 set outPath to POSIX file %q
 try
@@ -559,6 +537,14 @@ func createAttachmentFileAt(workspaceRoot, ext string) (string, *os.File, error)
 	if err != nil {
 		return "", nil, err
 	}
+	if dir := qaAttachmentDir(root); dir != "" {
+		parent, err := openQAAttachmentDir(dir, true)
+		if err != nil {
+			return "", nil, err
+		}
+		defer parent.Close()
+		return createPinnedAttachment(parent, ext)
+	}
 	if err := ensureAttachmentRootAt(root); err != nil {
 		return "", nil, err
 	}
@@ -582,14 +568,25 @@ func writeAttachmentAt(workspaceRoot, ext string, raw []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if dir := qaAttachmentDir(root); dir != "" {
+		parent, err := openQAAttachmentDir(dir, true)
+		if err != nil {
+			return "", err
+		}
+		defer parent.Close()
+		return writePinnedAttachment(parent, ext, raw)
+	}
 	rel, f, err := createAttachmentFileAt(root, ext)
 	if err != nil {
 		return "", err
 	}
 	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if _, err := f.Write(raw); err != nil {
+	if n, err := f.Write(raw); err != nil || n != len(raw) {
 		_ = f.Close()
 		_ = os.Remove(abs)
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return "", err
 	}
 	if err := f.Close(); err != nil {
@@ -612,21 +609,7 @@ func workspaceRootPath(workspaceRoot string) (string, error) {
 }
 
 func createAttachmentFile(ext string) (string, *os.File, error) {
-	if err := ensureAttachmentRoot(); err != nil {
-		return "", nil, err
-	}
-	for range maxAttachmentCreateAttempts {
-		rel := attachmentPath(ext)
-		f, err := os.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if os.IsExist(err) {
-			continue
-		}
-		if err != nil {
-			return "", nil, err
-		}
-		return rel, f, nil
-	}
-	return "", nil, fmt.Errorf("create unique attachment path")
+	return createAttachmentFileAt(".", ext)
 }
 
 func attachmentPath(ext string) string {

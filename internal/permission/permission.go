@@ -8,6 +8,7 @@ package permission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -226,7 +227,11 @@ func (p Policy) DecideSubjectDetailed(toolName string, readOnly bool, subject st
 	if workspaceFileTool(toolName) && subject != "" {
 		return p.decideWorkspaceFile(toolName, readOnly, subject)
 	}
-	return p.decideRules(toolName, readOnly, subject)
+	decision, source := p.decideRules(toolName, readOnly, subject)
+	if legacyCommandTool(toolName) && subject != "" {
+		return p.restrictCommand(legacyCommand(toolName, subject), decision, source)
+	}
+	return decision, source
 }
 
 func (p Policy) decideRules(toolName string, readOnly bool, subject string) (Decision, DecisionSource) {
@@ -268,8 +273,8 @@ func matchAny(rules []Rule, toolName, subject string) bool {
 // given tool subject. It is used for session grants as well as persisted config
 // rules so both paths share identical matching semantics.
 func RuleMatchesString(rule, toolName, subject string) bool {
-	if delegationTool(toolName) {
-		return false // summaries cannot prove two delegated calls are identical
+	if delegationTool(toolName) || oneShotLegacyCommand(toolName, subject) {
+		return false
 	}
 	r, ok := ParseRule(rule)
 	if scopedTool(toolName) {
@@ -391,9 +396,22 @@ func matchGlob(pattern, name string) bool {
 // the Gate treats as "allow" to preserve autonomous behaviour.
 type Approver interface {
 	// Approve asks the user about a pending call. It returns whether to allow
-	// it and whether to remember that choice as a new rule. A non-nil err (e.g.
-	// the context was cancelled while waiting) aborts the turn.
+	// it and whether to remember that choice as a new rule. A refusal with
+	// nil error is a user decision. ErrApprovalUnavailable blocks only this
+	// call; other errors (e.g. cancellation) abort the turn.
 	Approve(ctx context.Context, toolName, subject string, args json.RawMessage) (allow, remember bool, err error)
+}
+
+// ErrApprovalUnavailable lets an Approver decline a stale or disabled request
+// without reporting a user refusal or aborting the entire turn.
+var ErrApprovalUnavailable = errors.New("approval unavailable")
+
+type userRefusalObserverKey struct{}
+
+// WithUserRefusalObserver attaches a synchronous notification to this check.
+// Only a live Approver's explicit negative answer counts as a user refusal.
+func WithUserRefusalObserver(ctx context.Context, observe func()) context.Context {
+	return context.WithValue(ctx, userRefusalObserverKey{}, observe)
 }
 
 // Gate is what the agent consults at execute time: a Policy plus an optional
@@ -418,14 +436,9 @@ func NewGate(p Policy, a Approver) *Gate { return &Gate{Policy: p, Approver: a} 
 // reason the agent feeds back to the model.
 func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage, readOnly bool) (bool, string, error) {
 	scoped := scopedTool(toolName)
-	if scoped && ctx.Err() != nil {
+	legacyCommandEntry := legacyCommandTool(toolName)
+	if (scoped || legacyCommandEntry) && ctx.Err() != nil {
 		return false, "approval aborted", ctx.Err()
-	}
-	if toolName == "bash" && !readOnly {
-		subject := Subject(args)
-		if isReadOnlyBashSubject(subject) {
-			readOnly = true
-		}
 	}
 	g.mu.Lock()
 	policy := g.Policy.Snapshot()
@@ -442,17 +455,24 @@ func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage,
 		if err != nil {
 			return false, err.Error(), nil
 		}
+		if legacyCommandEntry && !legacyCommand(toolName, subject).valid() {
+			return false, "invalid command scope", nil
+		}
+		if toolName == "bash" && !readOnly && isReadOnlyBashSubject(subject) {
+			readOnly = true
+		}
 		decision, source = policy.DecideSubjectDetailed(toolName, readOnly, subject)
 	}
-	if decision == Deny && (source == DecisionDenyRule || scoped) {
+	if decision == Deny && (source == DecisionDenyRule || scoped ||
+		(legacyCommandEntry && legacyCommand(toolName, subject).protected())) {
 		return false, "被权限策略拒绝：此工具或命令位于 deny 列表中。不要重试；请选择其他方案，或停止并解释。", nil
 	}
 	if g.Bypass && !RequiresExplicitApproval(toolName) {
 		return true, "", nil
 	}
 	if decision == Allow && source == DecisionFallback && g.AutoReviewer != nil {
-		autoAllow, err := g.AutoReviewer.Review(ctx, toolName, subject, args, readOnly)
-		if scoped && ctx.Err() != nil {
+		autoAllow, err := g.AutoReviewer.Review(ctx, toolName, subject, reviewArgs(toolName, args), readOnly)
+		if (scoped || legacyCommandEntry) && ctx.Err() != nil {
 			return false, "approval aborted", ctx.Err()
 		}
 		if err != nil {
@@ -474,7 +494,7 @@ func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage,
 			if source == DecisionAskRule && workspaceFileTool(toolName) && policy.fileRestrictionMatches(policy.Ask, toolName, subject, true) {
 				return false, "explicit file approval required", nil
 			}
-			if scoped && (toolName == "image_send" || source == DecisionAskRule || g.AutoReviewer != nil) {
+			if (scoped || legacyCommandEntry) && (toolName == "image_send" || source == DecisionAskRule || g.AutoReviewer != nil) {
 				return false, "explicit approval required", nil
 			}
 			return true, "", nil // non-interactive: preserve autonomy
@@ -484,16 +504,22 @@ func (g *Gate) Check(ctx context.Context, toolName string, args json.RawMessage,
 			args = json.RawMessage(subject)
 		}
 		allow, remember, err := g.Approver.Approve(ctx, toolName, subject, args)
+		if ctx.Err() != nil {
+			return false, "approval aborted", ctx.Err()
+		}
+		if errors.Is(err, ErrApprovalUnavailable) {
+			return false, ErrApprovalUnavailable.Error(), nil
+		}
 		if err != nil {
 			return false, "approval aborted", err
 		}
-		if scoped && ctx.Err() != nil {
-			return false, "approval aborted", ctx.Err()
-		}
 		if !allow {
+			if observe, _ := ctx.Value(userRefusalObserverKey{}).(func()); observe != nil {
+				observe()
+			}
 			return false, "用户拒绝了这次工具调用。不要重试；请询问用户希望如何继续，或选择其他方案。", nil
 		}
-		if remember && !delegated && g.OnRemember != nil {
+		if remember && !delegated && g.OnRemember != nil && !oneShotLegacyCommand(toolName, subject) {
 			grant := toolName // preserve legacy tool-wide always-allow
 			if scoped {
 				grant = scopedGrant(toolName, subject)
@@ -535,7 +561,7 @@ func rememberRule(toolName, subject string) string {
 // mutation tools historically use Edit. Scoped tools are exact; an empty
 // result means one-shot approval, never a bare tool grant.
 func RememberRuleForScope(toolName, subject string) string {
-	if delegationTool(toolName) {
+	if delegationTool(toolName) || oneShotLegacyCommand(toolName, subject) {
 		return ""
 	}
 	if scopedTool(toolName) {
@@ -554,9 +580,8 @@ func RememberRuleForScope(toolName, subject string) string {
 	return toolName
 }
 
-// SessionGrantKey returns the in-memory rule for "allow this session". Bash
-// prefers a command prefix when one is available, falling back to the exact
-// command when unsafe. File mutation tools share a single Edit grant.
+// SessionGrantKey returns the in-memory rule for "allow this session", or
+// an empty key for operations that require one-shot approval.
 func SessionGrantKey(toolName, subject string) string {
 	return SessionGrantRuleForScope(toolName, subject)
 }
@@ -566,23 +591,7 @@ func SessionGrantKey(toolName, subject string) string {
 // share a single Edit grant. Scoped tools use exact rules or return "" for
 // stateful calls that must never be cached.
 func SessionGrantRuleForScope(toolName, subject string) string {
-	if delegationTool(toolName) {
-		return ""
-	}
-	if scopedTool(toolName) {
-		return scopedGrant(toolName, subject)
-	}
-	subject = strings.TrimSpace(subject)
-	if toolName == "bash" && subject != "" {
-		if pattern := BashCommandPrefix(subject); pattern != "" {
-			return "Bash(" + pattern + ")"
-		}
-		return "Bash(" + subject + ")"
-	}
-	if IsFileMutationTool(toolName) {
-		return "Edit"
-	}
-	return toolName
+	return RememberRuleForScope(toolName, subject)
 }
 
 // BashCommandPrefix returns a conservative prefix rule for "similar command"
@@ -591,10 +600,7 @@ func SessionGrantRuleForScope(toolName, subject string) string {
 // broader "go *".
 func BashCommandPrefix(subject string) string {
 	cmd := strings.TrimSpace(subject)
-	if cmd == "" || containsShellSyntax(cmd) {
-		return ""
-	}
-	if BashDangerWarning(cmd) != "" {
+	if cmd == "" || oneShotLegacyCommand("bash", cmd) {
 		return ""
 	}
 	fields := strings.Fields(cmd)

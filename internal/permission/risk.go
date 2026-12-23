@@ -57,6 +57,24 @@ var (
 	riskAPIKeyToken      = regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]{8,}`)
 )
 
+// Command descriptions are model-authored display labels, not evidence for
+// an automatic reviewer. Keep the original args for the interactive preview.
+func reviewArgs(tool string, args json.RawMessage) json.RawMessage {
+	if tool != "exec_command" && !legacyCommandTool(tool) {
+		return args
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(args, &fields) != nil {
+		return args
+	}
+	for key := range fields {
+		if strings.EqualFold(key, "description") {
+			delete(fields, key)
+		}
+	}
+	return json.RawMessage(scopeJSON(fields))
+}
+
 // RedactedRiskInput converts raw tool arguments into the only payload the risk
 // model may see. Sensitive fields are replaced by markers and large/binary image
 // content is omitted before the request is built.
@@ -90,6 +108,7 @@ func RedactedRiskInput(toolName, subject string, args json.RawMessage, readOnly 
 	if len(args) == 0 {
 		return out
 	}
+	args = reviewArgs(toolName, args)
 	var raw any
 	if err := json.Unmarshal(args, &raw); err != nil {
 		raw = map[string]any{"raw": redactRiskString(string(args))}

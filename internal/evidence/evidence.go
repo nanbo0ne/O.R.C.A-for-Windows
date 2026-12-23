@@ -51,9 +51,10 @@ type Receipt struct {
 
 // Ledger stores the receipts available to complete_step for the current turn.
 type Ledger struct {
-	mu       sync.Mutex
-	receipts []Receipt
-	pending  map[string]commandLaunch
+	mu              sync.Mutex
+	receipts        []Receipt
+	pending         map[string]commandLaunch
+	uncertainWrites map[writeDigest]int
 }
 
 func NewLedger() *Ledger { return &Ledger{} }
@@ -67,6 +68,7 @@ func (l *Ledger) Reset() {
 	defer l.mu.Unlock()
 	l.receipts = nil
 	l.pending = nil
+	l.uncertainWrites = nil
 }
 
 // Record appends a receipt. Failed receipts are retained for auditability but
@@ -95,12 +97,39 @@ func (l *Ledger) Record(r Receipt) {
 	l.receipts = append(l.receipts, r)
 }
 
+// HasSuccessfulSession verifies an opaque exec_command handle against this
+// turn's host receipts. A caller providing both forms must match the same
+// process, never two individually valid but unrelated records.
+func (l *Ledger) HasSuccessfulSession(id, command string) bool {
+	if l == nil || id == "" || strings.TrimSpace(id) != id {
+		return false
+	}
+	command = strings.TrimSpace(command)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, pending := l.pending[id]; pending {
+		return false
+	}
+	matched := false
+	for i := range l.receipts {
+		r := &l.receipts[i]
+		if r.session == nil || r.session.id != id {
+			continue
+		}
+		if matched || !r.verifiedCommandAfter(-1) || (command != "" && r.Command != command) {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
 func (l *Ledger) HasSuccessfulCommand(command string) bool {
 	return l.HasSuccessfulCommandAfter(command, -1)
 }
 
 func (r Receipt) verifiedCommandAfter(after int) bool {
-	return r.Success && (r.ToolName == "bash" || (r.session != nil && r.session.start > after))
+	return r.Success && (r.ToolName == "bash" || (r.session != nil && !r.session.outsideProject && r.session.start > after))
 }
 
 func (l *Ledger) HasSuccessfulCommandAfter(command string, after int) bool {

@@ -13,6 +13,9 @@ import (
 // WhaleStackSignOut forgets this device only. It never revokes the shared key
 // remotely, cancels a running task, or deletes conversation files.
 func (a *App) WhaleStackSignOut(requestID string) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	var detached []*control.Controller
 	// SessionEnd hooks may themselves request work admission. Release all state
 	// locks before closing already-detached idle controllers.

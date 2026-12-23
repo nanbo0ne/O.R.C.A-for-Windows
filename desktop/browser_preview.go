@@ -84,6 +84,9 @@ func isolateBrowserPreview() error {
 }
 
 func desktopTitle(goos string) string {
+	if qaEnabled() {
+		return "O.R.C.A. Portable QA"
+	}
 	if betaEnabled() {
 		return betaName
 	}
@@ -94,6 +97,9 @@ func desktopTitle(goos string) string {
 }
 
 func browserPreviewWebviewDataPath() string {
+	if qaEnabled() {
+		return filepath.Join(qaProfileRoot, "Local", "WebView2")
+	}
 	if betaEnabled() {
 		root, err := betaDataRoot()
 		if err != nil {
@@ -108,6 +114,9 @@ func browserPreviewWebviewDataPath() string {
 }
 
 func browserWindowClass() string {
+	if qaEnabled() {
+		return "OrcaPortableQAWindow"
+	}
 	if betaEnabled() {
 		return betaWindowClass
 	}

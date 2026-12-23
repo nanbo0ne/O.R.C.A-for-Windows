@@ -160,6 +160,8 @@ export const zh: Record<DictKey, string> = {
 
   // 标签页栏
   "tabBar.closeTab": "关闭标签页",
+  "tabBar.closeLast": "不能关闭最后一个会话。请先打开另一个会话。",
+  "tabBar.closeFailed": "未能关闭此会话，请稍后重试。",
   "tabBar.closeOtherTabs": "关闭其他标签页",
   "tabBar.closeTabsToRight": "关闭右侧标签页",
   "tabBar.newSession": "新建会话",
@@ -1058,6 +1060,9 @@ export const zh: Record<DictKey, string> = {
   "activity.workflowResult": "已收到批量处理结果",
   "activity.tools": "正在查找可用工具",
   "activity.toolsResult": "已获取工具清单",
+  "tool.commandPurpose": "用途：{purpose}",
+  "tool.commandArchived": "已留存 {n} 字节",
+  "tool.commandLost": "警告：输出累计丢失 {n} 字节",
   "tool.commandRunning": "运行中",
   "tool.commandExit": "退出码 {n}",
   "tool.moreOutput": "还有输出",
@@ -1548,6 +1553,9 @@ export const zh: Record<DictKey, string> = {
   "settings.providerKey": "密钥",
   "settings.providerKeyOptional": "密钥",
   "settings.providerKeyPlaceholder": "输入 API Key（全局保存）",
+  "settings.qaProviderKey": "输入 API Key，保存后仅用于 QA",
+  "settings.qaProviderKeepKey": "留空保留原密钥，更换地址时请重新输入",
+  "settings.qaProviderEnvHint": "留空自动分配独立密钥名。手动填入相同名称会共享密钥，更新时影响所有引用它的供应商。",
   "settings.testFetchModels": "测试并获取模型",
   "settings.testFetchModelsHint": "会使用上方 API 地址与密钥确认连接，并用返回结果填充模型列表。",
   "settings.manualModels": "模型列表",

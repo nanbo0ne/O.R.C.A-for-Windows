@@ -186,18 +186,21 @@ const builtinInitBody = `这是一个内联 Skill，你在父级循环中运行�
 - 不要编造代码没有体现的约定。
 - 写完后用一两行总结捕获了什么，并提醒用户审阅和编辑。`
 
-// extraReadTools holds additional tool names (e.g. codegraph tools) injected at
-// boot time so subagent skills can use them without hardcoding MCP-prefixed names.
-var extraReadTools []string
+// Each controller owns the names advertised by its own plugin registry.
+// Readers get an immutable snapshot even during a concurrent refresh.
+func (s *Store) SetExtraReadTools(names []string) {
+	s.extraMu.Lock()
+	defer s.extraMu.Unlock()
+	s.extraReadTools = append([]string(nil), names...)
+}
 
-// SetExtraReadTools registers additional read-only tool names that subagent
-// skills (explore, research, review, security-review) are allowed to use. Call
-// from boot after plugin tools are registered.
-func SetExtraReadTools(names []string) { extraReadTools = names }
+func (s *Store) builtins() []Skill {
+	s.extraMu.RLock()
+	defer s.extraMu.RUnlock()
+	return builtinSkills(s.extraReadTools...)
+}
 
-// builtinSkills returns the shipped skills. A fresh slice each call so callers
-// can't mutate the shared set.
-func builtinSkills() []Skill {
+func builtinSkills(extraReadTools ...string) []Skill {
 	readCodeTools := append([]string{"read_file", "ls", "glob", "grep"}, extraReadTools...)
 	reviewTools := append(append([]string(nil), readCodeTools...), "bash")
 	return []Skill{

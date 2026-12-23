@@ -15,6 +15,7 @@ import (
 type WorkflowTool struct {
 	reg        *tool.Registry
 	sessionDir string
+	stepEnum   string
 	root       string
 }
 
@@ -23,7 +24,16 @@ var _ tool.Tool = (*WorkflowTool)(nil)
 // NewWorkflowTool takes host-owned paths, never paths from the model. Register
 // it on reg before exposing that registry to the agent.
 func NewWorkflowTool(reg *tool.Registry, sessionDir, workspaceRoot string) *WorkflowTool {
-	return &WorkflowTool{reg: reg, sessionDir: sessionDir, root: workspaceRoot}
+	// Snapshot the registry before registration: schema generation also runs
+	// under the registry read lock. Execution re-checks each concrete tool.
+	names := make([]string, 0, len(workflowOperations))
+	for _, op := range workflowOperations {
+		if _, ok := op.lookup(reg); ok {
+			names = append(names, op.Tool)
+		}
+	}
+	encoded, _ := json.Marshal(names)
+	return &WorkflowTool{reg: reg, sessionDir: sessionDir, root: workspaceRoot, stepEnum: string(encoded)}
 }
 
 type workflowContextKey struct{}
@@ -45,11 +55,11 @@ func (*WorkflowTool) Name() string { return "workflow" }
 func (*WorkflowTool) ReadOnly() bool { return false }
 
 func (*WorkflowTool) Description() string {
-	return `Run ordered local steps per item. For N similar files use ONE call with N items and ONE shared step, not N steps (only the last step returns by default). Filter lines locally with step.select.contains, not read_file args. Example: {"items":[{"id":"a","src":"a.log"},{"id":"b","src":"b.log"}],"steps":[{"id":"hits","tool":"read_file","args":{"path":{"$ref":"item.src"}},"select":{"contains":"ERROR"}}],"parallel":2}
-Use {"$ref":"item.src"} or {"$ref":"earlierReadID"} as whole values. Only reads retry or run in parallel. Writes require a new id and a read_file delivery check. After a budget pause use resume:true with identical session, id, items and steps. Completed writes are checked, never replayed. Review changed inputs or uncertain outputs manually. Read-only resumes recompute all items. Use read_tool_result for reports[].read_tool_result; retry omitted reads in smaller batches. No shell, task, network, interactive or nested tools.`
+	return `Batch workspace files in ONE call. Use N items and shared steps. Example: {"items":[{"id":"a","src":"a.log"},{"id":"b","src":"b.log"}],"steps":[{"id":"hits","tool":"read_file","args":{"path":{"$ref":"item.src"}},"select":{"contains":"ERROR"}}],"parallel":2}
+Use {"$ref":"item.src"} or {"$ref":"earlierReadID"} as whole values. Only reads run in parallel or retry. Writes need a new id and read_file delivery checks. After a pause use resume:true with the same id, items and steps. Read-only resumes recompute. Review uncertain writes; never replay them. Follow read_tool_result references; split omitted reads into smaller batches.`
 }
 
-func (*WorkflowTool) Schema() json.RawMessage {
+func (w *WorkflowTool) Schema() json.RawMessage {
 	return json.RawMessage(`{
  "type":"object","additionalProperties":false,"required":["steps"],
  "properties":{
@@ -58,8 +68,8 @@ func (*WorkflowTool) Schema() json.RawMessage {
   "items":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}}},"description":"Each item has a unique id and named input values. Omit for a single item."},
   "steps":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["id","tool","args"],"properties":{
     "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
-    "tool":{"type":"string","enum":["read_file","ls","glob","grep","write_file","edit_file","multi_edit"]},
-    "args":{"type":"object","description":"Normal tool arguments, workspace paths only. read_file accepts offset, line_byte_offset and limit; grep accepts offset; glob and ls accept the after cursor from their previous page. Whole-value references only, no interpolation."},
+    "tool":{"type":"string","enum":` + w.stepEnum + `},
+    "args":{"type":"object","description":"Workspace paths only. Use the named tool's normal arguments. Filter results with step.select, not args. References must replace whole values."},
     "select":{"type":"object","additionalProperties":false,"properties":{"contains":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000},"as":{"type":"string","enum":["text","first","count"]}},"description":"Filter complete result lines by literal substring, then limit, then project. Final selections require a complete source up to 4 MiB. On review, read_tool_result retrieves the available source, not a complete count. Default: original tool text."}
   }}},
   "parallel":{"type":"integer","minimum":1,"maximum":4,"description":"Concurrent items for read-only workflows; defaults to 1."},

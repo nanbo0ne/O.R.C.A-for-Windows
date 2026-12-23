@@ -1,5 +1,10 @@
 # Changelog
 
+## Desktop 3.0.25 / 桌面版 3.0.25
+
+- [工作方式重构 / Rebuilt agent workflow](docs/releases/desktop-v3.0.25.md): task context, tool selection, command sessions, retained output and verified progress.
+- [Build / 构建](docs/build/desktop-v3.0.25.md) · [Verification / 验收](docs/audits/desktop-v3.0.25-verification.md)
+
 ## Desktop 3.0.24 / 桌面版 3.0.24
 
 - [Release notes / 发布说明](docs/releases/desktop-v3.0.24.md): live vision capabilities, direct image input, context sources and tool selection.

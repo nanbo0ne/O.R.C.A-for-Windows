@@ -20,6 +20,7 @@ const (
 	commandOwnerLimit  = 32 << 20
 	commandPageSize    = 16 << 10
 	commandPageCount   = commandOutputLimit / commandPageSize
+	commandHighWater   = commandOutputLimit * 3 / 4
 
 	commandProbeBytes = 4 << 10
 	commandProbeWait  = 100 * time.Millisecond
@@ -119,6 +120,11 @@ func (s *commandSession) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	s.output.appendText(p)
 	s.notifyLocked()
+	// A verbose command should not wake exit waiters on every pipe read.
+	if s.pressure != nil && s.output.Len() >= commandHighWater {
+		close(s.pressure)
+		s.pressure = nil
+	}
 	s.mu.Unlock()
 	return len(p), nil
 }
@@ -228,6 +234,10 @@ func (s *commandSession) snapshot(consume bool) commandResult {
 func (s *commandSession) readPage(read bool, at *int64) (commandResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.readPageLocked(read, at)
+}
+
+func (s *commandSession) readPageLocked(read bool, at *int64) (commandResult, error) {
 	b := &s.output
 	offset := b.cursor
 	if at != nil {
@@ -265,23 +275,55 @@ func (s *commandSession) readPage(read bool, at *int64) (commandResult, error) {
 			r.UnreadOffset = &unread
 		}
 	}
-	r.HasMore = b.Len() > 0
+	r.Terminal = r.Status != "running"
+	r.UnreadBytes = b.Len()
+	r.HasMore = r.UnreadBytes > 0
+	if read {
+		s.reportedRunning = !r.Terminal
+		s.terminalRead = r.Terminal
+	}
+	switch {
+	case !r.Terminal && r.UnreadBytes < commandHighWater-commandPageSize:
+		r.NextAction = "job_output with wait:true on this session_id; do not restart"
+		if !r.StdinClosed {
+			r.NextAction += "; use write_stdin if input is needed"
+		}
+	case r.HasMore:
+		r.NextAction = "drain job_output on this session_id without offset"
+	default:
+		r.NextAction = "terminal; no more output"
+		if read && r.Status == "completed" && r.Output != "" && r.Offset == 0 && r.UnreadOffset == nil && r.TotalDropped == 0 && r.OutputError == "" {
+			r.NextAction += ". Only the output field is command text. For output-only requests return its value without fences or status metadata."
+		}
+	}
 	return r, nil
 }
 
 func (s *commandSession) collect(ctx context.Context, yield time.Duration, initial bool, at *int64) (string, error) {
+	threshold := 1
+	if initial {
+		threshold = commandPageSize
+	}
+	return s.collectUntil(ctx, yield, threshold, at)
+}
+
+func (s *commandSession) collectUntil(ctx context.Context, yield time.Duration, threshold int, at *int64) (string, error) {
 	if yield > 0 {
 		timer := time.NewTimer(yield)
 		defer timer.Stop()
 	wait:
 		for {
 			s.mu.Lock()
-			ready := at != nil && *at != s.output.cursor || s.output.Len() >= commandPageSize ||
-				(!initial && (s.output.Len() > 0 || s.result.InputError != ""))
-			if !ready && s.change == nil {
-				s.change = make(chan struct{})
+			ready := s.result.Status != "running" || at != nil && *at != s.output.cursor ||
+				s.output.Len() >= threshold || (threshold == 1 && s.result.InputError != "")
+			signal := &s.change
+			if threshold == commandHighWater {
+				signal = &s.pressure
 			}
-			changed := s.change
+			if !ready && *signal == nil {
+				*signal = make(chan struct{})
+			}
+			changed := *signal
 			s.mu.Unlock()
 			if ready {
 				break
@@ -300,7 +342,7 @@ func (s *commandSession) collect(ctx context.Context, yield time.Duration, initi
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	r, err := s.readPage(true, at)
+	r, err := s.collectPage(ctx, at)
 	if err != nil {
 		return "", err
 	}

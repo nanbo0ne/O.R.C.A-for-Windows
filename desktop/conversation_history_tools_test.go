@@ -31,11 +31,19 @@ func TestConversationHistoryToolContracts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, probe := libraryFixture(t)
 			root, dir := t.TempDir(), t.TempDir()
+			topic := "synthetic-topic"
+			if tc.mode == promptModeOrca {
+				main, err := a.ensureAutomationMainTopic()
+				if err != nil {
+					t.Fatal(err)
+				}
+				topic, root = main.ID, automationWorkspaceRoot()
+			}
 			synthetic := fmt.Sprintf("[tools]\nenabled = %s\n[tool_library]\nconversation_search_enabled = %t\nrepl_runtime_enabled = false\ndocument_tools_enabled = true\n", tc.allowlist, !tc.disabled)
 			if err := os.WriteFile(filepath.Join(root, "deepseek-orca.toml"), []byte(synthetic), 0600); err != nil {
 				t.Fatal(err)
 			}
-			tab := &WorkspaceTab{ID: "synthetic", TopicID: "synthetic-topic", WorkspaceRoot: root, Scope: "project", Ready: true, promptMode: tc.mode, model: "fake/synthetic"}
+			tab := &WorkspaceTab{ID: "synthetic", TopicID: topic, WorkspaceRoot: root, Scope: "project", Ready: true, promptMode: tc.mode, model: "fake/synthetic"}
 			if tc.mode == promptModeOrca {
 				tab.Scope = scopeAutomation
 			}

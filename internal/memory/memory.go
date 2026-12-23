@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,14 +17,15 @@ import (
 // UserDir are retained so the controller can resolve quick-add targets without
 // re-deriving discovery context.
 type Set struct {
-	Docs           []Source // DEEPSEEK_ORCA.md / AGENTS.md, ascending precedence
-	Store          Store    // active writable auto-memory store (may be a zero/disabled Store)
-	SharedStore    Store    // ordinary coding-agent memory store
-	AssistantStore Store    // assistant-mode memory store
-	Index          string   // MEMORY.md contents visible to this session at load time
-	CWD            string   // project working dir used for discovery
-	UserDir        string   // user config root (may be "")
-	Profile        string   // assistant, shared-agent, or all
+	Docs             []Source // DEEPSEEK_ORCA.md / AGENTS.md, ascending precedence
+	Store            Store    // active writable auto-memory store (may be a zero/disabled Store)
+	SharedStore      Store    // ordinary coding-agent memory store
+	AssistantStore   Store    // assistant-mode memory store
+	Index            string   // MEMORY.md contents visible to this session at load time
+	CWD              string   // project working dir used for discovery
+	UserDir          string   // user config root (may be "")
+	Profile          string   // assistant, shared-agent, or all
+	discoveryWarning string
 }
 
 // Options configures discovery. CWD defaults to "." and UserDir is the user
@@ -81,25 +83,60 @@ func Load(opts Options) *Set {
 		assistantStore = Store{Dir: filepath.Clean(opts.AssistantStoreDir)}
 	}
 	store := sharedStore
-	docs := discoverDocs(cwd, opts.UserDir)
-	index := sharedStore.Index()
+	var docs []Source
+	var index, warning string
 	if profile == ProfileAssistant {
 		store = assistantStore
-		docs = nil
-		index = assistantStore.Index()
-	} else if profile == ProfileAll {
-		index = combineIndexes(sharedStore.Index(), assistantStore.Index())
+		index = promptIndex(assistantStore)
+	} else {
+		docs, warning = discoverDocs(cwd, opts.UserDir)
+		index = promptIndex(sharedStore)
+		if profile == ProfileAll {
+			index = combineIndexes(index, promptIndex(assistantStore))
+		}
 	}
 	return &Set{
-		Docs:           docs,
-		Store:          store,
-		SharedStore:    sharedStore,
-		AssistantStore: assistantStore,
-		Index:          index,
-		CWD:            cwd,
-		UserDir:        opts.UserDir,
-		Profile:        profile,
+		Docs:             docs,
+		discoveryWarning: warning,
+		Store:            store,
+		SharedStore:      sharedStore,
+		AssistantStore:   assistantStore,
+		Index:            index,
+		CWD:              cwd,
+		UserDir:          opts.UserDir,
+		Profile:          profile,
 	}
+}
+
+// Cap only the automatic prompt view. Store.Index and the editor retain the
+// complete source. Never present a partial link as a usable memory reference.
+func promptIndex(store Store) string {
+	if store.Dir == "" {
+		return ""
+	}
+	path := filepath.Join(store.Dir, indexFile)
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return ""
+	}
+	if config.ValidateProfileDataPath(path) != nil {
+		return "[memory index blocked by profile policy]"
+	}
+	const limit = 12 << 10
+	f, _, err := openDocument(store.Dir, path)
+	if err != nil {
+		return "[memory index omitted: " + err.Error() + "]"
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return "[memory index omitted: unreadable]"
+	}
+	if len(data) > limit {
+		head := string(data[:limit])
+		end := strings.LastIndexByte(head, '\n') + 1
+		return strings.TrimSpace(head[:end] + "[memory index truncated: size budget reached]")
+	}
+	return strings.TrimSpace(string(data))
 }
 
 func combineIndexes(shared, assistant string) string {
@@ -157,7 +194,7 @@ func (s *Set) DocPath(scope Scope) string {
 // the base prompt byte-for-byte untouched (and the cache prefix maximal) when
 // there is no memory at all.
 func (s *Set) Empty() bool {
-	return s == nil || (len(s.Docs) == 0 && strings.TrimSpace(s.Index) == "")
+	return s == nil || (len(s.Docs) == 0 && strings.TrimSpace(s.Index) == "" && s.discoveryWarning == "")
 }
 
 // docScopes are the scopes the panel can target for a quick-add or a new doc.
@@ -217,7 +254,10 @@ func (s *Set) Block() string {
 	}
 
 	for _, d := range s.Docs {
-		fmt.Fprintf(&b, "\n## %s (%s)\n\n%s\n", d.Path, d.Scope, strings.TrimSpace(d.Body))
+		fmt.Fprintf(&b, "\n## %s (%s)\n\n%s\n", filepath.Base(d.Path), d.Scope, strings.TrimSpace(d.Body))
+	}
+	if s.discoveryWarning != "" {
+		fmt.Fprintf(&b, "\n%s\n", s.discoveryWarning)
 	}
 
 	if idx := strings.TrimSpace(s.Index); idx != "" {
@@ -226,7 +266,7 @@ func (s *Set) Block() string {
 			"Read the linked file with read_file when one looks relevant, and before acting on one that names a file, function, or flag, verify it still exists. " +
 			"Save new durable facts with the `remember` tool; delete ones that turn out wrong with `forget`.\n\n")
 		b.WriteString(idx)
-		fmt.Fprintf(&b, "\n\n(stored under %s)\n", s.Store.Dir)
+		b.WriteByte('\n')
 	}
 	return b.String()
 }
@@ -239,7 +279,7 @@ func (s *Set) AssistantRecallBlock(bodyCharBudget int) string {
 	if s == nil || s.Profile != ProfileAssistant {
 		return ""
 	}
-	index := strings.TrimSpace(s.AssistantStore.Index())
+	index := promptIndex(s.AssistantStore)
 	memories := s.AssistantStore.List()
 	if index == "" && len(memories) == 0 {
 		return ""
@@ -251,7 +291,7 @@ func (s *Set) AssistantRecallBlock(bodyCharBudget int) string {
 	b.WriteString("# Assistant Memories\n\n")
 	b.WriteString("Persistent assistant-mode memory from prior Orca conversations. Use only the parts relevant to the user's current request. Do not mention the memory system unless the user asks why you know something.\n")
 	if index != "" {
-		b.WriteString("\n## Complete index\n\n")
+		b.WriteString("\n## Memory index\n\n")
 		b.WriteString(index)
 		b.WriteString("\n")
 	}
@@ -307,7 +347,7 @@ func (s *Set) AssistantRecallBlock(bodyCharBudget int) string {
 		used += len(text)
 	}
 	if omitted > 0 {
-		fmt.Fprintf(&b, "_%d memory detail(s) omitted because the recall block hit its size budget; use the complete index above as compact background._\n", omitted)
+		fmt.Fprintf(&b, "_%d memory detail(s) omitted because the recall block hit its size budget._\n", omitted)
 	}
 	return strings.TrimSpace(b.String())
 }

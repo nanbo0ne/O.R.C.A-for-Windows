@@ -106,6 +106,9 @@ const (
 	// ApprovalResolved closes exactly one ApprovalRequest (Approval.ID only).
 	// It means the wait ended, not that the operation was allowed.
 	ApprovalResolved
+	// PlanExecutionStarted is an internal lifecycle boundary, not a new turn.
+	// The approved proposal remains visible but is no longer the final answer.
+	PlanExecutionStarted
 )
 
 type TurnState string
@@ -214,10 +217,9 @@ type Tool struct {
 	Profile *Profile // ToolDispatch: subagent model/effort (set for task/skill calls)
 }
 
-// FileDiff is a previewed change carried on a writer tool's full ToolDispatch
-// and on its ApprovalRequest, so a frontend can render +/- lines before the
-// call runs. Diff is the unified diff (empty for read-only tools, binary files,
-// or no-op changes); Added/Removed are its line tallies.
+// FileDiff carries a writer's unified diff and line counts on a successful
+// ToolResult only. Dispatch never publishes file contents from a preview;
+// approval previews stay private to the approval flow.
 type FileDiff struct {
 	Diff    string
 	Added   int

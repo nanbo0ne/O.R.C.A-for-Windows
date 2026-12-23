@@ -114,6 +114,26 @@ func TestPruneOnlyCarriesRecordedRefsThroughReplay(t *testing.T) {
 	}
 }
 
+func TestPrunePagePreservesOriginalCursor(t *testing.T) {
+	const ref = "tr_0123456789abcdef0123456789abcdef"
+	args := fmt.Sprintf(`{"ref":%q,"offset":8192,"limit":2048,"search":"private-query"}`, ref)
+	s := pruneFixture(strings.Repeat("private-body", 300))
+	s.Messages[2].ToolCalls[0].Name = "read_tool_result"
+	s.Messages[2].ToolCalls[0].Arguments = args
+	s.Messages[3].Name = "read_tool_result"
+	s.Messages[3].ToolResultRefs = []string{ref}
+	a := New(nil, tool.NewRegistry(), s, Options{ContextWindow: 1000}, nil)
+	if st, err := a.PruneStaleToolResults(); err != nil || st.Results != 1 {
+		t.Fatalf("prune: %+v %v", st, err)
+	}
+	msgs := s.Snapshot()
+	hint := msgs[3].Content
+	if msgs[2].ToolCalls[0].Arguments != args || !strings.Contains(hint, ref) || strings.Contains(hint, "offset=0") ||
+		!strings.Contains(hint, "original") || !strings.Contains(hint, "next_search_offset") || strings.Contains(hint, "private-") {
+		t.Fatalf("unsafe page recovery: %q", hint)
+	}
+}
+
 func TestPruneBoundsMalformedHistory(t *testing.T) {
 	s := pruneFixture(strings.Repeat("x", 5000))
 	m := &s.Messages[3]

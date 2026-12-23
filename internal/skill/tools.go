@@ -88,9 +88,9 @@ func (t *runSkillTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if name == "" {
 		return "", fmt.Errorf("run_skill requires a 'name' argument (got %q, which is just a marker/tag)", p.Name)
 	}
-	sk, ok := t.store.Read(name)
-	if !ok {
-		return "", fmt.Errorf("unknown skill %q — available: %s", name, availableNames(t.store))
+	sk, err := t.store.read(name)
+	if err != nil {
+		return "", err
 	}
 	rawArgs := strings.TrimSpace(p.Arguments)
 	opts := SubagentRunOptions{ContinueFrom: strings.TrimSpace(p.Continue), ForkFrom: strings.TrimSpace(p.Fork)}
@@ -121,7 +121,7 @@ func (t *runSkillTool) ResolveProfile(args json.RawMessage) *event.Profile {
 	if name == "" {
 		return nil
 	}
-	sk, ok := t.store.Read(name)
+	sk, ok := t.store.metadata(name)
 	if !ok || sk.RunAs != RunSubagent {
 		return nil
 	}
@@ -183,9 +183,9 @@ func (t *readSkillTool) Execute(_ context.Context, args json.RawMessage) (string
 	if name == "" {
 		return "", fmt.Errorf("read_skill requires a 'name' argument (got %q, which is just a marker/tag)", p.Name)
 	}
-	sk, ok := t.store.Read(name)
-	if !ok {
-		return "", fmt.Errorf("unknown skill %q — available: %s", name, availableNames(t.store))
+	sk, err := t.store.read(name)
+	if err != nil {
+		return "", err
 	}
 	if sk.RunAs == RunSubagent {
 		return "", fmt.Errorf("read_skill: skill %q is a subagent and must be executed, not read — use run_skill (or the dedicated %s tool)", name, name)
@@ -227,9 +227,9 @@ func (t *subagentSkillTool) Execute(ctx context.Context, args json.RawMessage) (
 	if task == "" {
 		return "", fmt.Errorf("%s requires a non-empty 'task' argument — describe the concrete question", t.toolName)
 	}
-	sk, ok := t.store.Read(t.skillName)
-	if !ok {
-		return "", fmt.Errorf("%s: built-in skill %q is not registered", t.toolName, t.skillName)
+	sk, err := t.store.read(t.skillName)
+	if err != nil {
+		return "", err
 	}
 	// A user file overriding the built-in name with runAs:inline would lose
 	// isolation if dispatched here — bounce to run_skill where inline is defined.
@@ -243,7 +243,7 @@ func (t *subagentSkillTool) Execute(ctx context.Context, args json.RawMessage) (
 }
 
 func (t *subagentSkillTool) ResolveProfile(json.RawMessage) *event.Profile {
-	sk, ok := t.store.Read(t.skillName)
+	sk, ok := t.store.metadata(t.skillName)
 	if !ok || sk.RunAs != RunSubagent {
 		return nil
 	}
@@ -273,7 +273,7 @@ func BuiltinSubagentTools(store *Store, runner SubagentRunner, profileResolver .
 func BuiltinSubagentToolsFromCatalog(store *Store, catalog []Skill, runner SubagentRunner, profileResolver ...ProfileResolver) []tool.Tool {
 	present := make(map[string]bool, len(catalog))
 	for _, sk := range catalog {
-		if IsValidName(sk.Name) && !store.disabledName(sk.Name) {
+		if sk.RunAs == RunSubagent && IsValidName(sk.Name) && !store.disabledName(sk.Name) {
 			present[sk.Name] = true
 		}
 	}
@@ -454,12 +454,22 @@ func renderSkillFile(name, desc, body string, runAs RunAs, model, effort string,
 // skill via "/<name>" (sent as a turn); the run_skill tool wraps the same text
 // in a skill-pin sentinel (see renderInline).
 func Render(sk Skill, args string) string {
+	if sk.catalog != nil {
+		current, err := sk.catalog.read(sk.Name)
+		if err != nil {
+			return "Skill not loaded: " + err.Error()
+		}
+		if current.Path != sk.Path || current.RunAs != sk.RunAs {
+			return "Skill not loaded: registration changed. Refresh skills first."
+		}
+		sk = current
+	}
 	var b strings.Builder
 	b.WriteString("# Skill: " + sk.Name)
 	if sk.Description != "" {
 		b.WriteString("\n> " + sk.Description)
 	}
-	b.WriteString("\n(scope: " + string(sk.Scope) + " · " + sk.Path + ")\n\n")
+	b.WriteString("\n(scope: " + string(sk.Scope) + ")\n\n")
 	b.WriteString(sk.Body)
 	if args != "" {
 		b.WriteString("\n\nArguments: " + args)

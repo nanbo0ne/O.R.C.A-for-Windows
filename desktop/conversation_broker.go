@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -78,6 +79,12 @@ type DispatchTask struct {
 	target            *brokerTarget
 	targetCtrl        *control.Controller
 	targetSessionPath string
+	turnID            string
+	commit            dispatchCommit
+}
+
+type dispatchCommit struct {
+	text, itemID, messageID, sessionID string
 }
 
 // Caller holds App.mu. A replacement controller must still serve the
@@ -273,15 +280,20 @@ func (b *ConversationBroker) Read(sourceTopicID, targetID string, limit int) (st
 		limit = 12
 	}
 	lines := make([]string, 0, limit)
-	for _, message := range session.Snapshot() {
+	messages, originals := session.VisibleContext()
+	for i, message := range messages {
 		if message.Role != provider.RoleUser && message.Role != provider.RoleAssistant {
 			continue
 		}
 		content := strings.TrimSpace(message.Content)
 		if message.Role == provider.RoleUser {
-			content = control.StripComposePrefixes(content)
-			if control.IsSyntheticUserMessage(content) {
-				continue
+			if original, ok := originals[i]; ok {
+				content = original
+			} else {
+				content = control.StripComposePrefixes(agent.HandoffTask(content))
+				if control.IsSyntheticUserMessage(content) {
+					continue
+				}
 			}
 		}
 		if content == "" {
@@ -398,7 +410,8 @@ func (b *ConversationBroker) Dispatch(sourceTabID, sourceTopicID, targetID, inst
 func (b *ConversationBroker) runDispatch(task *DispatchTask, tab *WorkspaceTab, lock *sync.Mutex, instruction string) {
 	lock.Lock()
 	defer lock.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := agent.WithParentTurn(context.Background())
+	turnID, _ := agent.ParentTurn(ctx)
 	b.mu.Lock()
 	if task.Status == "cancelled" {
 		b.mu.Unlock()
@@ -448,53 +461,84 @@ func (b *ConversationBroker) runDispatch(task *DispatchTask, tab *WorkspaceTab, 
 		return
 	}
 	task.targetCtrl = ctrl
+	task.turnID = turnID
 	task.Status = "running"
 	task.UpdatedAt = time.Now().UnixMilli()
 	b.mu.Unlock()
-	before := len(ctrl.History())
 	err = ctrl.RunTurn(ctx, instruction)
-	if tab.sink != nil {
-		tab.sink.Emit(event.Event{Kind: event.TurnDone, Err: err})
-	}
-	result := lastAssistantAfter(ctrl.History(), before)
-	b.finishTask(task, result, err)
-}
-
-func lastAssistantAfter(messages []provider.Message, start int) string {
-	if start < 0 || start > len(messages) {
-		start = 0
-	}
-	for i := len(messages) - 1; i >= start; i-- {
-		if messages[i].Role == provider.RoleAssistant && strings.TrimSpace(messages[i].Content) != "" {
-			return strings.TrimSpace(messages[i].Content)
+	status := ctrl.TurnStatus()
+	b.app.mu.RLock()
+	live = b.app.tabs[tab.ID] == tab && task.boundTo(tab, ctrl) && ctrl.SessionPath() == path
+	sink := tab.sink
+	b.app.mu.RUnlock()
+	b.mu.Lock()
+	commit := task.commit
+	b.mu.Unlock()
+	owned := live && status.TurnID == turnID && !status.Running
+	if ctx.Err() != nil || (owned && status.Outcome == event.TurnOutcomeCancelled) {
+		err = context.Canceled
+	} else if err == nil {
+		switch {
+		case !owned || ctrl.Retired() || commit.sessionID != "" && commit.sessionID != ctrl.SessionIdentity():
+			err = fmt.Errorf("target conversation changed during dispatch")
+		case status.Outcome != event.TurnOutcomeSuccess || strings.TrimSpace(commit.text) == "":
+			err = fmt.Errorf("target turn ended without a committed answer")
 		}
 	}
-	return ""
+	// Settle against concurrent Cancel before publishing to the raw tab sink.
+	// Waiters must see the target receipt before the completion signal.
+	outcome, notify := b.settleTask(task, commit.text, err)
+	if notify {
+		defer close(task.done)
+	}
+	if owned && sink != nil {
+		done := event.Event{Kind: event.TurnDone, TurnID: turnID, Outcome: outcome, Err: err}
+		if outcome == event.TurnOutcomeSuccess {
+			done.FinalItemID, done.FinalMessageID = commit.itemID, commit.messageID
+		} else if outcome == event.TurnOutcomeCancelled {
+			done.Err = context.Canceled
+		}
+		sink.Emit(done)
+	}
 }
 
 func (b *ConversationBroker) finishTask(task *DispatchTask, result string, err error) {
+	if _, notify := b.settleTask(task, result, err); notify {
+		close(task.done)
+	}
+}
+
+// Only the caller that transitions an active task owns closing its done channel.
+func (b *ConversationBroker) settleTask(task *DispatchTask, result string, err error) (event.TurnOutcome, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if task.Status == "cancelled" {
-		b.clearPendingPromptsLocked(task.ID)
-		task.cancel = nil
-		return
-	}
+	task.commit = dispatchCommit{}
 	b.clearPendingPromptsLocked(task.ID)
+	task.cancel = nil
+	switch task.Status {
+	case "cancelled":
+		return event.TurnOutcomeCancelled, false
+	case "completed":
+		return event.TurnOutcomeSuccess, false
+	case "failed":
+		return event.TurnOutcomeFailed, false
+	}
+	task.UpdatedAt = time.Now().UnixMilli()
+	if err == nil && strings.TrimSpace(result) == "" {
+		err = fmt.Errorf("missing committed dispatch result")
+	}
+	if errors.Is(err, context.Canceled) {
+		task.Status = "cancelled"
+		return event.TurnOutcomeCancelled, true
+	}
 	if err != nil {
 		task.Status = "failed"
 		task.Error = err.Error()
-	} else {
-		task.Status = "completed"
-		task.Result = result
+		return event.TurnOutcomeFailed, true
 	}
-	task.UpdatedAt = time.Now().UnixMilli()
-	task.cancel = nil
-	select {
-	case <-task.done:
-	default:
-		close(task.done)
-	}
+	task.Status = "completed"
+	task.Result = result
+	return event.TurnOutcomeSuccess, true
 }
 
 func (b *ConversationBroker) Wait(ctx context.Context, sourceTabID, taskID string, timeout time.Duration) (*DispatchTask, error) {
@@ -548,14 +592,16 @@ func (b *ConversationBroker) Status(sourceTabID, taskID string) (*DispatchTask, 
 
 func (b *ConversationBroker) Cancel(sourceTabID, taskID string) (*DispatchTask, error) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	task := b.tasks[strings.TrimSpace(taskID)]
 	if task == nil {
-		b.mu.Unlock()
 		return nil, fmt.Errorf("dispatch task %q not found", taskID)
 	}
 	if task.sourceTabID != sourceTabID {
-		b.mu.Unlock()
 		return nil, fmt.Errorf("dispatch task %q does not belong to this automation conversation", taskID)
+	}
+	if task.Status != "queued" && task.Status != "running" {
+		return cloneDispatchTask(task), nil
 	}
 	if task.cancel != nil {
 		task.cancel()
@@ -568,9 +614,7 @@ func (b *ConversationBroker) Cancel(sourceTabID, taskID string) (*DispatchTask, 
 	default:
 		close(task.done)
 	}
-	result := cloneDispatchTask(task)
-	b.mu.Unlock()
-	return result, nil
+	return cloneDispatchTask(task), nil
 }
 
 func (b *ConversationBroker) CancelActive(sourceTabID string) bool {
@@ -604,6 +648,7 @@ func cloneDispatchTask(task *DispatchTask) *DispatchTask {
 	clone := *task
 	clone.done = nil
 	clone.cancel = nil
+	clone.commit = dispatchCommit{}
 	return &clone
 }
 
@@ -637,10 +682,30 @@ func (b *ConversationBroker) Observe(tabID string, ctrl *control.Controller, e e
 		if candidate.targetSessionPath != "" && candidate.targetSessionPath != ctrl.SessionPath() {
 			continue
 		}
+		if candidate.turnID != "" && e.TurnID != "" && candidate.turnID != e.TurnID {
+			continue
+		}
 		task = candidate
 		break
 	}
 	if task != nil {
+		// A planning reply or a previous goal iteration cannot stand in for
+		// an execution answer. Only the owning turn's final receipt counts.
+		if task.turnID != "" && e.TurnID == task.turnID && e.ChildID == "" {
+			switch e.Kind {
+			case event.TurnStarted:
+				task.commit = dispatchCommit{}
+			case event.ApprovalRequest:
+				if e.Approval.Tool == "exit_plan_mode" {
+					task.commit = dispatchCommit{}
+				}
+			case event.AnswerCommitted:
+				if e.Err == nil && e.FinalItemID != "" && e.FinalMessageID != "" &&
+					e.ItemID == e.FinalItemID && e.MessageID == e.FinalMessageID {
+					task.commit = dispatchCommit{e.Text, e.FinalItemID, e.FinalMessageID, ctrl.SessionIdentity()}
+				}
+			}
+		}
 		sourceTabID = task.sourceTabID
 		sourceSink = b.sourceSinks[sourceTabID].sink
 	}
@@ -954,10 +1019,15 @@ func (t conversationWaitTool) Execute(ctx context.Context, args json.RawMessage)
 	}
 	task, err := t.broker.Wait(ctx, t.sourceTabID, p.ID, time.Duration(p.Timeout)*time.Second)
 	b, _ := json.Marshal(task)
-	if err != nil {
-		return string(b), err
+	if err == nil {
+		switch task.Status {
+		case "failed":
+			err = errors.New("dispatched conversation failed")
+		case "cancelled":
+			err = context.Canceled
+		}
 	}
-	return string(b), nil
+	return string(b), err
 }
 
 type conversationStatusTool struct {

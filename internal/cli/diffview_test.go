@@ -7,6 +7,27 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
 )
 
+func TestWriterDiffOnlyOnSuccessfulResult(t *testing.T) {
+	m := newTestChatTUI()
+	w := event.Tool{ID: "1", Name: "write_file", Args: `{"path":"fixture.txt"}`,
+		FileDiff: event.FileDiff{Diff: "@@ -1 +1 @@\n-privateMarker\n+afterMarker\n", Added: 1, Removed: 1}}
+	// Even a legacy dispatch carrying a diff must not render it.
+	m.ingestEvent(event.Event{Kind: event.ToolDispatch, Tool: w})
+	w.Err = "denied"
+	m.ingestEvent(event.Event{Kind: event.ToolResult, Tool: w})
+	if got := strings.Join(m.transcript, "\n"); strings.Contains(got, "Marker") || !strings.Contains(got, "denied") {
+		t.Fatalf("blocked writer transcript: %s", got)
+	}
+
+	w.ID, w.Err = "2", ""
+	m.ingestEvent(event.Event{Kind: event.ToolDispatch, Tool: event.Tool{ID: w.ID, Name: w.Name, Args: w.Args}})
+	m.ingestEvent(event.Event{Kind: event.ToolResult, Tool: w})
+	got := strings.Join(m.transcript, "\n")
+	if strings.Count(got, "privateMarker") != 1 || strings.Count(got, "afterMarker") != 1 {
+		t.Fatalf("expected one rendered diff: %s", got)
+	}
+}
+
 func TestDiffBodyDropsHeadersKeepsLineNumbers(t *testing.T) {
 	d := event.FileDiff{Diff: "--- a/x.go\n+++ b/x.go\n@@ -7 +7 @@\n-old\n+new\n", Added: 1, Removed: 1}
 	joined := strings.Join(diffBody(d, "x.go", 80, 40), "\n")

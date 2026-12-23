@@ -41,6 +41,11 @@ type workflowStep struct {
 	lastUse  int // last writer depending on this read, 1-based
 }
 
+var workflowOperations = []workflowStep{
+	{Tool: "read_file", readOnly: true}, {Tool: "ls", readOnly: true}, {Tool: "glob", readOnly: true}, {Tool: "grep", readOnly: true},
+	{Tool: "write_file"}, {Tool: "edit_file"}, {Tool: "multi_edit"},
+}
+
 type workflowSelect struct {
 	Contains string `json:"contains"`
 	Limit    *int   `json:"limit,omitempty"`
@@ -121,11 +126,19 @@ func (w *WorkflowTool) parse(raw json.RawMessage) (*workflowPlan, error) {
 			return nil, fmt.Errorf("step %d needs a distinct id (not item) and args", i+1)
 		}
 		seen[step.ID] = true
-		switch step.Tool {
-		case "ls", "read_file", "grep", "glob":
-			step.readOnly = true
+		var allowed bool
+		for _, op := range workflowOperations {
+			if step.Tool == op.Tool {
+				step.readOnly, allowed = op.readOnly, true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("tool %q is not allowed in workflow", step.Tool)
+		}
+		if step.readOnly {
 			calls += 1 + p.Retries
-		case "write_file", "edit_file", "multi_edit":
+		} else {
 			if p.ID == "" || p.Parallel != 1 {
 				return nil, errors.New("writes require a checkpoint id and parallel=1")
 			}
@@ -134,8 +147,6 @@ func (w *WorkflowTool) parse(raw json.RawMessage) (*workflowPlan, error) {
 				return nil, errors.New("writes require the built-in read_file for delivery checks")
 			}
 			calls++
-		default:
-			return nil, fmt.Errorf("tool %q is not allowed in workflow", step.Tool)
 		}
 		if _, ok := step.lookup(w.reg); !ok {
 			return nil, fmt.Errorf("built-in %q is unavailable or replaced in this registry", step.Tool)

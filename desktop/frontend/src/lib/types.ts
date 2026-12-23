@@ -997,6 +997,7 @@ export interface BotRuntimeStatusView {
 }
 
 export interface SettingsView {
+  portableQA?: boolean;
   defaultModel: string;
   automationModel: string;
   plannerModel: string;

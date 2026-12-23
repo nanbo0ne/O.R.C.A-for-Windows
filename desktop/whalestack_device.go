@@ -141,6 +141,9 @@ func decodeWhaleDevice(reader io.Reader) (WhaleStackDeviceView, error) {
 // requestID lets cancellation target the initiating UI operation, even before
 // the device endpoint returns. It is not a credential or a server device ID.
 func (a *App) WhaleStackStartSignIn(requestID string) (WhaleStackDeviceView, error) {
+	if qaEnabled() {
+		return WhaleStackDeviceView{}, errQARestricted
+	}
 	if requestID == "" || len(requestID) > 128 {
 		return WhaleStackDeviceView{}, errors.New("登录请求无效")
 	}
@@ -208,6 +211,9 @@ func (a *App) WhaleStackCancelSignIn(requestID string) {
 }
 
 func (a *App) WhaleStackReopenSignIn(device string) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	a.whaleSignIn.mu.Lock()
 	defer a.whaleSignIn.mu.Unlock()
 	attempt := a.whaleSignIn.current
@@ -223,6 +229,9 @@ func (a *App) WhaleStackReopenSignIn(device string) error {
 }
 
 func (a *App) WhaleStackFinishSignIn(device string) (ProviderView, error) {
+	if qaEnabled() {
+		return ProviderView{}, errQARestricted
+	}
 	a.whaleSignIn.mu.Lock()
 	attempt := a.whaleSignIn.current
 	if attempt == nil || device == "" || attempt.device.Device != device || attempt.polling {

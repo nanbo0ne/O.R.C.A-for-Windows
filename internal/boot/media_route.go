@@ -59,7 +59,7 @@ func resolveMediaRoute(cfg *config.Config, store *modelmeta.Store, base string) 
 	if !ok || fallback.Name != current.Name || fallback.BaseURL != current.BaseURL ||
 		fallback.Kind != "openai" || !fallback.Configured() ||
 		billing.OfficialDeepSeekModel(fallback.Name, fallback.BaseURL, fallback.Model) != config.OfficialDeepSeekFlashModel {
-		return agent.MediaRoute{}, fmt.Errorf("current model %q is text-only and has no verified same-provider vision fallback; select a vision model or specify the vision role explicitly; no image sent", route.Model)
+		return agent.MediaRoute{}, fmt.Errorf("current model %q is text-only and has no verified same-provider vision fallback; no image sent. Report this limitation to the user; do not change models or routes", route.Model)
 	}
 	next := mediaTargetRoute(fallback, store)
 	if next.Capability != modelmeta.CapabilitySupported {

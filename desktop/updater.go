@@ -116,6 +116,9 @@ func evaluateGitHubRelease(current string, release githubRelease) UpdateInfo {
 // manifestEndpoints returns the primary (Mac) then fallback (GitHub) manifest URLs
 // for the running build's channel.
 func manifestEndpoints() []string {
+	if qaEnabled() {
+		return nil
+	}
 	if channel == "canary" {
 		// Canary has no public GitHub release, so there is no
 		// GitHub fallback for this channel.
@@ -176,7 +179,7 @@ func httpClient() (*http.Client, error) {
 }
 
 // Only a registered Windows installation is eligible for an in-place update.
-func canSelfUpdate() bool { return isInstalledDesktop() }
+func canSelfUpdate() bool { return !qaEnabled() && isInstalledDesktop() }
 
 // normalizeVersion canonicalizes a version to semver "vX.Y.Z". It reports ok=false
 // for the un-injected "dev" build (and anything not valid semver), so a dev build
@@ -272,6 +275,9 @@ func updateAssetSources(asset update.Asset) []string {
 }
 
 func selectedUpdateAsset(m *update.Manifest) (update.Asset, bool) {
+	if qaEnabled() {
+		return update.Asset{}, false
+	}
 	key := update.CurrentPlatform()
 	if runtime.GOOS == "windows" && !isInstalledDesktop() {
 		key += "-portable"

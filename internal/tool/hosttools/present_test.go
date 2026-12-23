@@ -10,6 +10,13 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/permission"
 )
 
+func TestPresentRespectsExactOutput(t *testing.T) {
+	desc := NewPresentTool(t.TempDir(), pdfAllow()).Description()
+	if !strings.Contains(desc, "Skip for exact output") || strings.Contains(desc, "Use the returned markdown in the final answer") {
+		t.Fatalf("file delivery contradicts exact response contracts: %s", desc)
+	}
+}
+
 func TestPresentVerifiesLocalFilesWithoutReadingContents(t *testing.T) {
 	root := t.TempDir()
 	name := "中文 (1) #50%.md"

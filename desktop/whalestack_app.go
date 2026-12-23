@@ -52,6 +52,9 @@ type whaleStackError struct {
 // WhaleStackSignIn verifies the account, stores the relay credential and adds
 // the provider, so the models are usable immediately.
 func (a *App) WhaleStackSignIn(email, password string) (ProviderView, error) {
+	if qaEnabled() {
+		return ProviderView{}, errQARestricted
+	}
 	email = strings.TrimSpace(email)
 	if email == "" || password == "" {
 		return ProviderView{}, errors.New("请输入用户名和密码")
@@ -317,6 +320,9 @@ func fetchWhaleCatalogContext(ctx context.Context, client *http.Client, baseURL,
 // again. Nothing is written when the answer matches what the config already
 // holds, so an idle launch does not churn the config file.
 func (a *App) WhaleStackRefreshModels() (ProviderView, error) {
+	if qaEnabled() {
+		return ProviderView{}, errQARestricted
+	}
 	a.whaleSignIn.mu.Lock()
 	cfg := config.LoadForEdit(config.UserConfigPath())
 	entry, ok := cfg.Provider(whaleStackProvider)
@@ -442,6 +448,9 @@ func (a *App) emitWhaleStackModels(models []string) {
 // whaleStackRefreshOnStartup keeps the signed-in account's model list current
 // without delaying the webview: the launch path must not wait on the network.
 func (a *App) whaleStackRefreshOnStartup() {
+	if qaEnabled() {
+		return
+	}
 	_, _ = a.WhaleStackRefreshModels()
 }
 
@@ -458,6 +467,7 @@ type WhaleStackDeviceView struct {
 // beside the config (never the credential itself) so the capsule can name the
 // signed-in account after a restart.
 type WhaleStackStatus struct {
+	Disabled bool     `json:"disabled,omitempty"`
 	SignedIn bool     `json:"signedIn"`
 	Email    string   `json:"email,omitempty"`
 	Name     string   `json:"name,omitempty"`
@@ -475,6 +485,9 @@ func whaleStackAccountPath() string {
 }
 
 func (a *App) WhaleStackStatus() WhaleStackStatus {
+	if qaEnabled() {
+		return WhaleStackStatus{Disabled: true}
+	}
 	a.whaleSignIn.mu.Lock()
 	defer a.whaleSignIn.mu.Unlock()
 	cfg := config.LoadForEdit(config.UserConfigPath())

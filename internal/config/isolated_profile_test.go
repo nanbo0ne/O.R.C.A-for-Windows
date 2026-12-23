@@ -127,9 +127,16 @@ func TestIsolatedProfileConfigEditsStayInProfile(t *testing.T) {
 	if _, ok := c.Env("BETA_CUSTOM_KEY_SLOT"); ok {
 		t.Fatal("arbitrary inherited provider key resolved")
 	}
-	for _, entry := range c.Environment() {
+	if _, ok := c.Environment()["BETA_CUSTOM_KEY_SLOT"]; ok {
+		t.Fatal("arbitrary inherited key leaked to configured child")
+	}
+	c.env = map[string]string{"BETA_CUSTOM_KEY_SLOT": "scoped"}
+	if key, ok := c.Env("BETA_CUSTOM_KEY_SLOT"); !ok || key != "scoped" {
+		t.Fatal("provider cannot resolve its scoped credential")
+	}
+	for _, entry := range c.EnvironmentSlice() {
 		if strings.HasPrefix(entry, "BETA_CUSTOM_KEY_SLOT=") {
-			t.Fatal("arbitrary inherited key leaked to configured child")
+			t.Fatal("scoped credential leaked to configured child")
 		}
 	}
 }

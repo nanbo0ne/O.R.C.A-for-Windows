@@ -95,22 +95,34 @@ func (w *WorkflowTool) run(ctx context.Context, binding workflowBinding, p *work
 			}
 		}
 		if p.OnError == "stop" {
-			for _, row := range rows[start:end] {
-				if row.Status != "done" && row.Status != "skipped" {
-					return r.details.result(a, rows), workflowFailure(ctx)
-				}
+			if err := workflowBatchError(ctx, rows[start:end]); err != nil {
+				return r.details.result(a, rows), err
 			}
 		}
 	}
-	if ctx.Err() != nil {
-		return r.details.result(a, rows), ctx.Err()
+	err := workflowBatchError(ctx, rows)
+	return r.details.result(a, rows), err
+}
+
+var errWorkflowDenied = errors.New("workflow incomplete; permission denied for one or more steps")
+
+// Check the entire admitted batch: a refusal never masks another failure
+// or a write whose delivery still needs review.
+func workflowBatchError(ctx context.Context, rows []workflowItemResult) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	var blocked error
 	for _, row := range rows {
-		if row.Status != "done" && row.Status != "skipped" {
-			return r.details.result(a, rows), workflowFailure(ctx)
+		switch {
+		case row.Status == "done" || row.Status == "skipped":
+		case row.Status == "blocked" && row.denied:
+			blocked = errWorkflowDenied
+		default:
+			return workflowFailure(ctx)
 		}
 	}
-	return r.details.result(a, rows), nil
+	return blocked
 }
 
 func workflowFailure(ctx context.Context) error {
@@ -226,6 +238,9 @@ func (r *workflowRun) item(ctx context.Context, index int, row *workflowItemResu
 			}
 			if outcome.blocked {
 				row.Status = "blocked"
+				// Only the host gate marker, never tool output or a refusal
+				// after a failed read attempt. Report encoding clears Error.
+				row.denied = attempt == 0 && outcome.errMsg == "blocked by permission policy"
 				row.Error = outcome.errMsg
 				return nil
 			}
@@ -291,8 +306,18 @@ func (r *workflowRun) item(ctx context.Context, index int, row *workflowItemResu
 }
 
 func (s workflowStep) project(text string) any {
-	if (s.Tool == "grep" || s.Tool == "glob") && text == "(no matches)" && s.Select.As == "count" {
-		text = ""
+	if s.Select.As == "count" {
+		switch s.Tool {
+		case "grep", "glob":
+			if text == "(no matches)" {
+				text = ""
+			}
+		case "read_file":
+			// Real rows always start with the numbered line prefix.
+			if text == "(empty file)" || (strings.HasPrefix(text, "(offset ") && strings.Contains(text, " is past EOF ")) {
+				text = ""
+			}
+		}
 	}
 	return s.Select.project(text)
 }
@@ -386,6 +411,7 @@ type workflowItemResult struct {
 	Read      *workflowReadRef `json:"read_tool_result,omitempty"`
 	preview   string
 	source    string
+	denied    bool
 }
 
 func workflowResult(rows []workflowItemResult) string {

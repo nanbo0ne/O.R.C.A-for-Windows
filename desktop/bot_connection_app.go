@@ -91,6 +91,9 @@ type botInstallSession struct {
 }
 
 func (a *App) StartBotConnectionInstall(provider, domain string) (BotInstallStartResult, error) {
+	if qaEnabled() {
+		return BotInstallStartResult{}, errQARestricted
+	}
 	provider, domain = normalizeBotInstallTarget(provider, domain)
 	if provider != "weixin" {
 		return BotInstallStartResult{OK: false, Provider: provider, Domain: domain, Message: "该机器人渠道暂未开放。"}, nil
@@ -132,6 +135,9 @@ func (a *App) StartBotConnectionInstall(provider, domain string) (BotInstallStar
 }
 
 func (a *App) ConnectQQBot(req QQBotConnectRequest) (BotConnectionView, error) {
+	if qaEnabled() {
+		return BotConnectionView{}, errQARestricted
+	}
 	appID := strings.TrimSpace(req.AppID)
 	appSecret := strings.TrimSpace(req.AppSecret)
 	env := qqEnvironmentOrDefault(req.Environment)
@@ -191,6 +197,9 @@ func (a *App) ConnectQQBot(req QQBotConnectRequest) (BotConnectionView, error) {
 }
 
 func (a *App) PollBotConnectionInstall(installID string) (BotInstallPollResult, error) {
+	if qaEnabled() {
+		return BotInstallPollResult{}, errQARestricted
+	}
 	installID = strings.TrimSpace(installID)
 	a.mu.RLock()
 	session := a.botInstalls[installID]
@@ -244,6 +253,9 @@ func (a *App) PollBotConnectionInstall(installID string) (BotInstallPollResult, 
 }
 
 func (a *App) DiagnoseBotConnection(id string) (BotConnectionDiagnostic, error) {
+	if qaEnabled() {
+		return BotConnectionDiagnostic{}, errQARestricted
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return BotConnectionDiagnostic{ID: id, Status: "error", Message: err.Error()}, nil
@@ -289,6 +301,9 @@ func (a *App) DiagnoseBotConnection(id string) (BotConnectionDiagnostic, error) 
 }
 
 func (a *App) TestBotConnection(id, target string) (BotConnectionDiagnostic, error) {
+	if qaEnabled() {
+		return BotConnectionDiagnostic{}, errQARestricted
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return BotConnectionDiagnostic{ID: id, Status: "error", Message: err.Error()}, nil
@@ -333,6 +348,9 @@ func (a *App) TestBotConnection(id, target string) (BotConnectionDiagnostic, err
 }
 
 func (a *App) upsertBotConnection(conn config.BotConnectionConfig, updateLegacy func(*config.Config)) (BotConnectionView, error) {
+	if qaEnabled() {
+		return BotConnectionView{}, errQARestricted
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	if conn.CreatedAt == "" {
 		conn.CreatedAt = now

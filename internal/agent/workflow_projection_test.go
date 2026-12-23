@@ -13,6 +13,24 @@ import (
 
 const workflowProjectionPlan = `{"steps":[{"id":"r","tool":"read_file","args":{"path":"in"},"select":%s}]}`
 
+func TestWorkflowProjectionCountsOnlyFileRows(t *testing.T) {
+	const plan = `{"steps":[{"id":"r","tool":"read_file","args":{"path":"in","offset":%d},"select":{"as":"count"}}]}`
+	for _, tc := range []struct {
+		body          string
+		offset, count int
+	}{
+		{"", 0, 0}, {"only row", 1, 0}, {"one\ntwo", 1, 1},
+		{"(empty file)\n(offset 1 is past EOF)", 0, 2},
+	} {
+		f := newWorkflowFixture(t, nil, nil)
+		workflowFile(t, filepath.Join(f.root, "in"), tc.body)
+		raw, err := f.execute(workflowSession(), fmt.Sprintf(plan, tc.offset))
+		if err != nil || !strings.Contains(raw, fmt.Sprintf(`"r":%d`, tc.count)) || !strings.Contains(raw, `"status":"done"`) {
+			t.Fatalf("offset=%d body=%q: got %s err=%v", tc.offset, tc.body, raw, err)
+		}
+	}
+}
+
 func TestWorkflowProjectionMiddleMatch(t *testing.T) {
 	for _, store := range []bool{false, true} {
 		t.Run(fmt.Sprintf("store=%t", store), func(t *testing.T) {

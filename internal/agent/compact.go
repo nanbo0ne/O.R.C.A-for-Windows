@@ -306,13 +306,15 @@ func (a *Agent) compact(ctx context.Context, trigger, instructions string, force
 	if !ok {
 		return nil // recent tail already covers everything worth keeping
 	}
-	region := msgs[head:start]
-
 	// Economic check: skip if the region is too small to justify the summarizer
 	// call, unless force (manual /compact or the force-ratio ceiling) demands it.
-	if !force && !foldEconomics(region) {
+	if !force && !foldEconomics(msgs[head:start]) {
 		return nil
 	}
+	// Finalize the cut before asking for a summary. Every removed message
+	// must be both in the summarizer input and in the optional archive.
+	start = checkpointTailStart(msgs, start, a.ContextWindow(), a.tailFloor())
+	region := msgs[head:start]
 	ctx, release, err := a.beginSummaryTask(ctx)
 	if err != nil {
 		return err
@@ -345,13 +347,10 @@ func (a *Agent) compact(ctx context.Context, trigger, instructions string, force
 		a.emitCompactionAborted(trigger)
 		return err
 	}
-	tail := trimTailForCheckpoint(msgs, head, start, checkpoint, a.ContextWindow(), a.tailFloor())
-	// The token-budget pass can trim more than the summarised region. Preserve
-	// every removed original, including those extra tail messages.
-	removed := msgs[head : len(msgs)-len(tail)]
+	tail := msgs[start:]
 	archived := ""
 	if a.archiveDir != "" {
-		path, err := archiveMessages(a.archiveDir, removed)
+		path, err := archiveMessages(a.archiveDir, region)
 		if err != nil {
 			a.emitCompactionAborted(trigger)
 			return fmt.Errorf("archive: %w", err)
@@ -373,13 +372,13 @@ func (a *Agent) compact(ctx context.Context, trigger, instructions string, force
 		a.emitCompactionAborted(trigger)
 		return err
 	}
-	if err := a.session.commitCompaction(ctx, msgs, compacted, &DisplayEntry{Trigger: trigger, Messages: len(removed), Summary: checkpoint, Archive: archived}); err != nil {
+	if err := a.session.commitCompaction(ctx, msgs, compacted, &DisplayEntry{Trigger: trigger, Messages: len(region), Summary: checkpoint, Archive: archived}); err != nil {
 		a.emitCompactionAborted(trigger)
 		return err
 	}
 
 	a.sink.Emit(event.Event{Kind: event.CompactionDone, Compaction: event.Compaction{
-		Trigger: trigger, Messages: len(removed), Summary: checkpoint, Archive: archived,
+		Trigger: trigger, Messages: len(region), Summary: checkpoint, Archive: archived,
 	}})
 	return nil
 }
@@ -604,36 +603,29 @@ func charsOfMessages(msgs []provider.Message) int {
 	return n
 }
 
-// trimTailForCheckpoint prefers landing the post-checkpoint context near the
-// target ratio. If the checkpoint plus recent tail is still too large, drop the
-// oldest recent turns while keeping a small floor and never starting on an
-// orphan tool result.
-func trimTailForCheckpoint(msgs []provider.Message, head, start int, checkpoint string, window int, minKeep int) []provider.Message {
-	if start < head {
-		start = head
-	}
-	tail := append([]provider.Message(nil), msgs[start:]...)
-	if window <= 0 || len(tail) <= minKeep {
-		return tail
-	}
+// Include framing, reasoning and images in the tail estimate. The generated
+// checkpoint length is unknown; the recent floor and whole tool batches take
+// priority over the target. Never trim again after the summary is generated.
+func checkpointTailStart(msgs []provider.Message, start, window, minKeep int) int {
 	target := int(float64(window) * defaultCompactTarget)
-	if target <= 0 {
-		return tail
+	if target <= 0 || len(msgs)-start <= minKeep {
+		return start
 	}
-	checkpointMsg := provider.Message{
-		Role: provider.RoleUser,
-		Content: checkpointTagOpen + "\n" +
-			"CONTEXT CHECKPOINT\n" +
-			checkpoint + "\n" +
-			checkpointTagClose,
-	}
-	for len(tail) > minKeep && estimateMessagesTokens(append([]provider.Message{checkpointMsg}, tail...)) > target {
-		tail = tail[1:]
-		for len(tail) > minKeep && tail[0].Role == provider.RoleTool {
-			tail = tail[1:]
+	remaining := target - estimateMessagesTokens([]provider.Message{{
+		Role: provider.RoleUser, Content: checkpointTagOpen + "\nCONTEXT CHECKPOINT\n\n" + checkpointTagClose,
+	}})
+	i := len(msgs)
+	for i > start {
+		remaining -= estimateMessagesTokens(msgs[i-1 : i])
+		if remaining < 0 && len(msgs)-i >= minKeep {
+			break
 		}
+		i--
 	}
-	return tail
+	for i > start && i < len(msgs) && msgs[i].Role == provider.RoleTool {
+		i--
+	}
+	return i
 }
 
 // summarize asks the executor's own provider (no tools) to distill the region
@@ -703,7 +695,10 @@ func (a *Agent) beginSummaryTask(ctx context.Context) (context.Context, func(), 
 }
 
 func (a *Agent) summarizeAttempt(ctx context.Context, region []provider.Message, instructions string, attempt summaryAttempt) (string, error) {
-	ctx, cancel := context.WithCancel(provider.WithCancellationDiagnostic(ctx))
+	// Observe the task's cancellation directly. Its Done channel can close
+	// before cancellation propagates to the provider's request context.
+	ctx = provider.WithCancellationDiagnostic(ctx)
+	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sys := checkpointSystemPrompt
 	if strings.TrimSpace(instructions) != "" {
@@ -729,7 +724,7 @@ func (a *Agent) summarizeAttempt(ctx context.Context, region []provider.Message,
 		}
 	}()
 	parentTaskID, _ := ParentTurn(ctx)
-	ch, err := a.prov.Stream(ctx, provider.Request{
+	ch, err := a.prov.Stream(requestCtx, provider.Request{
 		ParentTaskID: parentTaskID,
 		RequestID:    requestID,
 		Purpose:      requestPurpose(attempt.purpose),
@@ -778,6 +773,11 @@ func (a *Agent) summarizeAttempt(ctx context.Context, region []provider.Message,
 		case provider.ChunkDone:
 			if err := ctx.Err(); err != nil {
 				return "", provider.NoRequestReplay(provider.CancellationError(ctx))
+			}
+			// A transport can finish successfully with only a filtered or
+			// truncated checkpoint. Older providers omit the finish reason.
+			if usage != nil && usage.FinishReason != "" && usage.FinishReason != "stop" {
+				return "", provider.NoRequestReplay(errors.New("summary did not finish normally"))
 			}
 			s := strings.TrimSpace(b.String())
 			if s == "" {

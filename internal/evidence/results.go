@@ -1,6 +1,7 @@
 package evidence
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -15,11 +16,11 @@ func (l *Ledger) RecordToolResult(name string, args json.RawMessage, result stri
 	}
 	switch name {
 	case "exec_command", "job_output", "write_stdin", "job_kill":
-		l.recordCommandResult(name, args, result, callErr == nil)
+		l.RecordCommandResult(name, args, result, callErr, "")
 		return
-	case "job_list":
+	case "job_list", "read_tool_result", "conversation_status":
 		if callErr == nil {
-			return // observing a process is not recovery from a failed action
+			return // Inspecting status or diagnostics is not recovery.
 		}
 	case "workflow":
 		// Each child already went through executeOne. Don't re-parse workflow
@@ -47,14 +48,49 @@ func (l *Ledger) RecordToolResult(name string, args json.RawMessage, result stri
 // A launch's position, not the time a later poll arrived, determines whether
 // this command was run after a write. The host-issued ID is scoped to a ledger.
 type commandLaunch struct {
-	command string
-	start   int
+	id             string
+	outsideProject bool
+	command        string
+	start          int
+	writeKey       string
+	cursor         int64
+	failed         bool
+	lost           bool
+	counted        bool
+}
+
+type writeDigest [sha256.Size]byte
+
+// RetireCommands invalidates only live process handles. Verified results and
+// possible side effects still belong to the current turn after a policy reset.
+func (l *Ledger) RetireCommands() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending = nil
+}
+
+// UncertainWrites is solely a duplicate-execution guard, never evidence.
+func (l *Ledger) UncertainWrites(key string) int {
+	if l == nil || key == "" {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.uncertainWrites[sha256.Sum256([]byte(key))]
 }
 
 type commandOutcome struct {
 	ID          string `json:"session_id"`
+	Terminal    bool   `json:"terminal"`
 	Status      string `json:"status"`
 	Dropped     int64  `json:"dropped_bytes"`
+	TotalLost   int64  `json:"total_dropped_bytes"`
+	Offset      int64  `json:"offset"`
+	Next        int64  `json:"next_offset"`
+	Preview     *int64 `json:"unread_offset"`
 	ExitCode    *int   `json:"exit_code"`
 	HasMore     bool   `json:"has_more"`
 	TimedOut    bool   `json:"timed_out"`
@@ -64,9 +100,52 @@ type commandOutcome struct {
 	OutputError string `json:"output_error"`
 }
 
-func (l *Ledger) recordCommandResult(name string, args json.RawMessage, result string, success bool) {
+// CommandUpdate carries only host bookkeeping, never text from stdout.
+type CommandUpdate struct {
+	CompletedWrite string
+	Drained        bool
+}
+
+// PendingCommand reports outstanding foreground work. A nonempty key
+// restricts the query to a particular write-like launch.
+func (l *Ledger) PendingCommand(writeKey string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, launch := range l.pending {
+		if writeKey == "" || launch.writeKey == writeKey {
+			return true
+		}
+	}
+	return false
+}
+
+// PendingCheckAfter distinguishes an unfinished check from one not yet run.
+func (l *Ledger) PendingCheckAfter(command string, after int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, launch := range l.pending {
+		if !launch.outsideProject && launch.command == command && launch.start > after {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordCommandResult consumes a raw host result exactly once. Only the
+// launch supplies a write key; a poll cannot invent or change it.
+func (l *Ledger) RecordCommandResult(name string, args json.RawMessage, result string, callErr error, writeKey string, atProjectRoot ...bool) (update CommandUpdate) {
+	switch name {
+	case "exec_command", "job_output", "write_stdin", "job_kill":
+	default:
+		return
+	}
+	success := callErr == nil
 	var in struct {
 		Command string `json:"command"`
+		Workdir string `json:"workdir"`
 		ID      string `json:"session_id"`
 		Stop    bool   `json:"stop"`
 	}
@@ -83,12 +162,6 @@ func (l *Ledger) recordCommandResult(name string, args json.RawMessage, result s
 		l.receipts = append(l.receipts, failure)
 		return
 	}
-	if out.Dropped != 0 {
-		// A later successful poll cannot recover discarded output.
-		delete(l.pending, out.ID)
-		l.receipts = append(l.receipts, failure)
-		return
-	}
 	launch, found := l.pending[out.ID]
 	if name == "exec_command" {
 		command := strings.TrimSpace(in.Command)
@@ -96,25 +169,70 @@ func (l *Ledger) recordCommandResult(name string, args json.RawMessage, result s
 			l.receipts = append(l.receipts, failure)
 			return
 		}
-		launch = commandLaunch{command: command, start: len(l.receipts)}
+		// Only the launcher can attest an absolute path or a directory alias.
+		// A poll must never re-scope a command to its own working directory.
+		root := in.Workdir == "" || in.Workdir == "."
+		if len(atProjectRoot) != 0 {
+			root = atProjectRoot[0]
+		}
+		launch = commandLaunch{id: out.ID, command: command, start: len(l.receipts), writeKey: writeKey, outsideProject: !root}
 	} else if !found {
-		// A terminal result may be read again or belong to a previous turn.
-		// Never renew an old check, or infer a command from poll arguments.
-		if !success {
+		// Terminal replays carry the original exit error, not a new failed
+		// invocation. Invalid reads (including bad offsets) fail above.
+		switch out.Status {
+		case "completed", "failed", "timed_out", "canceled", "stopped":
+			return
+		}
+		if !success || out.Dropped != 0 {
 			l.receipts = append(l.receipts, failure)
 		}
 		return
 	}
-	if name == "job_kill" || in.Stop || out.Status == "stopped" {
+	// A zero exit can already have mutated the workspace even if stdout
+	// was lost. Count it once, including loss on an earlier running page.
+	launch.lost = launch.lost || out.Dropped != 0 || out.TotalLost != 0 || out.OutputError != ""
+	zeroExit := out.ExitCode != nil && *out.ExitCode == 0 && !out.TimedOut && !out.Running &&
+		(out.Status == "completed" || (out.Status == "failed" && out.OutputError != ""))
+	if launch.lost && zeroExit && launch.writeKey != "" && !launch.counted {
+		if l.uncertainWrites == nil {
+			l.uncertainWrites = make(map[writeDigest]int)
+		}
+		l.uncertainWrites[sha256.Sum256([]byte(launch.writeKey))]++
+		launch.counted = true
+	}
+	// A late stop on a process that already exited returns the actual terminal
+	// result. Missing terminal confirmation must not turn a stop into success.
+	if out.Status == "stopped" || ((name == "job_kill" || in.Stop) && !out.Terminal) {
 		delete(l.pending, out.ID)
-		if !success {
+		if !launch.failed && (!success || out.Dropped != 0) {
 			l.receipts = append(l.receipts, failure)
 		}
 		return
 	}
+	// A replay/preview advertises unread_offset and never advances the
+	// consumer. A new diagnostic page is progress even on a failed process.
+	if out.Preview == nil && out.Offset >= launch.cursor && out.Next > out.Offset {
+		update.Drained = found
+		launch.cursor = out.Next
+	}
+	running := success && out.Status == "running" && !out.TimedOut && out.ExitCode == nil
 	completed := success && out.Status == "completed" && out.ExitCode != nil && *out.ExitCode == 0 &&
 		!out.TimedOut && !out.Running && out.Pending == 0 && out.InputError == "" && out.OutputError == ""
-	if (success && out.Status == "running" && !out.TimedOut && out.ExitCode == nil) || (completed && out.HasMore) {
+	// Keep the first failure sticky across pages. Neither a later exit 0
+	// nor draining the buffer can restore lost output or re-date a failure.
+	if !launch.failed && ((!running && !completed) || launch.lost) {
+		launch.failed = true
+		l.receipts = append(l.receipts, failure)
+	}
+	if running || out.HasMore {
+		// Match the host's session bound. Stale launches must not evict a
+		// pending write or prevent recording an immediate terminal result.
+		if !found && len(l.pending) >= 32 {
+			if !launch.failed {
+				l.receipts = append(l.receipts, failure)
+			}
+			return
+		}
 		if l.pending == nil {
 			l.pending = make(map[string]commandLaunch)
 		}
@@ -122,11 +240,14 @@ func (l *Ledger) recordCommandResult(name string, args json.RawMessage, result s
 		return
 	}
 	delete(l.pending, out.ID)
-	if !completed {
-		l.receipts = append(l.receipts, failure)
+	if launch.failed {
 		return
 	}
-	l.receipts = append(l.receipts, Receipt{ToolName: name, Success: true, Command: launch.command, session: &launch})
+	update.CompletedWrite = launch.writeKey
+	launch.writeKey = ""
+	l.receipts = append(l.receipts, Receipt{ToolName: name, Success: true, Command: launch.command,
+		Write: update.CompletedWrite != "" || ShellFileWrite(launch.command), session: &launch})
+	return
 }
 
 // The successful patch tool emits one canonical path per committed target.

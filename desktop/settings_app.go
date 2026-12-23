@@ -34,6 +34,8 @@ import (
 // --- read ---
 
 type ProviderView struct {
+	QADraft *QAProviderDraft `json:"qaDraft,omitempty"` // input only; never populated by Settings
+
 	Name                string         `json:"name"`
 	PresetID            string         `json:"presetId,omitempty"`
 	Label               string         `json:"label,omitempty"`
@@ -153,6 +155,7 @@ type BotSettingsView struct {
 
 // SettingsView is the whole Settings panel payload.
 type SettingsView struct {
+	PortableQA           bool            `json:"portableQA,omitempty"`
 	DefaultModel         string          `json:"defaultModel"`
 	AutomationModel      string          `json:"automationModel"`
 	PlannerModel         string          `json:"plannerModel"`
@@ -357,6 +360,21 @@ func officialProviderAddedSet(cfg *config.Config) map[string]bool {
 
 // Settings returns the current configuration for the Settings panel.
 func (a *App) Settings() SettingsView {
+	v := a.settingsView()
+	if qaEnabled() {
+		v.PortableQA = true
+		v.CheckUpdates = false
+		v.Bot.Enabled = false
+		v.ProviderKinds = []string{"openai"}
+		v.OfficialProviders = []ProviderView{}
+		if len(v.Providers) == 0 {
+			v.DefaultModel, v.AutomationModel = "", ""
+		}
+	}
+	return v
+}
+
+func (a *App) settingsView() SettingsView {
 	cfg, cfgPath, err := a.loadDesktopUserConfigForEdit()
 	if err != nil {
 		return SettingsView{
@@ -393,14 +411,14 @@ func (a *App) Settings() SettingsView {
 		bash = "enforce"
 	}
 	v := SettingsView{
-		DefaultModel:         cfg.DefaultModel,
-		AutomationModel:      cfg.Bot.Model,
-		PlannerModel:         cfg.Agent.PlannerModel,
-		SubagentModel:        cfg.Agent.SubagentModel,
-		SubagentEffort:       cfg.Agent.SubagentEffort,
-		AutoPlan:             desktopAutoPlanMode(cfg.Agent.AutoPlan),
-		Providers:            []ProviderView{},
-		OfficialProviders:    []ProviderView{},
+		DefaultModel:      cfg.DefaultModel,
+		AutomationModel:   cfg.Bot.Model,
+		PlannerModel:      cfg.Agent.PlannerModel,
+		SubagentModel:     cfg.Agent.SubagentModel,
+		SubagentEffort:    cfg.Agent.SubagentEffort,
+		AutoPlan:          desktopAutoPlanMode(cfg.Agent.AutoPlan),
+		Providers:         []ProviderView{},
+		OfficialProviders: []ProviderView{},
 		Permissions: PermissionsView{
 			Mode:            orDefault(cfg.Permissions.Mode, "ask"),
 			AutoReviewModel: cfg.Permissions.AutoReviewModel,
@@ -454,6 +472,14 @@ func (a *App) Settings() SettingsView {
 	v.OfficialProviders = officialProviderViews(officialProviderAddedSet(cfg))
 	for i := range cfg.Providers {
 		p := &cfg.Providers[i]
+		if qaEnabled() {
+			if qaLocalProvider(p) {
+				view := providerViewFromEntry(*p, false, true)
+				view.KeySet = p.APIKey() != ""
+				v.Providers = append(v.Providers, view)
+			}
+			continue
+		}
 		v.Providers = append(v.Providers, providerViewFromEntry(*p, isOfficialBuiltInProvider(*p), added[p.Name]))
 	}
 	return v
@@ -682,25 +708,62 @@ func (a *App) rebuild() error {
 	if tab == nil {
 		return fmt.Errorf("no active tab")
 	}
-	generation := a.beginTabRuntimeReconfigure(tab)
+	return a.rebuildSettingsTab(tab, a.beginTabRuntimeReconfigure(tab))
+}
+
+func (a *App) rebuildSettingsTab(tab *WorkspaceTab, generation uint64) error {
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
+	return a.rebuildSettingsTabLocked(tab, generation, "")
+}
+
+// Caller holds runtimeMu. A QA tab may have a pinned conversation but no
+// controller when the user explicitly selects its first usable model.
+func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, requestedModel string) error {
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
 	success := false
 	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
 	var carried []provider.Message
+	var restored *agent.Session
 	prevPath := ""
+	a.mu.RLock()
 	oldCtrl := tab.Ctrl
+	model := tab.model
+	effortOverride := cloneStringPtr(tab.effort)
+	entry := desktopTabEntry{Scope: tab.Scope, WorkspaceRoot: tab.WorkspaceRoot, TopicID: tab.TopicID, SessionPath: tab.SessionPath}
+	a.mu.RUnlock()
+	if qaEnabled() && entry.Scope == "project" {
+		if err := validateQAWorkspace(entry.WorkspaceRoot); err != nil {
+			return a.tabBuildFailed(tab, generation, err)
+		}
+	}
 	if oldCtrl != nil {
 		prevPath = oldCtrl.SessionPath()
 		_ = oldCtrl.Snapshot()
 		carried = oldCtrl.History()
 	}
-	model := tab.model
-	effortOverride := cloneStringPtr(tab.effort)
-	if cfg, err := config.LoadForRoot(tab.WorkspaceRoot); err == nil {
+	if cfg, err := config.LoadForRoot(entry.WorkspaceRoot); err == nil {
+		if qaEnabled() {
+			if requestedModel != "" {
+				model = requestedModel
+			}
+			model = qaTabModel(cfg, model)
+			if requestedModel != "" && model != requestedModel {
+				return a.tabBuildFailed(tab, generation, errQALocalModel)
+			}
+			if model == "" {
+				a.qaBlankTab(tab, generation, cfg)
+				return nil
+			}
+			if oldCtrl == nil {
+				restored, prevPath, err = qaRecoverSession(entry)
+				if err != nil {
+					return a.tabBuildFailed(tab, generation, err)
+				}
+			}
+		}
 		if resolved, fallback, ok := cfg.ResolveModelWithFallback(model); ok {
 			if fallback && strings.TrimSpace(model) != "" {
 				a.noticeForTab(tab.ID, fmt.Sprintf("model %q is no longer available; switched to %s", model, resolved))
@@ -710,26 +773,26 @@ func (a *App) rebuild() error {
 		if entry, ok := cfg.ResolveModel(model); ok {
 			effortOverride = compatibleTabEffort(entry, effortOverride)
 		}
+	} else if qaEnabled() {
+		return a.tabBuildFailed(tab, generation, err)
 	}
-	built, err := a.prepareTabController(tab, boot.Options{
+	opts := boot.Options{
 		Model:          model,
 		EffortOverride: effortOverride,
-	})
+	}
+	if qaEnabled() && oldCtrl == nil {
+		opts.SessionDir = tabPinnedSessionDir(prevPath)
+	}
+	built, err := a.prepareTabController(tab, opts)
 	if err != nil {
-		a.mu.Lock()
-		tab.StartupErr = err.Error()
-		tab.Ready = true
-		a.mu.Unlock()
-		a.emitReady(a.ctx)
-		return err
+		return a.tabBuildFailed(tab, generation, err)
 	}
 	ctrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, ctrl.SessionDir(), ctrl.Label())
-	if len(carried) > 0 {
-		carried = withFreshSystemPrompt(carried, systemPromptFrom(ctrl.History()))
-		ctrl.Resume(oldCtrl.SessionWithContext(carried), path)
-	} else if path != "" {
-		ctrl.SetSessionPath(path)
+	if restored != nil {
+		ctrl.Resume(restored, path)
+	} else {
+		resumeWithControllerSystem(ctrl, carried, path, oldCtrl)
 	}
 	a.mu.Lock()
 	if current := a.tabs[tab.ID]; current != tab || tab.runtimeGeneration != generation {
@@ -742,48 +805,29 @@ func (a *App) rebuild() error {
 		return nil
 	}
 	built.installLocked(tab)
+	tab.qaAwaitingModel = false
 	tab.model = model
 	tab.effort = cloneStringPtr(effortOverride)
 	tab.Label = ctrl.Label()
 	tab.StartupErr = ""
 	tab.Ready = true
+	if qaEnabled() {
+		if requestedModel != "" {
+			a.rememberConversationPrefsLocked(tab)
+		}
+		tab.persistInstalledPathLocked(path)
+	}
 	a.saveTabsLocked()
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()
 	}
 	a.emitReady(a.ctx)
-	a.persistTabSessionPath(tab, path)
+	if !qaEnabled() {
+		a.persistTabSessionPath(tab, path)
+	}
 	success = true
 	return nil
-}
-
-func systemPromptFrom(messages []provider.Message) string {
-	for _, m := range messages {
-		if m.Role == provider.RoleSystem {
-			return m.Content
-		}
-	}
-	return ""
-}
-
-func withFreshSystemPrompt(messages []provider.Message, system string) []provider.Message {
-	if strings.TrimSpace(system) == "" {
-		return messages
-	}
-	out := append([]provider.Message(nil), messages...)
-	for i := range out {
-		if out[i].Role == provider.RoleSystem {
-			out[i].Content = system
-			out[i].ReasoningContent = ""
-			out[i].ReasoningSignature = ""
-			out[i].ToolCalls = nil
-			out[i].ToolCallID = ""
-			out[i].Name = ""
-			return out
-		}
-	}
-	return append([]provider.Message{{Role: provider.RoleSystem, Content: system}}, out...)
 }
 
 // SetDefaultModel sets the config default and switches the live model to it.
@@ -842,6 +886,9 @@ func (a *App) SetSubagentModel(ref string) error {
 
 func selectableDesktopModelRef(c *config.Config, ref string) (string, error) {
 	entry, ok := c.ResolveModel(ref)
+	if qaEnabled() && (!ok || !qaLocalProvider(entry)) {
+		return "", errQALocalModel
+	}
 	if !ok {
 		return "", fmt.Errorf("unknown model %q", ref)
 	}
@@ -942,6 +989,9 @@ func providerDefaultForModels(currentDefault string, models []string) string {
 // SaveProvider adds or updates a provider. A single model fills `model`; several
 // fill `models` (with `default`). The shared key/endpoint live on the entry.
 func (a *App) SaveProvider(p ProviderView) error {
+	if qaEnabled() {
+		return a.qaSaveProviderForm(p)
+	}
 	err := a.applyConfigChange(func(c *config.Config) error { return applyProviderView(c, p) })
 	if err == nil {
 		refs := make([]string, 0, len(p.Models))
@@ -1009,10 +1059,17 @@ func (a *App) UpdateProviderModels(name string, models []string, defaultModel st
 	if name == "" {
 		return fmt.Errorf("update provider models: empty provider name")
 	}
-	err := a.applyConfigChange(func(c *config.Config) error {
+	apply := a.applyConfigChange
+	if qaEnabled() {
+		apply = a.qaEditProviderConfig
+	}
+	err := apply(func(c *config.Config) error {
 		p, ok := c.Provider(name)
 		if !ok {
 			return fmt.Errorf("update provider models: provider %q not found", name)
+		}
+		if qaEnabled() && !qaLocalProvider(p) {
+			return errQALocalModel
 		}
 		models = chatProviderModels(models)
 		if len(models) == 0 {
@@ -1044,6 +1101,9 @@ func (a *App) UpdateProviderModels(name string, models []string, defaultModel st
 // Settings > Model > Access list. The runtime default providers still exist
 // independently; this only records the user's explicit access setup.
 func (a *App) AddOfficialProviderAccess(kind, key string) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	entries, keyEnv, err := officialProviderTemplate(kind)
 	if err != nil {
 		return err
@@ -1080,6 +1140,9 @@ func (a *App) AddOfficialProviderAccess(kind, key string) error {
 // endpoint and returns the available model IDs. This is a settings-only helper:
 // it never touches chat request serialization or provider-visible prompt data.
 func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
+	if qaEnabled() && !qaLocalView(p) {
+		return nil, errQALocalModel
+	}
 	e := config.ProviderEntry{
 		Name:      p.Name,
 		Kind:      p.Kind,
@@ -1088,10 +1151,22 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 		APIKeyEnv: p.APIKeyEnv,
 		Keyless:   p.Keyless,
 	}
+	if qaEnabled() {
+		key, err := a.qaProviderProbeKey(p)
+		if err != nil {
+			return nil, err
+		}
+		// An explicit empty override also prevents ambient environment fallback.
+		e.WithAPIKey(key)
+	}
 	ctx, cancel := context.WithTimeout(a.reqCtx(), 15*time.Second)
 	defer cancel()
 	metadata, err := e.FetchModelMetadata(ctx)
 	if err != nil {
+		if qaEnabled() && e.APIKey() != "" {
+			// An untrusted model server may echo the Authorization header.
+			return nil, fmt.Errorf("portable QA: model discovery failed; check the endpoint and API key")
+		}
 		return []string{}, err
 	}
 	models := make([]string, 0, len(metadata))
@@ -1110,6 +1185,19 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 
 // DeleteProvider removes a provider and retargets open idle tabs that used it.
 func (a *App) DeleteProvider(name string) error {
+	if qaEnabled() {
+		name = strings.TrimSpace(name)
+		return a.qaEditProviderConfig(func(c *config.Config) error {
+			if p, ok := c.Provider(name); !ok || !qaLocalProvider(p) {
+				return errQALocalModel
+			}
+			if err := c.RemoveProvider(name); err != nil {
+				return err
+			}
+			removeProviderAccess(c, name)
+			return nil
+		})
+	}
 	return a.deleteProviderAndRetargetTabs(name)
 }
 
@@ -1119,6 +1207,9 @@ func (a *App) DeleteProvider(name string) error {
 // the removed access entry when another accessed provider is available. Custom
 // providers are deleted outright.
 func (a *App) RemoveProviderAccess(name string) error {
+	if qaEnabled() {
+		return a.DeleteProvider(name)
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return fmt.Errorf("remove provider access: empty provider name")
@@ -1328,6 +1419,12 @@ func (a *App) deleteProviderAndRetargetTabs(name string) error {
 // env-var name (the one a provider's api_key_env points at) and rebuilds so it
 // resolves immediately.
 func (a *App) SetProviderKey(apiKeyEnv, value string) error {
+	if qaEnabled() {
+		if !qaCredentialAllowed(apiKeyEnv) || strings.ContainsAny(value, "\r\n\x00") {
+			return errQARestricted
+		}
+		return a.qaEditProviderKey(func() error { return upsertDotEnv(apiKeyEnv, value) })
+	}
 	if strings.TrimSpace(apiKeyEnv) == "" {
 		return fmt.Errorf("this provider has no api_key_env set")
 	}
@@ -1343,6 +1440,12 @@ func (a *App) SetProviderKey(apiKeyEnv, value string) error {
 // ClearProviderKey removes a provider secret from the global credentials file
 // and rebuilds so the provider immediately becomes unauthenticated.
 func (a *App) ClearProviderKey(apiKeyEnv string) error {
+	if qaEnabled() {
+		if !qaCredentialAllowed(apiKeyEnv) {
+			return errQARestricted
+		}
+		return a.qaEditProviderKey(func() error { return removeDotEnv(apiKeyEnv) })
+	}
 	if strings.TrimSpace(apiKeyEnv) == "" {
 		return fmt.Errorf("this provider has no api_key_env set")
 	}
@@ -1559,6 +1662,9 @@ func (a *App) SetNetwork(n NetworkView) error {
 }
 
 func (a *App) SetBotSettings(b BotSettingsView) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	err := a.applyConfigOnly(func(c *config.Config) error {
 		c.Bot.Enabled = true
 		// The automation model has one owner: Settings > Models / the Orca
@@ -1609,6 +1715,9 @@ func (a *App) SetBotSettings(b BotSettingsView) error {
 }
 
 func (a *App) SetBotSecret(envName, value string) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	envName = strings.TrimSpace(envName)
 	if envName == "" {
 		return fmt.Errorf("bot secret env name is empty")
@@ -1620,6 +1729,9 @@ func (a *App) SetBotSecret(envName, value string) error {
 }
 
 func (a *App) ClearBotSecret(envName string) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	envName = strings.TrimSpace(envName)
 	if envName == "" {
 		return fmt.Errorf("bot secret env name is empty")
@@ -1674,6 +1786,9 @@ func (a *App) SetDesktopUIStyle(style string) error {
 // SetDesktopCheckUpdates updates only the desktop startup update-check
 // preference. Manual checks in Settings are unaffected.
 func (a *App) SetDesktopCheckUpdates(enabled bool) error {
+	if qaEnabled() {
+		return errQARestricted
+	}
 	return a.applyConfigOnly(func(c *config.Config) error { return c.SetDesktopCheckUpdates(enabled) })
 }
 
@@ -1716,6 +1831,9 @@ func (a *App) SetAutomationModel(modelRef string) error {
 	if !ok || !modelProviderAccessAllowed(providerAccessSet(cfg.Desktop.ProviderAccess), entry.Name) {
 		return fmt.Errorf("unknown or unavailable automation model %q", modelRef)
 	}
+	if qaEnabled() && (!qaLocalProvider(entry) || !entry.Configured()) {
+		return errQALocalModel
+	}
 	modelRef = entry.Name + "/" + entry.Model
 	if err := a.applyConfigOnly(func(c *config.Config) error {
 		c.Bot.Model = modelRef
@@ -1744,7 +1862,9 @@ func (a *App) SetAutomationModel(modelRef string) error {
 			go a.rebuildAutomationTabModelWhenIdle(item.tab, modelRef, item.ctrl)
 			continue
 		}
-		a.rebuildAutomationTabModel(item.tab, modelRef, item.ctrl)
+		if err := a.rebuildAutomationTabModel(item.tab, modelRef, item.ctrl); err != nil {
+			return err
+		}
 	}
 	a.restartDesktopBotGatewayWhenIdle()
 	return nil
@@ -1775,15 +1895,15 @@ func (a *App) rebuildAutomationTabModelWhenIdle(tab *WorkspaceTab, modelRef stri
 	}
 }
 
-func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expected *control.Controller) {
+func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expected *control.Controller) error {
 	if tab == nil {
-		return
+		return nil
 	}
 	generation := a.beginTabRuntimeReconfigure(tab)
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
-		return
+		return nil
 	}
 
 	a.mu.RLock()
@@ -1791,7 +1911,10 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 	a.mu.RUnlock()
 	if !valid {
 		a.finishTabRuntimeReconfigure(tab, generation, false)
-		return
+		return nil
+	}
+	if qaEnabled() && expected == nil {
+		return a.rebuildSettingsTabLocked(tab, generation, modelRef)
 	}
 
 	success := false
@@ -1799,12 +1922,12 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 	cfg, err := config.LoadForRoot(tab.WorkspaceRoot)
 	if err != nil {
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: %v", err))
-		return
+		return nil
 	}
 	resolved, _, ok := cfg.ResolveModelWithFallback(modelRef)
 	if !ok || resolved != modelRef {
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: model %q is unavailable", modelRef))
-		return
+		return nil
 	}
 
 	oldCtrl := tab.Ctrl
@@ -1822,7 +1945,7 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 	})
 	if err != nil {
 		a.noticeForTab(tab.ID, fmt.Sprintf("could not switch Orca model: %v", err))
-		return
+		return nil
 	}
 	newCtrl := built.ctrl
 	path := agent.ContinueSessionPath(prevPath, newCtrl.SessionDir(), newCtrl.Label())
@@ -1832,7 +1955,7 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 	if current := a.tabs[tab.ID]; current != tab || tab.runtimeGeneration != generation || tab.Ctrl != expected {
 		a.mu.Unlock()
 		newCtrl.Close()
-		return
+		return nil
 	}
 	built.installLocked(tab)
 	tab.model = modelRef
@@ -1847,6 +1970,7 @@ func (a *App) rebuildAutomationTabModel(tab *WorkspaceTab, modelRef string, expe
 	}
 	a.persistTabSessionPath(tab, path)
 	success = true
+	return nil
 }
 
 // SetExpandThinking sets whether reasoning text is expanded by default on

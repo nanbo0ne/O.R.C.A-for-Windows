@@ -182,6 +182,7 @@ func TestCommandSessionBoundaries(t *testing.T) {
 		{"exec_command", `{"command":"echo hello","timeout_ms":0}`},
 		{"exec_command", `{"command":"echo hello","yield_time_ms":60001}`},
 		{"exec_command", `{"command":"echo hello","offset":0}`},
+		{"exec_command", `{"command":"echo hello","wait":true}`},
 		{"write_stdin", `{"session_id":"unknown","stop":true,"chars":"x"}`},
 		{"write_stdin", `{"session_id":"unknown","offset":0}`},
 		{"job_output", `{"session_id":"unknown","chars":"x"}`},

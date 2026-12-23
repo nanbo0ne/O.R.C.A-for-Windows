@@ -94,6 +94,13 @@ func BindBashEnvironment(reg *tool.Registry, env []string) {
 	reg.Add(b)
 }
 
+type bashJobObserverKey struct{}
+
+// WithBashJobObserver reports admission synchronously, without parsing tool output.
+func WithBashJobObserver(ctx context.Context, observe func(*jobs.Job)) context.Context {
+	return context.WithValue(ctx, bashJobObserverKey{}, observe)
+}
+
 func (bash) Name() string { return "bash" }
 
 func (b bash) Description() string {
@@ -189,6 +196,9 @@ func (b bash) Execute(ctx context.Context, args json.RawMessage) (string, error)
 		})
 		if err != nil {
 			return "", err
+		}
+		if observe, _ := ctx.Value(bashJobObserverKey{}).(func(*jobs.Job)); observe != nil {
+			observe(job)
 		}
 		return fmt.Sprintf("Started background job %q. It keeps running across turns; read new output with bash_output(job_id=%q), wait for it with wait, or stop it with kill_shell(job_id=%q). If the current answer depends on this command, do not give the final answer yet; call wait first.", job.ID, job.ID, job.ID), nil
 	}

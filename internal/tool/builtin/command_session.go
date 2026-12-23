@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/jobs"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
@@ -20,12 +22,15 @@ const (
 	commandSessionLimit = 32
 	commandRunningLimit = 8
 	commandInputLimit   = 64 << 10
+	commandStartWait    = 10 * time.Second
+	commandOutputWait   = 30 * time.Second
 )
 
 // CommandSessions owns foreground pipes for ONE controller. Unlike bash's
 // background jobs, these processes die with the initiating turn or Close.
 type CommandSessions struct {
 	workspace Workspace
+	project   string
 	roots     []string
 	env       []string
 
@@ -60,7 +65,21 @@ func NewCommandSessions(w Workspace, env []string) *CommandSessions {
 			}
 		}
 	}
-	return &CommandSessions{workspace: w, roots: roots, env: slices.Clone(env)}
+	var project string
+	if abs, err := filepath.Abs(w.Dir); err == nil {
+		project, _ = commandFinalPath(abs)
+	}
+	return &CommandSessions{workspace: w, project: project, roots: roots, env: slices.Clone(env)}
+}
+
+// CommandDirectoryKey is a lexical pre-approval hint only. Do not probe a
+// model-supplied path before authorization. The launcher checks the actual
+// resolved directory and shell again before starting the process.
+func CommandDirectoryKey(t tool.Tool, dir string) string {
+	if cmd, ok := t.(commandSessionTool); ok && !filepath.IsAbs(dir) {
+		dir = filepath.Join(cmd.manager.project, dir)
+	}
+	return filepath.Clean(dir)
 }
 
 // Close stops admission, kills live process trees and joins their pipe readers.
@@ -117,6 +136,36 @@ type commandOwner struct {
 	id   string
 }
 
+func commandOwnerFor(ctx context.Context, id string) commandOwner {
+	manager, _ := jobs.FromContext(ctx)
+	return commandOwner{jobs: manager, id: id}
+}
+
+// DrainCompleted returns one-shot hints for commands last seen running.
+// Pass the same trusted parent ID and jobs context used by Tools. Notices
+// live only on retained sessions; they neither read output nor prove success.
+func (m *CommandSessions) DrainCompleted(ctx context.Context, sessionID string) string {
+	owner := commandOwnerFor(ctx, sessionID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.resetting || ctx.Err() != nil {
+		return ""
+	}
+	var notices strings.Builder
+	for _, s := range m.sessions {
+		if s.owner != owner {
+			continue
+		}
+		s.mu.Lock()
+		if s.reportedRunning && s.result.Status != "running" {
+			s.reportedRunning = false
+			fmt.Fprintf(&notices, "exec_command status=%s; read job_output({\"session_id\":%q})\n", s.result.Status, s.id)
+		}
+		s.mu.Unlock()
+	}
+	return notices.String()
+}
+
 type commandSessionTool struct {
 	manager                   *CommandSessions
 	scope                     func(context.Context) string
@@ -141,8 +190,8 @@ func (m *CommandSessions) Tools(sessionID ...func(context.Context) string) []too
 	}
 	return []tool.Tool{
 		commandSessionTool{m, scope, "exec_command",
-			"Run a foreground shell command with piped stdin and combined output. Defaults to PowerShell on Windows, bash or sh elsewhere. While running or has_more, poll job_output before ending the turn. The last 4 MiB are buffered; dropped_bytes means unread output was lost. Narrow the command if needed.",
-			`{"type":"object","additionalProperties":false,"properties":{"command":{"type":"string","minLength":1},"shell":{"type":"string","enum":["powershell","pwsh","bash","cmd"]},"workdir":{"type":"string","description":"Directory within the workspace."},"timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Total runtime; cannot extend the configured shell timeout."},` + commandYield + `},"required":["command"]}`, false},
+			"Run a command (PowerShell on Windows; bash or sh elsewhere). Describe its purpose. Waits up to 10s for exit; yield_time_ms:0 for interactive work. Reuse session_id with job_output(wait:true) or write_stdin. Inspect exit_code (even for failure) and total_dropped_bytes. Buffer: 4 MiB. Large previews include archive.ref for read_tool_result.",
+			`{"type":"object","additionalProperties":false,"properties":{"description":{"type":"string","maxLength":80,"description":"Short user-facing purpose in their language. No paths, secrets or claims of success."},"command":{"type":"string","minLength":1,"description":"For a user-supplied verbatim command, copy the original text exactly, including quotes and newlines. No wrappers, joined lines, appended status checks or reruns. The tool reports the exit code. For restricted commands every line must be allowed; list, search and verify with dedicated tools, not extra shell statements."},"shell":{"type":"string","enum":["powershell","pwsh","bash","cmd"]},"workdir":{"type":"string","description":"Directory within the workspace."},"timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Total runtime; cannot extend the configured shell timeout."},` + commandYield + `},"required":["command"]}`, false},
 		commandSessionTool{m, scope, "write_stdin",
 			"Send exact UTF-8 chars (include a newline if needed) to a running exec_command, or omit chars to poll new output. close_stdin sends EOF after chars. stop terminates the process tree.",
 			`{"type":"object","additionalProperties":false,"properties":{` + commandSessionID + `,"chars":{"type":"string","description":"At most 65536 UTF-8 bytes."},"close_stdin":{"type":"boolean"},"stop":{"type":"boolean"},` + commandYield + `},"required":["session_id"]}`, false},
@@ -150,8 +199,8 @@ func (m *CommandSessions) Tools(sessionID ...func(context.Context) string) []too
 			"List this session's foreground exec_command processes, not background jobs. Shows first_offset, offset (next unread) and end_offset without consuming any output.",
 			`{"type":"object","additionalProperties":false,"properties":{}}`, true},
 		commandSessionTool{m, scope, "job_output",
-			"Read up to 16 KiB of combined UTF-8 output in sequence order. Omit offset to drain until terminal status and has_more=false. has_more tracks unread output, not replay. dropped_bytes counts unread bytes lost since the last drain; total_dropped_bytes persists. Consumed history may expire.",
-			`{"type":"object","additionalProperties":false,"properties":{` + commandSessionID + `,"offset":{"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte boundary from first_offset through end_offset (current EOF). At the unread cursor this consumes normally; otherwise it previews without advancing and returns unread_offset. Follow next_offset while below end_offset."},` + commandYield + `},"required":["session_id"]}`, true},
+			"Wait for an existing command with wait:true. Drain has_more without offset. Large output can return a preview and archive.ref; use read_tool_result for details. Explicit offsets read at most 16 KiB. Dropped bytes indicate loss, even on exit 0.",
+			`{"type":"object","additionalProperties":false,"properties":{` + commandSessionID + `,"wait":{"type":"boolean","description":"Wait for exit or buffer pressure even with output available (default 30s, override with yield_time_ms). Previews are immediate. Otherwise poll or stream on first output."},"offset":{"type":"integer","minimum":0,"description":"Zero-based UTF-8 byte boundary from first_offset through end_offset (current EOF). At the unread cursor this consumes normally; otherwise it previews without advancing and returns unread_offset. Follow next_offset while below end_offset."},` + commandYield + `},"required":["session_id"]}`, true},
 		commandSessionTool{m, scope, "job_kill",
 			"Stop an exec_command session's entire process tree and return the next output page. Drain job_output while has_more.",
 			`{"type":"object","additionalProperties":false,"properties":{` + commandSessionID + `},"required":["session_id"]}`, false},
@@ -159,16 +208,18 @@ func (m *CommandSessions) Tools(sessionID ...func(context.Context) string) []too
 }
 
 type commandSessionArgs struct {
-	Command    string `json:"command"`
-	Shell      string `json:"shell"`
-	Workdir    string `json:"workdir"`
-	TimeoutMS  *int   `json:"timeout_ms"`
-	YieldMS    *int   `json:"yield_time_ms"`
-	SessionID  string `json:"session_id"`
-	Offset     *int64 `json:"offset"`
-	Chars      string `json:"chars"`
-	CloseStdin bool   `json:"close_stdin"`
-	Stop       bool   `json:"stop"`
+	Command     string `json:"command"`
+	Description string `json:"description"`
+	Shell       string `json:"shell"`
+	Workdir     string `json:"workdir"`
+	TimeoutMS   *int   `json:"timeout_ms"`
+	YieldMS     *int   `json:"yield_time_ms"`
+	Wait        bool   `json:"wait"`
+	SessionID   string `json:"session_id"`
+	Offset      *int64 `json:"offset"`
+	Chars       string `json:"chars"`
+	CloseStdin  bool   `json:"close_stdin"`
+	Stop        bool   `json:"stop"`
 }
 
 // Reject case aliases (encoding/json otherwise accepts "Command"), nulls and
@@ -190,6 +241,11 @@ func (t commandSessionTool) parse(args json.RawMessage) (commandSessionArgs, err
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return p, fmt.Errorf("invalid arguments: %w", err)
+	}
+	if utf8.RuneCountInString(p.Description) > 80 || strings.IndexFunc(p.Description, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+	}) >= 0 {
+		return p, errors.New("description must be one line of at most 80 characters")
 	}
 	if p.YieldMS != nil && (*p.YieldMS < 0 || *p.YieldMS > 60000) {
 		return p, errors.New("yield_time_ms must be between 0 and 60000")
@@ -224,11 +280,11 @@ func (t commandSessionTool) Execute(ctx context.Context, args json.RawMessage) (
 	if err != nil {
 		return "", err
 	}
-	owner := commandOwner{}
-	owner.jobs, _ = jobs.FromContext(ctx)
+	var parent string
 	if t.scope != nil {
-		owner.id = t.scope(ctx)
+		parent = t.scope(ctx)
 	}
+	owner := commandOwnerFor(ctx, parent)
 	var s *commandSession
 	var yield time.Duration
 	switch t.name {
@@ -238,7 +294,7 @@ func (t commandSessionTool) Execute(ctx context.Context, args json.RawMessage) (
 		if strings.TrimSpace(p.Command) == "" {
 			return "", errors.New("command is required")
 		}
-		yield = time.Second
+		yield = commandStartWait
 		s, err = t.manager.start(ctx, owner, p)
 	default:
 		if p.SessionID == "" {
@@ -250,6 +306,8 @@ func (t commandSessionTool) Execute(ctx context.Context, args json.RawMessage) (
 		}
 		if t.name == "write_stdin" {
 			yield = 250 * time.Millisecond
+		} else if p.Wait {
+			yield = commandOutputWait
 		}
 	}
 	if err != nil {
@@ -264,6 +322,9 @@ func (t commandSessionTool) Execute(ctx context.Context, args json.RawMessage) (
 		if err := s.send(ctx, p.Chars, p.CloseStdin); err != nil {
 			return "", err
 		}
+	}
+	if p.Wait || (t.name == "exec_command" && p.YieldMS == nil) {
+		return s.collectUntil(ctx, yield, commandHighWater, p.Offset)
 	}
 	return s.collect(ctx, yield, t.name == "exec_command", p.Offset)
 }
@@ -285,7 +346,11 @@ func (m *CommandSessions) list(owner commandOwner) (string, error) {
 	results := []commandResult{}
 	for _, s := range m.sessions {
 		if s.owner == owner {
-			results = append(results, s.snapshot(false))
+			s.mu.Lock()
+			r, _ := s.readPageLocked(false, nil)
+			s.reportedRunning = !r.Terminal
+			s.mu.Unlock()
+			results = append(results, r)
 		}
 	}
 	data, err := json.Marshal(results)
@@ -304,10 +369,15 @@ func (m *CommandSessions) admit(s *commandSession) error {
 	// pipe reader never needs the manager lock or a blocking quota wait.
 	reserved, required := commandOutputLimit, commandOutputLimit
 	for i, old := range m.sessions {
-		r := old.snapshot(false)
+		old.mu.Lock()
+		r, _ := old.readPageLocked(false, nil)
+		// A silent exit still owes a receipt. Neither job_list nor the
+		// one-shot completion notice acknowledges it for the ledger.
+		collected := old.terminalRead && !r.HasMore
+		old.mu.Unlock()
 		if r.Status == "running" {
 			running++
-		} else if len(m.sessions) >= commandSessionLimit && evict < 0 && !r.HasMore {
+		} else if len(m.sessions) >= commandSessionLimit && evict < 0 && collected {
 			evict = i
 			continue
 		}
@@ -326,7 +396,7 @@ func (m *CommandSessions) admit(s *commandSession) error {
 		return errors.New("too many running command sessions; finish or stop one first")
 	}
 	if len(m.sessions) >= commandSessionLimit && evict < 0 {
-		return errors.New("too many command sessions; collect pending output first")
+		return errors.New("too many command sessions; use job_list and collect terminal results with job_output even for silent exits")
 	}
 	if required > commandOwnerLimit {
 		return errors.New("command output quota full (32 MiB); use job_list and drain job_output without offset on sessions with has_more before launching another command")

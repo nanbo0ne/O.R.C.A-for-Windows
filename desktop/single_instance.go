@@ -11,11 +11,13 @@ import (
 func singleInstanceLock(app *App) *options.SingleInstanceLock {
 	// Allow contributors to run a dev build alongside the installed app.
 	// Only an explicit boolean true skips the single-instance lock.
-	if devModeEnabled(os.Getenv("ORCA_DEV")) {
+	if !qaEnabled() && devModeEnabled(os.Getenv("ORCA_DEV")) {
 		return nil
 	}
 	instanceID := singleInstanceID
-	if betaEnabled() {
+	if qaEnabled() {
+		instanceID += ".qa"
+	} else if betaEnabled() {
 		instanceID += ".beta"
 	} else if browserPreviewEnabled() {
 		instanceID += ".browser-preview"

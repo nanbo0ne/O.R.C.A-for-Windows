@@ -1,3 +1,24 @@
+import type { ProviderView } from "./types";
+
+// Only the request carries the draft. Never derive a slot from a display
+// name, and never keep a hidden discovery override after changing servers.
+export function qaProviderCredentials(
+  initial: Pick<ProviderView, "apiKeyEnv" | "keySet" | "baseUrl" | "modelsUrl"> | undefined,
+  baseUrl: string, apiKeyEnv: string, keyDraft: string, keyless: boolean,
+) {
+  const key = keyDraft.trim();
+  const env = apiKeyEnv.trim();
+  const sameEndpoint = initial?.baseUrl === baseUrl.trim();
+  const stored = sameEndpoint && initial?.keySet && initial.apiKeyEnv === env;
+  return {
+    apiKeyEnv: env,
+    keySet: Boolean(key || stored),
+    keyless: !key && (keyless || !env),
+    modelsUrl: sameEndpoint ? initial?.modelsUrl ?? "" : "",
+    qaDraft: { create: !initial, key },
+  };
+}
+
 export function mergedFetchedProviderModels(current: string[], fetched: string[], options: { preserveCurated?: boolean } = {}): string[] {
   const saved = uniqueStrings(current);
   if (options.preserveCurated && saved.length > 0) return saved;

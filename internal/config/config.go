@@ -88,7 +88,8 @@ func (c *Config) Env(key string) (string, bool) {
 // Environment returns a copy of the host environment merged with this config's
 // dotenv values. Existing host entries are preserved, and project values are
 // added only when the host has no entry. The returned map is independent and
-// changing it does not mutate the host.
+// changing it does not mutate the host. In an isolated profile, only the
+// platform environment is exported; scoped provider values stay in Env.
 func (c *Config) Environment() map[string]string {
 	env := make(map[string]string)
 	for _, entry := range os.Environ() {
@@ -98,7 +99,7 @@ func (c *Config) Environment() map[string]string {
 			}
 		}
 	}
-	if c != nil {
+	if c != nil && !IsolatedProfileEnabled() {
 		seen := make(map[string]struct{}, len(env))
 		for key := range env {
 			seen[environmentKey(key)] = struct{}{}
@@ -1157,9 +1158,9 @@ When referring to the host application, call it Orca. Do not use legacy product 
 // TaskTrackingPolicy is appended to normal and enhanced prompt profiles. Keep it
 // shared so both profiles teach the same automatic Todo behavior.
 const TaskTrackingPolicy = `Task tracking policy:
-- For complex, multi-stage, cross-file, debugging, build/release, migration, or long-running tasks, use todo_write before implementation to create a concise task list.
-- For simple answers, quick checks, or small single-step edits, do not create a todo list just for ceremony.
-- When using todo_write, send the complete list every time; keep exactly one item in_progress; update an item as soon as it is completed.`
+- Track work with todo_write when it has independent milestones, needs resumable progress or implements an approved plan. Create the list before implementation.
+- A single read, change or transformation and its verification are one deliverable even with several input files. Work directly without progress tools for these tasks or simple answers. User tool restrictions apply to tracking too.
+- When using todo_write, send the complete list every time; keep at most one item in_progress, none when finished; update an item as soon as it is completed.`
 
 // ToolRoutingPolicy is appended to normal and enhanced prompt profiles. Keep it
 // stable and concise: it is part of the provider-visible prompt prefix.
@@ -1195,89 +1196,62 @@ func BuildVisionPolicy(enabled bool) string {
 const proactiveToolGuidance = "- Be evidence-first: when an answer depends on current facts, external information, repository state, file contents, command output, runtime behavior, or the user's local environment, use the appropriate tool before answering instead of guessing from memory."
 
 func BuildActiveToolRoutingPolicy(settings ToolLibraryConfig) string {
-	settings = NormalizeToolLibrarySettings(settings)
-	lines := []string{"Tool use and evidence policy:"}
-	if settings.ProactiveToolUseEnabled {
-		lines = append(lines, proactiveToolGuidance)
-	}
-	lines = append(lines,
-		"- For files and code, prefer read_file, grep, ls, glob, edit_file, write_file, and multi_edit. Do not substitute shell cat/grep/ls/sed when a dedicated tool fits.",
-		"- Prefer the enabled native or interactive command tool for builds, tests, git, and packages. If bash is available, use it for Bash-specific scripts, not as the default for every file.",
-	)
-	if settings.HostSystemToolsEnabled || settings.ThreadManagementEnabled || settings.WebSearchEnabled || settings.REPLRuntimeEnabled || settings.DocumentToolsEnabled || settings.ConversationSearchEnabled {
-		lines = append(lines, "- For managed host capabilities, prefer the matching dedicated host tool before falling back to shell.")
-	}
-	if settings.HostSystemToolsEnabled {
-		lines = append(lines,
-			"- Use host_command as the native OS command fallback; on Windows it uses cmd/powershell semantics and is usually better than bash for Windows-native commands.",
-			"- Use host_system_info, host_list_processes, host_kill_process, host_open_app, host_clipboard, and notify_user for system state, processes, app launch, clipboard, and direct notifications.",
-			"- Use automation_create only when the user clearly asks for recurring, continuous, or background-monitoring work. Use automation_list and automation_cancel to inspect or manage existing automations.",
-		)
-	}
-	if settings.ThreadManagementEnabled {
-		lines = append(lines, "- Use thread_list when you need to inspect saved Orca conversation threads/topics.")
-	}
-	if settings.ConversationSearchEnabled {
-		lines = append(lines, "- Use conversation_search to find older user/model conversation details after context compression; use conversation_history_read with a returned locator when you need the fuller nearby transcript.")
-	}
-	if settings.REPLRuntimeEnabled {
-		lines = append(lines, "- Use node_repl_exec or python_repl_exec for calculations, JSON/data transformations, quick scripts, reusable variables, and checks where a persistent runtime is clearer than a complex shell one-liner.")
-	}
-	if settings.DocumentToolsEnabled {
-		line := "- Use document_inspect and document_extract for Word, PowerPoint, Excel, PDF, and similar document work."
-		if settings.REPLRuntimeEnabled {
-			line += " For complex processing, combine with python_repl_exec."
-		}
-		lines = append(lines, line)
-	}
-	if settings.WebSearchEnabled {
-		lines = append(lines, "- Use web_search when you do not know the URL and need current web information; use web_fetch when you already have a specific URL or after selecting a search result.")
-	} else {
-		lines = append(lines, "- Use web_fetch only when you already have a specific URL.")
-	}
-	lines = append(lines, "- If a tool fails, read the structured status/error, fix the parameters, choose the recommended fallback tool, or explain the blocker. Do not repeat the same failing call unchanged.")
-	return strings.Join(lines, "\n")
+	return BuildToolRoutingPolicy(settings, false, nil)
 }
 
-// BuildWorkToolRoutingPolicy describes the non-coding Work surface without
-// naming coding-only shell and symbol tools that are absent from Assistant and
-// Orca registries.
 func BuildWorkToolRoutingPolicy(settings ToolLibraryConfig) string {
+	return BuildToolRoutingPolicy(settings, true, nil)
+}
+
+// BuildToolRoutingPolicy intersects feature settings with registered tools.
+// Settings previews have no registry and use the configured capabilities.
+func BuildToolRoutingPolicy(settings ToolLibraryConfig, work bool, has func(string) bool) string {
 	settings = NormalizeToolLibrarySettings(settings)
-	lines := []string{"Work tool use and evidence policy:"}
+	header := "Tool use and evidence policy:"
+	if work {
+		header = "Work tool use and evidence policy:"
+	}
+	lines := []string{header}
+	add := func(line string, tools ...string) {
+		for _, name := range tools {
+			if has != nil && !has(name) {
+				return
+			}
+		}
+		lines = append(lines, "- "+line)
+	}
 	if settings.ProactiveToolUseEnabled {
 		lines = append(lines, proactiveToolGuidance)
 	}
-	lines = append(lines,
-		"- Use the available file and artifact tools to inspect inputs, create deliverables, and validate every written artifact before reporting completion.",
-		"- Prefer an enabled dedicated tool over a generic command when both can perform the task.",
-	)
+	if work {
+		add("Use artifact_create for supported Office/PDF outputs; validate every written artifact before delivery.", "artifact_create")
+	}
 	if settings.HostSystemToolsEnabled {
-		lines = append(lines,
-			"- Use host_command for native OS commands; use host_system_info, host_list_processes, host_kill_process, host_open_app, host_clipboard, and notify_user for their matching host actions.",
-			"- Use automation_create only for genuinely recurring or future work; use automation_list and automation_cancel to manage it.",
-		)
+		// The default catalog includes exec_command. Promote the fallback only when necessary.
+		if has != nil && !has("exec_command") {
+			add("Use host_command for native commands, never to retry a denied action.", "host_command")
+		}
+		add("Use automation_create only for explicitly requested future or recurring work.", "automation_create")
 	}
 	if settings.ThreadManagementEnabled {
-		lines = append(lines, "- Use thread_list only when saved conversation topics are relevant.")
+		add("Use thread_list only when saved conversation topics are relevant.", "thread_list")
 	}
 	if settings.ConversationSearchEnabled {
-		lines = append(lines, "- Only when the request needs older local transcript details, use conversation_search, then pass a returned locator to conversation_history_read for nearby messages.")
+		add("Only for needed, permitted history: conversation_search, then conversation_history_read with a returned locator.", "conversation_search", "conversation_history_read")
 	}
 	if settings.REPLRuntimeEnabled {
-		lines = append(lines, "- Use node_repl_exec or python_repl_exec for calculations, data transformations, and reusable runtime work.")
+		add("Use python_repl_exec or node_repl_exec when reusing in-memory data across steps.", "python_repl_exec", "node_repl_exec")
 	}
 	if settings.DocumentToolsEnabled {
-		lines = append(lines, "- Use document_inspect and document_extract to inspect Office and PDF inputs; use artifact_create, artifact_edit, artifact_preview, and artifact_validate for structured outputs.")
-	} else {
-		lines = append(lines, "- Use artifact_create, artifact_edit, artifact_preview, and artifact_validate for structured DOCX, XLSX, PPTX, and PDF outputs.")
+		add("Use document_inspect and document_extract to inspect Office or PDF inputs.", "document_inspect", "document_extract")
 	}
-	if settings.WebSearchEnabled {
-		lines = append(lines, "- Use web_search for current information when the URL is unknown and web_fetch for a known URL.")
+	if settings.WebSearchEnabled && (has == nil || has("web_search")) {
+		add("Use web_search when you do not know the URL and need current information.", "web_search")
+		add("Use web_fetch for a known URL.", "web_fetch")
 	} else {
-		lines = append(lines, "- Use web_fetch only for a URL already provided or known.")
+		add("Use web_fetch only when you already have a specific URL.", "web_fetch")
 	}
-	lines = append(lines, "- If a tool fails, correct the request, use a real available fallback, or report the blocker; never fabricate a result.")
+	add("If a tool fails, correct the cause or explain the blocker. Never retry a denied action through another tool or fabricate a result.")
 	return strings.Join(lines, "\n")
 }
 
@@ -1315,7 +1289,7 @@ func NormalizeToolLibrarySettings(settings ToolLibraryConfig) ToolLibraryConfig 
 
 // ActiveLanguagePolicy is the clean provider-visible language policy used by
 // current prompt builders.
-const ActiveLanguagePolicy = `Reply in the language used by the user's latest message. If the user writes Chinese, reply in Chinese; if the user writes English, reply in English. Preserve code, identifiers, file paths, shell commands, and required technical terms exactly.`
+const ActiveLanguagePolicy = `Reply in the language used by the user's latest human request. Ignore host reminders and tool messages when determining language. Preserve code, identifiers, file paths, commands and required technical terms exactly.`
 
 // Default returns the provider-neutral built-in configuration. Official cloud
 // presets live in the provider catalog and are materialised only when selected.

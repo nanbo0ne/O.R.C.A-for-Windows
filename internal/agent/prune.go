@@ -138,7 +138,13 @@ func prunedToolSummary(m provider.Message, status string) string {
 	if len(refs) == 0 {
 		b.WriteString("No recorded ref; availability unverified. ")
 	} else {
-		b.WriteString("Refs unverified; only if still live and authorized, use read_tool_result (offset=0, may be partial) with ref: ")
+		if name == "read_tool_result" {
+			// Its ref identifies the source, not this page. The paired call
+			// still has the cursor; do not copy search terms from untrusted text.
+			b.WriteString("Refs unverified. If live and authorized, reuse the original read_tool_result call's ref, offset, limit and search. Continue via next_offset or next_search_offset. Recorded refs: ")
+		} else {
+			b.WriteString("Refs unverified; only if still live and authorized, use read_tool_result (offset=0, may be partial) with ref: ")
+		}
 		b.WriteString(strings.Join(refs, ", "))
 		b.WriteString(". ")
 	}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -114,6 +116,199 @@ func TestMediaImageDirectLoop(t *testing.T) {
 	}
 }
 
+func TestMediaImageMixedDirectBatch(t *testing.T) {
+	first, last := mediaTestImage(t), mediaTestImage(t)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	last.Data, last.Size = base64.StdEncoding.EncodeToString(buf.Bytes()), int64(buf.Len())
+	last.Name, last.Path = "last.png", "other-snapshot.png"
+	main := testutil.NewMock("local", testutil.Turn{ToolCalls: []provider.ToolCall{
+		{ID: "first", Name: "view_image", Arguments: `{"path":"sample.png"}`},
+		{ID: "blocked", Name: "view_image", Arguments: `{"path":"denied.png"}`},
+		{ID: "last", Name: "view_image", Arguments: `{"path":"last.png"}`},
+	}}, testutil.Turn{Text: "reported"}, testutil.Turn{Text: "reviewed"}, testutil.Turn{Text: "later"})
+	reg := tool.NewRegistry()
+	reg.Add(NewViewImageTool(mediaTask(main)))
+	sess := NewSession("")
+	a := New(main, reg, sess, Options{}, nil)
+	var approvals []string
+	ctx := WithTaskImageResolver(context.Background(), func(_ context.Context, names []string, _ string) ([]provider.ImageContent, error) {
+		if len(names) != 1 {
+			return nil, errors.New("unexpected grouped approval")
+		}
+		approvals = append(approvals, names[0])
+		switch names[0] {
+		case first.Name:
+			return []provider.ImageContent{first}, nil
+		case last.Name:
+			return []provider.ImageContent{last}, nil
+		default:
+			return nil, errors.New("image_send denied")
+		}
+	})
+	for _, input := range []string{"inspect", "next"} {
+		if err := a.Run(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqs := main.Requests()
+	if len(reqs) < 3 || strings.Join(approvals, ",") != "sample.png,denied.png,last.png" {
+		t.Fatalf("approvals=%v requests=%d", approvals, len(reqs))
+	}
+	for i, req := range reqs {
+		for j, m := range req.Messages {
+			if i == 1 && j == len(req.Messages)-1 {
+				if m.Role != provider.RoleUser || len(m.Images) != 2 || m.Images[0].Data != first.Data || m.Images[1].Data != last.Data {
+					t.Fatal("approved snapshots out of order or missing")
+				}
+			} else if len(m.Images) != 0 {
+				t.Fatal("unexpected image replay")
+			}
+		}
+	}
+	want := map[string]string{"first": "2x1 px", "blocked": "image_send denied", "last": "3x2 px"}
+	for _, m := range sess.Snapshot() {
+		if len(m.Images) != 0 || strings.Contains(m.Content, first.Data) || strings.Contains(m.Content, last.Data) {
+			t.Fatal("image leaked into session")
+		}
+		if m.Role == provider.RoleTool {
+			queued := strings.Contains(m.Content, "[view_image: queued]")
+			if !strings.Contains(m.Content, want[m.ToolCallID]) || queued != (m.ToolCallID != "blocked") ||
+				(!queued && !strings.Contains(m.Content, "[view_image: unavailable]")) {
+				t.Fatalf("wrong tool status: %s", m.Content)
+			}
+			delete(want, m.ToolCallID)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing results: %v", want)
+	}
+}
+
+func TestMediaImageDirectFailureDoesNotReplay(t *testing.T) {
+	img := mediaTestImage(t)
+	var calls, approvals int
+	main := &mediaProvider{stream: func(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		calls++
+		var images []provider.ImageContent
+		var notice bool
+		for _, m := range req.Messages {
+			images = append(images, m.Images...)
+			if m.Role == provider.RoleTool && strings.Contains(m.Content, "not evidence of delivery") {
+				notice = true
+			}
+		}
+		if calls == 2 {
+			if len(images) != 1 || images[0].Data != img.Data || !provider.RequestReplayDisabled(ctx) || !notice {
+				t.Fatal("direct request missing snapshot, conditional notice or replay guard")
+			}
+			return mediaStream(provider.Chunk{Type: provider.ChunkError, Err: provider.NoRequestReplay(errors.New("uncertain image send"))}), nil
+		}
+		if len(images) != 0 {
+			t.Fatal("image replayed outside approved request")
+		}
+		done := provider.Chunk{Type: provider.ChunkDone}
+		if calls == 1 {
+			return mediaStream(provider.Chunk{Type: provider.ChunkToolCall, ToolCall: &provider.ToolCall{
+				ID: "one", Name: "view_image", Arguments: `{"path":"sample.png"}`,
+			}}, done), nil
+		}
+		if !notice {
+			t.Fatal("lost conditional delivery status after failure")
+		}
+		return mediaStream(provider.Chunk{Type: provider.ChunkText, Text: "unverified"}, done), nil
+	}}
+	task := mediaTask(main)
+	task.baseModel = "synthetic/base"
+	reg := tool.NewRegistry()
+	reg.Add(NewViewImageTool(task))
+	a := New(main, reg, NewSession(""), Options{}, nil)
+	ctx := WithTaskImageResolver(context.Background(), func(context.Context, []string, string) ([]provider.ImageContent, error) {
+		approvals++
+		return []provider.ImageContent{img}, nil
+	})
+	if err := a.Run(ctx, "inspect"); !provider.ReplayForbidden(err) || calls != 2 {
+		t.Fatalf("expected one failed image request, calls=%d err=%v", calls, err)
+	}
+	if err := a.Run(ctx, "next"); err != nil || calls != 3 || approvals != 1 {
+		t.Fatalf("unexpected replay: calls=%d approvals=%d err=%v", calls, approvals, err)
+	}
+}
+
+func TestMediaImageDirectTurnBudget(t *testing.T) {
+	view := NewViewImageTool(mediaTask(testutil.NewMock("local")))
+	routed := view.WithMediaRoute(nil)
+	first, end := WithParentTurn(context.Background())
+	defer end()
+	second, done := WithParentTurn(context.Background())
+	defer done()
+	for range 2 {
+		if err := view.direct.reserve(first, 10<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := routed.direct.reserve(first, 1); err == nil {
+		t.Fatal("routed copy reset the 20 MiB turn budget")
+	}
+	for range 8 {
+		if err := routed.direct.reserve(second, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := view.direct.reserve(second, 1); err == nil {
+		t.Fatal("allowed a ninth image")
+	}
+	ctx, stop := WithParentTurn(context.Background())
+	defer stop()
+	var wg sync.WaitGroup
+	accepted := make(chan struct{}, 20)
+	for range 20 {
+		wg.Go(func() {
+			if view.direct.reserve(ctx, 1) == nil {
+				accepted <- struct{}{}
+			}
+		})
+	}
+	wg.Wait()
+	if len(accepted) != 8 {
+		t.Fatalf("concurrent budget accepted %d images", len(accepted))
+	}
+	end()
+	if err := view.direct.reserve(context.WithoutCancel(first), 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expired parent turn: %v", err)
+	}
+}
+
+func TestMediaImageRejectsExtremeDimensions(t *testing.T) {
+	main := testutil.NewMock("local")
+	view := NewViewImageTool(mediaTask(main))
+	img := mediaTestImage(t)
+	raw, err := base64.StdEncoding.DecodeString(img.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, end := WithParentTurn(context.Background())
+	defer end()
+	direct := &directImage{agent: &Agent{prov: main}}
+	ctx = context.WithValue(ctx, directImageKey{}, direct)
+	ctx = WithTaskImageResolver(ctx, func(context.Context, []string, string) ([]provider.ImageContent, error) {
+		return []provider.ImageContent{img}, nil
+	})
+	// Only the IHDR is needed to reject unsafe dimensions before allocation.
+	for _, size := range [][2]uint32{{65536, 1}, {1, 65536}, {8192, 4097}} {
+		binary.BigEndian.PutUint32(raw[16:], size[0])
+		binary.BigEndian.PutUint32(raw[20:], size[1])
+		binary.BigEndian.PutUint32(raw[29:], crc32.ChecksumIEEE(raw[12:29]))
+		img.Data = base64.StdEncoding.EncodeToString(raw)
+		out, err := view.Execute(ctx, []byte(`{"path":"sample.png"}`))
+		if err == nil || !strings.Contains(err.Error(), "dimensions") || out != "" || direct.image.Data != "" || len(main.Requests()) != 0 {
+			t.Fatalf("unexpected delivery for %v: %v", size, err)
+		}
+	}
+}
+
 func TestMediaImageIsolatedVisionAndUsage(t *testing.T) {
 	img := mediaTestImage(t)
 	ctx, cancel := WithParentTurn(context.Background())
@@ -187,7 +382,7 @@ func TestMediaImageIsolatedVisionAndUsage(t *testing.T) {
 		t.Fatal("invalid registration or profile")
 	}
 	out, err := v.Execute(ctx, []byte(`{"path":"sample.png","prompt":"What color?"}`))
-	if err != nil || !strings.Contains(out, "Vision subtask (canonical/vision)") || !strings.Contains(out, "orange pixel") || strings.Contains(out, img.Data) || strings.Contains(out, "private") {
+	if err != nil || !strings.Contains(out, "Vision subtask (canonical/vision)") || !strings.Contains(out, "orange pixel") || strings.Contains(out, img.Data) || strings.Contains(out, "private") || !strings.Contains(out, "isolated analysis: text only") {
 		t.Fatalf("result %q, err=%v", out, err)
 	}
 	if selected != 1 || scoped != 1 || released != 1 || request.RequestID == "" || request.ParentTaskID != turn || request.ConversationID != conversation {
@@ -262,6 +457,7 @@ func TestMediaImageRoutingAndDenials(t *testing.T) {
 	for _, raw := range []string{
 		`{}`, `{"path":"http://example.invalid/x"}`, `{"path":"data:image/png;base64,xxx"}`,
 		`{"path":"a","model":"external"}`, `{"path":"a"}{}`, `{"path":"a","tools":["bash"]}`,
+		`{"path":"a","route":"direct"}`, `{"path":"a","endpoint":"other"}`, `{"path":["a","b"]}`,
 		`{"path":"a","Path":"b"}`, `{"path":"a","path":"b"}`, `{"path":"a "}`,
 	} {
 		if _, err := v.Execute(invalid, []byte(raw)); err == nil {
@@ -318,9 +514,34 @@ func TestMediaImageLegacyAttachments(t *testing.T) {
 	}
 }
 
+func TestMediaImageLegacySnapshotIdentity(t *testing.T) {
+	img := mediaTestImage(t)
+	main := testutil.NewMock("local", testutil.Turn{Text: "ok"})
+	task := mediaTask(main)
+	task.gate = permission.NewGate(permission.New("allow", nil, nil, nil), nil)
+	loads := 0
+	task.imageLoader = func(context.Context, provider.ImageContent) (provider.ImageContent, error) {
+		loads++
+		return img, nil
+	}
+	view := NewViewImageTool(task)
+	ctx := WithTurnImages(context.Background(), []provider.ImageContent{
+		{Path: img.Path, Name: img.Name}, {Path: "other.png", Name: img.Name},
+	})
+	if _, err := view.Execute(ctx, []byte(`{"path":"sample.png"}`)); err == nil || loads != 0 {
+		t.Fatal("ambiguous name reached the loader")
+	}
+	if _, err := view.Execute(ctx, []byte(`{"path":"other.png"}`)); err == nil || loads != 1 || len(main.Requests()) != 0 {
+		t.Fatal("loader substituted an unapproved attachment")
+	}
+	if _, err := view.Execute(ctx, []byte(`{"path":"snapshot.png"}`)); err != nil || loads != 2 || len(main.Requests()) != 1 {
+		t.Fatalf("exact snapshot failed: %v", err)
+	}
+}
+
 func TestMediaImageFailedStreamAndCancellation(t *testing.T) {
 	img := mediaTestImage(t)
-	for _, kind := range []string{"empty", "incomplete", "tool", "error", "canceled", "late approval", "echo", "expired", "oversize"} {
+	for _, kind := range []string{"empty", "incomplete", "tool", "error", "canceled", "late approval", "echo", "expired", "oversize", "length", "content_filter", "tool_calls", "refusal", "repetition_truncation"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, end := WithParentTurn(context.Background())
 			defer end()
@@ -348,6 +569,9 @@ func TestMediaImageFailedStreamAndCancellation(t *testing.T) {
 					return mediaStream(done), nil
 				case "incomplete":
 					return mediaStream(provider.Chunk{Type: provider.ChunkText, Text: "partial"}), nil
+				case "length", "content_filter", "tool_calls", "refusal", "repetition_truncation":
+					return mediaStream(provider.Chunk{Type: provider.ChunkText, Text: "unverified partial"},
+						provider.Chunk{Type: provider.ChunkUsage, Usage: &provider.Usage{FinishReason: kind}}, done), nil
 				case "tool":
 					return mediaStream(provider.Chunk{Type: provider.ChunkToolCallStart}, done), nil
 				case "error":
@@ -364,7 +588,8 @@ func TestMediaImageFailedStreamAndCancellation(t *testing.T) {
 				return nil, nil
 			}}
 			out, err := NewViewImageTool(mediaTask(p)).Execute(ctx, []byte(`{"path":"sample.png"}`))
-			if out != "" || err == nil || strings.Contains(err.Error(), img.Data) || calls > 1 {
+			if out != "" || err == nil || strings.Contains(err.Error(), img.Data) || calls > 1 ||
+				!strings.Contains(err.Error(), "[view_image: unavailable]") || strings.Contains(err.Error(), "unverified partial") {
 				t.Fatalf("out=%q err=%v calls=%d", out, err, calls)
 			}
 			if kind == "error" && !provider.ReplayForbidden(err) {

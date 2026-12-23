@@ -30,6 +30,10 @@ func SetIsolatedProfileHome(home string) error {
 	var protected []string
 	if base, err := os.UserConfigDir(); err == nil {
 		protected = append(protected, filepath.Join(base, "orca"), filepath.Join(base, "deepseek-orca"), filepath.Join(base, "O.R.C.A"))
+		// Capture the sibling beta profile before portable QA redirects APPDATA.
+		if beta := filepath.Join(base, "ORCA beta"); !strings.EqualFold(home, beta) {
+			protected = append(protected, beta)
+		}
 	}
 	if base, err := os.UserHomeDir(); err == nil {
 		protected = append(protected, filepath.Join(base, ".orca"), filepath.Join(base, ".deepseek-orca"), filepath.Join(base, ".env"))

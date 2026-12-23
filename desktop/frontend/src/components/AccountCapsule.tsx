@@ -155,6 +155,7 @@ export function AccountCapsule() {
     }
   }, [refresh]);
 
+  if (status.disabled) return null;
   const label = status.signedIn
     ? status.name || status.email || t("account.signedIn")
     : phase.kind === "waiting" || phase.kind === "starting"

@@ -1,18 +1,22 @@
 package agent
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/promptprofile"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
 )
 
@@ -25,8 +29,137 @@ type savedMessage struct {
 	Usage   *sessionUsage `json:"_orca_usage,omitempty"`
 }
 
+type sessionVersion struct {
+	path string
+	sum  [sha256.Size]byte
+}
+
+// Serialize the check and rename across independent controllers, not just
+// goroutines sharing a Session. Encoding the snapshot stays outside this lock.
+var sessionPublishMu sync.Mutex
+
+var ErrSessionConflict = errors.New("session changed on disk; original preserved")
+
+type sessionRecoveryError struct {
+	path string
+	err  error
+}
+
+func (e *sessionRecoveryError) Error() string {
+	return fmt.Sprintf("save session: original preserved; complete recovery copy at %s: %v", e.path, e.err)
+}
+
+func (e *sessionRecoveryError) Unwrap() error { return e.err }
+
+// SessionConflictRecoveryPath distinguishes a fully written, synced snapshot
+// from a bare version conflict (e.g. a stale attempt to clear a session).
+func SessionConflictRecoveryPath(err error) string {
+	var recovery *sessionRecoveryError
+	if errors.As(err, &recovery) && errors.Is(recovery.err, ErrSessionConflict) {
+		return recovery.path
+	}
+	return ""
+}
+
+func (s *Session) version() sessionVersion {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.disk
+}
+
+func (s *Session) SameDiskVersion(other *Session) bool {
+	v := s.version()
+	return v.path != "" && v == other.version()
+}
+
+func (s *Session) WasSavedAt(path string) bool {
+	return s.version().path == filepath.Clean(path)
+}
+
+// BindCarriedSnapshot handles legacy History -> empty Session.Replace rebuilds.
+// Only try at controller construction: retrying at save time could adopt a file
+// created or edited after the rebuild. A mismatch leaves SaveSnapshot's normal
+// conflict and recovery-copy path intact.
+func (s *Session) BindCarriedSnapshot(path string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	carried := s.carried
+	s.carried = false
+	s.mu.Unlock()
+	if !carried || path == "" {
+		return
+	}
+	loaded, err := LoadSession(path)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disk.path != "" || s.display != nil || !reflect.DeepEqual(s.usage, sessionUsage{}) ||
+		!reflect.DeepEqual(s.Messages, loaded.Messages) {
+		return
+	}
+	// Adopt the complete persisted timeline, including archived display rows,
+	// instead of regenerating it from the reduced model context.
+	s.disk, s.display, s.usage = loaded.disk, loaded.display, loaded.usage
+}
+
+// WithCurrentFile guards destructive rotation against a stale controller.
+func (s *Session) WithCurrentFile(path string, fn func(string) error) error {
+	if path == "" {
+		return nil
+	}
+	if err := config.ValidateProfileDataPath(path); err != nil {
+		return err
+	}
+	sessionPublishMu.Lock()
+	defer sessionPublishMu.Unlock()
+	if err := s.version().validate(path); err != nil {
+		return err
+	}
+	return fn(path)
+}
+
+func (v sessionVersion) validate(path string) error {
+	bound := v.path == filepath.Clean(path)
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		if bound {
+			return ErrSessionConflict
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if !bound {
+		return ErrSessionConflict
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if [sha256.Size]byte(h.Sum(nil)) != v.sum {
+		return ErrSessionConflict
+	}
+	return nil
+}
+
 // Save atomically persists model context and visible conversation together.
 func (s *Session) Save(path string) error {
+	return s.save(path, false)
+}
+
+// SaveSnapshot also protects a newly allocated, previously absent path from
+// an intervening creator. Explicit Save-as operations can choose a new target.
+func (s *Session) SaveSnapshot(path string) error {
+	return s.save(path, true)
+}
+
+func (s *Session) save(path string, snapshot bool) error {
 	if err := config.ValidateProfileDataPath(path); err != nil {
 		return err
 	}
@@ -45,7 +178,8 @@ func (s *Session) Save(path string) error {
 		return fmt.Errorf("create session tmp: %w", err)
 	}
 	tmpPath := tmp.Name()
-	enc := json.NewEncoder(tmp)
+	h := sha256.New()
+	enc := json.NewEncoder(io.MultiWriter(tmp, h))
 	s.mu.Lock()
 	s.ensureDisplayLocked()
 	msgs := append([]provider.Message(nil), s.Messages...)
@@ -77,9 +211,19 @@ func (s *Session) Save(path string) error {
 	}
 	// A failed rename must not fall back to truncating the only good copy.
 	// Both files are siblings; report filter-driver/permission failures intact.
-	if err := fileutil.RenameReplace(tmpPath, path); err != nil {
-		return fmt.Errorf("save session: original preserved; complete recovery copy at %s: %w", tmpPath, err)
+	base := s.version()
+	var check func() error
+	if snapshot || base.path == filepath.Clean(path) {
+		check = func() error { return base.validate(path) }
 	}
+	sessionPublishMu.Lock()
+	defer sessionPublishMu.Unlock()
+	if err := fileutil.RenameReplaceChecked(tmpPath, path, check); err != nil {
+		return &sessionRecoveryError{path: tmpPath, err: err}
+	}
+	s.mu.Lock()
+	s.disk = sessionVersion{filepath.Clean(path), [sha256.Size]byte(h.Sum(nil))}
+	s.mu.Unlock()
 	return nil
 }
 
@@ -101,7 +245,8 @@ func LoadSession(path string) (*Session, error) {
 	// message (e.g. a multi-MiB bash output) can exceed any line-buffer cap, and
 	// Save's json.Encoder has no such limit — a Scanner here made sessions that
 	// saved fine fail to reload.
-	dec := json.NewDecoder(f)
+	h := sha256.New()
+	dec := json.NewDecoder(io.TeeReader(f, h))
 	for {
 		var m savedMessage
 		if err := dec.Decode(&m); err != nil {
@@ -125,6 +270,7 @@ func LoadSession(path string) (*Session, error) {
 	if s.display != nil && len(s.display.ContextIDs) != len(s.Messages) {
 		return nil, fmt.Errorf("display history/context length mismatch")
 	}
+	s.disk = sessionVersion{filepath.Clean(path), [sha256.Size]byte(h.Sum(nil))}
 	return s, nil
 }
 
@@ -272,7 +418,10 @@ func previewSession(path string) (string, int) {
 				}
 				turns++
 				if first == "" {
-					first = strings.TrimSpace(HandoffTask(m.Content))
+					first = strings.TrimSpace(e.DisplayText)
+					if first == "" {
+						first = previewUserText(m.Content)
+					}
 					if r := []rune(first); len(r) > 80 {
 						first = string(r[:77]) + "…"
 					}
@@ -284,7 +433,7 @@ func previewSession(path string) (string, int) {
 		if m.Role == provider.RoleUser {
 			turns++
 			if first == "" {
-				s := strings.TrimSpace(HandoffTask(m.Content))
+				s := previewUserText(m.Content)
 				if r := []rune(s); len(r) > 80 {
 					s = string(r[:77]) + "…"
 				}
@@ -293,6 +442,16 @@ func previewSession(path string) (string, int) {
 		}
 	}
 	return first, turns
+}
+
+func previewUserText(content string) string {
+	text := promptprofile.StripLegacyBlocks(HandoffTask(content))
+	if strings.HasPrefix(text, "[Plan 模式：") {
+		if _, rest, ok := strings.Cut(text, "]\n\n"); ok {
+			text = promptprofile.StripLegacyBlocks(rest)
+		}
+	}
+	return strings.TrimSpace(text)
 }
 
 // ContinueSessionPath returns where a conversation carried into a rebuilt

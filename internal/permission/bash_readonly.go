@@ -145,8 +145,7 @@ func hasAnyArg(args []string, unsafe ...string) bool {
 }
 
 // dangerousBashPatterns are glob-like patterns that match destructive
-// commands. Used only for a UI warning — the deny list is the actual
-// enforcement mechanism.
+// commands. The command policy uses the same warnings for one-shot review.
 var dangerousBashPatterns = []struct {
 	pattern string
 	label   string
@@ -169,8 +168,7 @@ var dangerousBashPatterns = []struct {
 }
 
 // BashDangerWarning returns a short label if subject matches a known
-// dangerous pattern, or "" when the command looks safe. This is a visual
-// hint only — the Policy rules are the authority.
+// dangerous pattern, or "" when no known pattern matches.
 func BashDangerWarning(subject string) string {
 	s := strings.TrimSpace(subject)
 	for _, d := range dangerousBashPatterns {

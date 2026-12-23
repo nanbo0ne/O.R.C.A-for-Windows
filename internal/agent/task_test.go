@@ -223,6 +223,26 @@ func TestTaskToolFiltersTools(t *testing.T) {
 	}
 }
 
+func TestTaskToolSeparatesBrokerFromLocalHistory(t *testing.T) {
+	parent := tool.NewRegistry()
+	for _, name := range []string{"conversation_search", "conversation_history_read", "conversation_read", "automation_history"} {
+		parent.Add(fakeTool{name: name, readOnly: true})
+	}
+	task := &TaskTool{parentReg: parent}
+	for mode, reg := range map[string]*tool.Registry{
+		"default":  task.buildSubReg(nil),
+		"explicit": task.buildSubReg([]string{"conversation_read", "conversation_history_read", "automation_history"}),
+		"planner":  PlannerToolRegistry(parent),
+	} {
+		for _, name := range parent.Names() {
+			want := name == "conversation_history_read" || (name == "conversation_search" && mode != "explicit")
+			if _, ok := reg.Get(name); ok != want {
+				t.Errorf("%s: %s available=%t, want %t", mode, name, ok, want)
+			}
+		}
+	}
+}
+
 // TestTaskToolDefaultsToParentToolsWithoutMetaTools covers the no-whitelist
 // path: the sub-agent inherits parent tools except subagent/skill meta-tools.
 func TestTaskToolDefaultsToParentToolsWithoutMetaTools(t *testing.T) {

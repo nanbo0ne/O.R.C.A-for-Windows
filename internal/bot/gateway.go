@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -865,14 +866,34 @@ func (gw *BotGateway) runTurn(ctx context.Context, adapter Adapter, remoteKey, s
 	state.lastActive = time.Now()
 	gw.mu.Unlock()
 
-	renderSink.ctrl = state.ctrl
+	// RunTurn is synchronous and does not emit TurnDone. Preserve a cancellation
+	// even when a runner returned nil, and never advertise an uncommitted reply.
 	err := state.ctrl.RunTurn(turnCtx, input)
-	target.Emit(event.Event{Kind: event.TurnDone, Err: err})
+	if err == nil {
+		err = turnCtx.Err()
+	}
+	status := state.ctrl.TurnStatus()
+	done := event.Event{Kind: event.TurnDone, TurnID: status.TurnID, Outcome: status.Outcome, Err: err}
+	switch {
+	case errors.Is(err, context.Canceled) || status.Outcome == event.TurnOutcomeCancelled:
+		done.Outcome = event.TurnOutcomeCancelled
+	case err != nil || status.Outcome == event.TurnOutcomeFailed:
+		done.Outcome = event.TurnOutcomeFailed
+	case status.Outcome != event.TurnOutcomeSuccess, renderSink.answer.text == "",
+		renderSink.turnID != "" && renderSink.turnID != status.TurnID:
+		done.Outcome = event.TurnOutcomeInterrupted
+	default:
+		done.FinalItemID, done.FinalMessageID = renderSink.answer.itemID, renderSink.answer.messageID
+	}
+	target.Emit(done)
 	if gw.cfg.AfterTurn != nil {
 		gw.cfg.AfterTurn(state.sessionPath)
 	}
 	if err != nil {
 		gw.logger.Warn("turn error", "remote", remoteKey, "session", sessionKey, "err", err)
+		return
+	}
+	if done.Outcome != event.TurnOutcomeSuccess {
 		return
 	}
 	gw.mu.Lock()

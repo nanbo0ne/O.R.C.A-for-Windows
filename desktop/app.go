@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -66,8 +67,9 @@ const singleInstanceID = product.SingleInstanceID
 // flow the other way: each tab's controller emits to a tabEventSink that
 // forwards events tagged with tabId to the webview via runtime.EventsEmit.
 type App struct {
-	ctx     context.Context
-	monitor workMonitor
+	ctx        context.Context
+	monitor    workMonitor
+	tabRestore sync.WaitGroup
 
 	// mu protects the tab map, tabOrder, activeTabID, and per-tab fields that are read
 	// from bound methods. All bound methods that touch a controller use activeCtrl().
@@ -81,6 +83,7 @@ type App struct {
 	modelMigrationErr      string
 	modelMigrationProjects map[string]string
 	modelMigrationSnapshot *desktopModelSnapshot
+	qaTabsPath             string
 	readyHook              func()
 	runtimeSwitchHook      func(RuntimeSwitchProgress)
 	toolLibraryRevision    uint64 // protected by mu; only published after saving
@@ -351,13 +354,20 @@ func (a *App) Platform() string {
 // off the initialization in a background goroutine so the webview loads immediately.
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.startOrcaAccount()
+	if !qaEnabled() {
+		a.startOrcaAccount()
+	}
 	hosttools.SetAutomationWorkAdmission(a.beginAppWork)
 	installSystemQuitHook()
 	a.startTray()
-	a.startInstallerShutdownListener()
+	if !qaEnabled() {
+		a.startInstallerShutdownListener()
+	}
 
-	go a.restoreOrBuildTabs()
+	a.tabRestore.Go(a.restoreOrBuildTabs)
+	if qaEnabled() {
+		return
+	}
 	go a.whaleStackRefreshOnStartup()
 	go a.startDesktopBotGatewayOnStartup()
 	go a.runWelcomeSuggestionScheduler()
@@ -422,6 +432,9 @@ func (a *App) RestartApp() error {
 	args = append(args, restartWaitArgPrefix+"1800")
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Dir(exe)
+	if qaEnabled() {
+		cmd.Env = qaRestartEnv
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -471,6 +484,46 @@ func backgroundRestoreShouldMaximise(goos string, wasMaximised bool) bool {
 	return wasMaximised && !backgroundCloseUsesApplicationHide(goos)
 }
 
+// Collapse duplicate owners, not transcripts. Keep the selected entry's pin
+// and preferences, otherwise prefer a pinned entry over an unbound one.
+func (f *desktopTabsFile) reconcileMainTabs(mainID string) error {
+	if mainID == "" {
+		return nil
+	}
+	owner, copies := -1, 0
+	for i, entry := range f.Tabs {
+		if entry.Scope != scopeAutomation || strings.TrimSpace(entry.TopicID) != mainID {
+			continue
+		}
+		copies++
+		if owner < 0 || (f.Tabs[owner].ID != f.ActiveTab &&
+			(entry.ID == f.ActiveTab || (f.Tabs[owner].SessionPath == "" && entry.SessionPath != ""))) {
+			owner = i
+		}
+	}
+	if copies < 2 {
+		return nil
+	}
+	// Preserve all pins, goals and unknown fields before the first automatic
+	// save. Never overwrite an earlier recovery file or rewrite a segment.
+	if f.modelMigrationSnapshot == nil || len(f.modelMigrationSnapshot.raw) == 0 {
+		return fmt.Errorf("missing original tab state for Orca recovery")
+	}
+	backup := filepath.Join(desktopConfigDir(), tabsFileName+".pre-single-orca-"+newTabID()+".bak")
+	if err := replaceDesktopModelSnapshot(backup, nil, f.modelMigrationSnapshot.raw); err != nil {
+		return fmt.Errorf("back up duplicate Orca tabs: %w", err)
+	}
+	kept := f.Tabs[:0]
+	for i, entry := range f.Tabs {
+		if i != owner && entry.Scope == scopeAutomation && strings.TrimSpace(entry.TopicID) == mainID {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.Tabs = kept
+	return nil
+}
+
 // restoreOrBuildTabs restores the tabs from the last session, or creates a
 // default independent-workspace tab on first launch.
 func (a *App) restoreOrBuildTabs() {
@@ -481,9 +534,12 @@ func (a *App) restoreOrBuildTabs() {
 	}
 	startupConfig := *cfg
 	ctx := a.ctx
-	ensureWorkspace()
-	leakedTestTopics := a.cleanupLeakedBootReviewSessions()
-	if assistantMemoryFeatureAvailable("") {
+	var leakedTestTopics map[string]struct{}
+	if !qaEnabled() {
+		ensureWorkspace()
+		leakedTestTopics = a.cleanupLeakedBootReviewSessions()
+	}
+	if !qaEnabled() && assistantMemoryFeatureAvailable("") {
 		defer func() { a.schedulePendingAssistantMemories() }()
 	}
 
@@ -497,7 +553,16 @@ func (a *App) restoreOrBuildTabs() {
 	}
 	i18n.DetectLanguage(lang)
 
-	f := loadTabsFile()
+	var f desktopTabsFile
+	if qaEnabled() {
+		f, err = a.loadQATabs()
+		if err != nil {
+			a.stopDesktopModelStartup(err)
+			return
+		}
+	} else {
+		f = loadTabsFile()
+	}
 	if migrateMimoCredentialsV10(&startupConfig, f) {
 		// Re-read the process-visible credentials after the one-time split so the
 		// controllers built below never observe the legacy shared key.
@@ -508,8 +573,14 @@ func (a *App) restoreOrBuildTabs() {
 		}
 		startupConfig = *cfg
 	}
-	a.migrateDesktopModels(&f, &startupConfig)
-	normalizeLegacyMimoDesktopState(&startupConfig, &f, currentMimoCredentialSource())
+	if !qaEnabled() {
+		a.migrateDesktopModels(&f, &startupConfig)
+		normalizeLegacyMimoDesktopState(&startupConfig, &f, currentMimoCredentialSource())
+	}
+	if err := f.reconcileMainTabs(mainAutomationTopic.ID); err != nil {
+		a.stopDesktopModelStartup(err)
+		return
+	}
 	if len(leakedTestTopics) > 0 {
 		kept := f.Tabs[:0]
 		for _, entry := range f.Tabs {
@@ -541,19 +612,25 @@ func (a *App) restoreOrBuildTabs() {
 			a.trackDesktopModelTabRestore(entry, id)
 			a.mu.Unlock()
 
+			var forkErr error
+			if entry.Scope == scopeAutomation && (mainAutomationTopic.ID == "" || strings.TrimSpace(entry.TopicID) != mainAutomationTopic.ID) {
+				entry.Mode, entry.ToolApprovalMode = "", ""
+				forkErr = recoverPinnedAutomationFork(&entry, mainAutomationTopic.ID)
+				if forkErr == nil {
+					entry.Scope = "global"
+				}
+			}
 			var tab *WorkspaceTab
-			if entry.Scope == scopeAutomation && strings.TrimSpace(entry.TopicID) != strings.TrimSpace(mainAutomationTopic.ID) {
-				topicID := strings.TrimSpace(entry.TopicID)
-				if topicID == "" {
-					topicID = newTopicID()
+			if forkErr != nil {
+				// Keep the original pin for retry. Never boot an unverified
+				// transcript or replace it with a blank independent session.
+				tab = &WorkspaceTab{
+					ID: id, Scope: scopeAutomation, WorkspaceRoot: entry.WorkspaceRoot,
+					TopicID: entry.TopicID, TopicTitle: forkTopicTitle(automationMainTopicTitle),
+					ReadOnly: true, StartupErr: forkErr.Error(), disabledMCP: map[string]ServerView{},
 				}
-				workspaceRoot := independentWorkspaceRoot(topicID)
-				if root, err := ensureIndependentWorkspaceRoot(topicID); err == nil {
-					workspaceRoot = root
-				}
-				tab = a.createTabEntryWithID("global", workspaceRoot, topicID, id)
 			} else if entry.Scope == scopeAutomation {
-				tab = a.createTabEntryWithID(scopeAutomation, automationWorkspaceRoot(), entry.TopicID, id)
+				tab = a.createTabEntryWithID(scopeAutomation, automationWorkspaceRoot(), mainAutomationTopic.ID, id)
 			} else if entry.Scope == "project" {
 				tab = a.createTabEntryWithID(entry.Scope, entry.WorkspaceRoot, entry.TopicID, id)
 			} else {
@@ -568,7 +645,7 @@ func (a *App) restoreOrBuildTabs() {
 				tab = a.createTabEntryWithID("global", workspaceRoot, topicID, id)
 			}
 			tab.model = entry.Model
-			if tab.Scope == scopeAutomation {
+			if tab.Scope == scopeAutomation && !tab.ReadOnly {
 				requested := strings.TrimSpace(startupConfig.Bot.Model)
 				if requested == "" {
 					requested = strings.TrimSpace(entry.Model)
@@ -586,7 +663,7 @@ func (a *App) restoreOrBuildTabs() {
 			}
 			tab.askWorkflow = entry.AskWorkflow
 			tab.stepThinking = entry.StepThinking
-			if tab.Scope == scopeAutomation {
+			if tab.Scope == scopeAutomation && !tab.ReadOnly {
 				tab.promptMode = promptModeOrca
 				if startupConfig.Desktop.AutomationFullAccess {
 					tab.toolApprovalMode = control.ToolApprovalYolo
@@ -601,7 +678,9 @@ func (a *App) restoreOrBuildTabs() {
 			a.tabs[tab.ID] = tab
 			a.tabOrder = append(a.tabOrder, tab.ID)
 			a.mu.Unlock()
-			toBuild = append(toBuild, tab)
+			if forkErr == nil {
+				toBuild = append(toBuild, tab)
+			}
 		}
 		a.mu.Lock()
 		if _, ok := a.tabs[f.ActiveTab]; ok {
@@ -727,14 +806,16 @@ func (a *App) persistConversationPrefs(tabID string, tab *WorkspaceTab) {
 
 func (a *App) snapshotAllTabs() {
 	a.mu.RLock()
-	tabs := make([]*WorkspaceTab, 0, len(a.tabs))
+	controllers := make([]*control.Controller, 0, len(a.tabs))
 	for _, t := range a.tabs {
-		tabs = append(tabs, t)
+		if t.Ctrl != nil {
+			controllers = append(controllers, t.Ctrl)
+		}
 	}
 	a.mu.RUnlock()
-	for _, t := range tabs {
-		if t.Ctrl != nil {
-			_ = t.Ctrl.Snapshot()
+	for _, ctrl := range controllers {
+		if err := ctrl.Snapshot(); err != nil {
+			slog.Warn("background: could not save conversation", "err", err)
 		}
 	}
 }
@@ -760,31 +841,66 @@ func (a *App) shutdown(context.Context) {
 	}
 	a.stopTray()
 
+	type closingTab struct {
+		ctrl   *control.Controller
+		memory assistantMemoryCandidate
+	}
 	a.mu.RLock()
-	tabs := make([]*WorkspaceTab, 0, len(a.tabs))
+	tabs := make([]closingTab, 0, len(a.tabs))
 	for _, t := range a.tabs {
-		tabs = append(tabs, t)
+		tabs = append(tabs, closingTab{t.Ctrl, a.assistantMemoryCandidateForTabLocked(t)})
 	}
 	a.mu.RUnlock()
+
+	// Cancel all controllers before waiting: a coordinator can be waiting on
+	// another tab. Wails already cancelled the UI context, so share a bounded
+	// drain deadline across the tabs and snapshot after the final tool events.
 	for _, t := range tabs {
-		if assistantMemoryAvailable() && usesAssistantMemory(currentTabPromptMode(t)) {
-			sessionPath := strings.TrimSpace(t.SessionPath)
-			if sessionPath == "" && t.Ctrl != nil {
-				sessionPath = strings.TrimSpace(t.Ctrl.SessionPath())
-			}
-			a.markAssistantMemoryPendingForCandidate(assistantMemoryCandidate{
-				SessionPath:   sessionPath,
-				TopicID:       strings.TrimSpace(t.TopicID),
-				WorkspaceRoot: strings.TrimSpace(t.WorkspaceRoot),
-				PromptMode:    currentTabPromptMode(t),
-				Model:         strings.TrimSpace(t.model),
-			}, false)
-		}
-		if t.Ctrl != nil {
-			_ = t.Ctrl.Snapshot()
-			t.Ctrl.Close()
+		if t.ctrl != nil {
+			t.ctrl.Retire()
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, t := range tabs {
+		if t.ctrl != nil && !finishRetiredController(ctx, t.ctrl) {
+			continue
+		}
+		if assistantMemoryAvailable() && usesAssistantMemory(t.memory.PromptMode) {
+			a.markAssistantMemoryPendingForCandidate(t.memory, false)
+		}
+	}
+}
+
+// finishRetiredController returns true only for a final, current snapshot.
+func finishRetiredController(ctx context.Context, ctrl *control.Controller) bool {
+	save := func() bool {
+		recovery, err := ctrl.SnapshotForClose()
+		if err != nil {
+			slog.Warn("shutdown: could not save conversation", "err", err)
+			return false
+		}
+		if recovery != "" {
+			slog.Warn("shutdown: preserved conflicting conversation", "recovery", recovery)
+			return false
+		}
+		return true
+	}
+	if err := ctrl.WaitIdle(ctx); err != nil {
+		// Close waits indefinitely for jobs. Take a best-effort snapshot now
+		// and leave cleanup with the job instead of blocking the whole app.
+		slog.Warn("shutdown: work still draining at snapshot", "err", err)
+		save()
+		go func() {
+			_ = ctrl.WaitIdle(context.Background())
+			save()
+			ctrl.Close()
+		}()
+		return false
+	}
+	ok := save()
+	ctrl.Close()
+	return ok
 }
 
 // domReady is called (via OnDomReady) after the webview finishes loading its DOM
@@ -1377,6 +1493,9 @@ func (a *App) Compact() error {
 // controller existed: still starting, or failed to start. Silently returning
 // nil here swallowed the click with no feedback (#3938).
 func workspaceNotReadyErr(tab *WorkspaceTab) error {
+	if qaEnabled() && tab != nil && tab.Ready && tab.StartupErr == "" && tab.Ctrl == nil {
+		return errQALocalModel
+	}
 	if tab != nil && strings.TrimSpace(tab.StartupErr) != "" {
 		return fmt.Errorf("workspace failed to start: %s", tab.StartupErr)
 	}
@@ -1646,6 +1765,29 @@ func (a *App) Fork(turn int) (TabMeta, error) {
 		a.mu.RUnlock()
 		return TabMeta{}, nil
 	}
+	if sourceTab.Scope == scopeAutomation {
+		state, err := sourceTab.replacementStateLocked(0)
+		child := &WorkspaceTab{
+			Scope:            "global",
+			TopicID:          newTopicID(),
+			TopicTitle:       forkTopicTitle(sourceTab.TopicTitle),
+			model:            sourceTab.model,
+			effort:           cloneStringPtr(sourceTab.effort),
+			mode:             "normal",
+			toolApprovalMode: control.ToolApprovalAsk,
+			promptMode:       normalizeProductPromptMode(promptModeCoding, false),
+			disabledMCP:      map[string]ServerView{},
+		}
+		root := sourceTab.WorkspaceRoot
+		a.mu.RUnlock()
+		if err != nil {
+			return TabMeta{}, err
+		}
+		if err := a.forkAutomationPrefix(sourceTab, state, root, turn, child); err != nil {
+			return TabMeta{}, err
+		}
+		return a.openForkTab(child)
+	}
 	scope := sourceTab.Scope
 	workspaceRoot := sourceTab.WorkspaceRoot
 	sourceWorkspaceRoot := sourceTab.WorkspaceRoot
@@ -1689,10 +1831,7 @@ func (a *App) Fork(turn int) (TabMeta, error) {
 		return TabMeta{}, err
 	}
 
-	a.mu.Lock()
-	tabID := a.newUniqueTabIDLocked()
-	tab := &WorkspaceTab{
-		ID:            tabID,
+	return a.openForkTab(&WorkspaceTab{
 		Scope:         scope,
 		WorkspaceRoot: workspaceRoot,
 		TopicID:       topicID,
@@ -1703,12 +1842,25 @@ func (a *App) Fork(turn int) (TabMeta, error) {
 		mode:          mode,
 		disabledMCP:   disabledMCP,
 		mcpOrder:      mcpOrder,
-	}
+	})
+}
+
+func (a *App) openForkTab(tab *WorkspaceTab) (TabMeta, error) {
+	a.mu.Lock()
+	tabID := a.newUniqueTabIDLocked()
+	tab.ID = tabID
 	tab.sink = &tabEventSink{tabID: tabID, app: a}
 	a.tabs[tabID] = tab
 	a.tabOrder = append(a.tabOrder, tabID)
+	previous := a.activeTabID
 	a.setActiveTabLocked(tabID)
-	a.saveTabsLocked()
+	if err := a.saveTabsLocked(); err != nil {
+		a.setActiveTabLocked(previous)
+		delete(a.tabs, tabID)
+		a.removeTabOrderLocked(tabID)
+		a.mu.Unlock()
+		return TabMeta{}, err
+	}
 	meta := a.tabMeta(tab, true)
 	a.mu.Unlock()
 
@@ -1731,26 +1883,8 @@ func migrateForkSessionToWorkspace(sessionPath, sourceWorkspaceRoot, workspaceRo
 	if err != nil {
 		return "", err
 	}
-	copied := map[string]string{}
-	var attachmentErr error
-	loaded.RelocateImages(func(imagePath string) string {
-		if next, ok := copied[imagePath]; ok {
-			return next
-		}
-		source := imagePath
-		if sourceWorkspaceRoot != "" && !filepath.IsAbs(source) {
-			source = filepath.Join(sourceWorkspaceRoot, filepath.FromSlash(source))
-		}
-		next, err := control.SaveAttachmentFileAt(source, workspaceRoot)
-		if err != nil {
-			attachmentErr = fmt.Errorf("copy fork attachment %s: %w", imagePath, err)
-			return imagePath
-		}
-		copied[imagePath] = next
-		return next
-	})
-	if attachmentErr != nil {
-		return "", attachmentErr
+	if err := copyForkAttachments(loaded, sourceWorkspaceRoot, workspaceRoot); err != nil {
+		return "", err
 	}
 	targetPath := filepath.Join(targetDir, filepath.Base(sessionPath))
 	if _, err := os.Stat(targetPath); err == nil {
@@ -2281,6 +2415,11 @@ func (a *App) RemoveWorkspace(dir string) error {
 		return fmt.Errorf("workspace path is required")
 	}
 	dir = normalizeProjectRoot(dir)
+	if qaEnabled() {
+		if err := checkQAStateTarget(workspaceStatePath()); err != nil {
+			return err
+		}
+	}
 	forgetWorkspace(dir)
 	if err := removeProject(dir); err != nil {
 		return err
@@ -2290,6 +2429,11 @@ func (a *App) RemoveWorkspace(dir string) error {
 	if loadWorkspace() == dir {
 		if remaining := loadProjectsFile(); len(remaining.Projects) > 0 {
 			// Fall back to the first remaining project
+			if qaEnabled() {
+				if err := validateQAWorkspace(remaining.Projects[0].Root); err != nil {
+					return err
+				}
+			}
 			saveWorkspace(remaining.Projects[0].Root)
 		} else {
 			// No projects left; clear the active pointer entirely
@@ -2312,6 +2456,9 @@ func migrateLegacyWorkspacesIntoProjects() {
 	}
 	changed := false
 	for _, path := range legacy {
+		if qaEnabled() && validateQAWorkspace(path) != nil {
+			continue
+		}
 		root := normalizeProjectRoot(path)
 		if root == "" || seen[root] {
 			continue
@@ -2334,6 +2481,14 @@ func workspaceName(path string) string {
 }
 
 func (a *App) SwitchWorkspace(dir string) (string, error) {
+	if qaEnabled() {
+		if dir == "" {
+			dir = filepath.Join(qaProfileRoot, "workspace")
+		}
+		if err := validateQAWorkspace(dir); err != nil {
+			return "", err
+		}
+	}
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -2351,7 +2506,9 @@ func (a *App) SwitchWorkspace(dir string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("%s is not a directory", dir)
 	}
-	saveWorkspace(dir)
+	if !qaEnabled() {
+		saveWorkspace(dir)
+	}
 
 	// Open a registered topic so the new workspace appears in the project tree
 	// immediately instead of only existing as an in-memory tab.
@@ -2912,6 +3069,9 @@ func (a *App) invalidateSessionInfoCache() {
 }
 
 func (a *App) BalanceForTab(tabID string) BalanceInfo {
+	if qaEnabled() {
+		return BalanceInfo{}
+	}
 	key, ctrl := a.balanceTarget(tabID)
 	if ctrl == nil {
 		return BalanceInfo{}
@@ -3498,29 +3658,6 @@ func conversationMemoryProfile(mode string) string {
 
 func usesAssistantMemory(mode string) bool {
 	return mode == promptModeAssistant || mode == promptModeOrca
-}
-
-func resumeWithControllerSystem(ctrl *control.Controller, carried []provider.Message, path string, previous ...*control.Controller) {
-	if ctrl == nil {
-		return
-	}
-	if len(carried) == 0 {
-		if path != "" {
-			ctrl.SetSessionPath(path)
-		}
-		return
-	}
-	messages := append([]provider.Message(nil), ctrl.History()...)
-	for _, message := range carried {
-		if message.Role != provider.RoleSystem {
-			messages = append(messages, message)
-		}
-	}
-	session := &agent.Session{Messages: messages}
-	if len(previous) > 0 && previous[0] != nil {
-		session = previous[0].SessionWithContext(messages)
-	}
-	ctrl.Resume(session, path)
 }
 
 // CommandInfo describes one available slash command for the composer's "/" menu.
@@ -4776,6 +4913,9 @@ func (a *App) ModelsForTab(tabID string) []ModelInfo {
 	metadataStore := modelmeta.Load("")
 	for i := range cfg.Providers {
 		p := &cfg.Providers[i]
+		if qaEnabled() && !qaLocalProvider(p) {
+			continue
+		}
 		if p.Kind == accountProviderKind {
 			if a.account != nil {
 				if info, ok := a.account.modelInfo(p.Name, curModel); ok {
@@ -4890,7 +5030,8 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		return nil
 	}
 	a.mu.RLock()
-	alreadyCurrent := name == tab.model
+	qaManual := qaEnabled() && !onlyEmpty && tab.Scope != scopeAutomation
+	alreadyCurrent := name == tab.model && (!qaManual || tab.Ctrl != nil)
 	reconfiguring := tab.runtimeReconfiguring
 	a.mu.RUnlock()
 	if alreadyCurrent && !reconfiguring {
@@ -4911,12 +5052,17 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	}
 	tab.runtimeMu.Lock()
 	defer tab.runtimeMu.Unlock()
-	success := false
-	defer func() { a.finishTabRuntimeReconfigure(tab, generation, success) }()
+	restoreQA := qaManual && state.ctrl == nil
+	success, delegated := false, false
+	defer func() {
+		if !delegated {
+			a.finishTabRuntimeReconfigure(tab, generation, success)
+		}
+	}()
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
-	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || name == tab.model {
+	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || (name == tab.model && !restoreQA) {
 		success = true
 		return nil
 	}
@@ -4940,6 +5086,11 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		return fmt.Errorf("model %q is not available because provider %q is not added", name, entry.Name)
 	}
 	name = entry.Name + "/" + entry.Model
+	if restoreQA {
+		// The pinned-session rebuild owns completion of this generation.
+		delegated = true
+		return a.rebuildSettingsTabLocked(tab, generation, name)
+	}
 	effortOverride := compatibleTabEffort(entry, tab.effort)
 
 	var carried []provider.Message
@@ -5015,6 +5166,9 @@ func (a *App) EffortForTab(tabID string) EffortInfo {
 // Only probe an already configured local catalog on an explicit picker open.
 // WhaleStack refreshes through the revision-checked signed-in account path.
 func (a *App) RefreshEffortCatalog(tabID string) error {
+	if qaEnabled() {
+		return nil
+	}
 	entry, source, err := a.providerEffortForTab(tabID)
 	if err != nil || entry.Name == whaleStackProvider || entry.Kind != "openai" || source == "" || entry.APIKey() != "" {
 		return err

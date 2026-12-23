@@ -33,7 +33,7 @@ func captureCatalog(t *testing.T, profile string) []provider.ToolSchema {
 	t.Setenv("ORCA_FIXTURE_KEY", "synthetic-only")
 	dir := robustTempDir(t)
 	t.Chdir(dir)
-	seen := make(chan []provider.ToolSchema, 1)
+	seen := make(chan []provider.ToolSchema, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
@@ -63,6 +63,14 @@ func captureCatalog(t *testing.T, profile string) []provider.ToolSchema {
 		default:
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if len(seen) == 1 {
+			fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"discovery","type":"function","index":0,"function":{"name":"tool_search","arguments":"{\"query\":\"bash\",\"limit\":1}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`)
+			return
+		}
 		fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}
 
 data: [DONE]
@@ -133,8 +141,20 @@ api_key_env = "ORCA_FIXTURE_KEY"
 				t.Errorf("not exposed to the model: %s", name)
 			}
 		}
-		if slices.Contains(names, "conversation_dispatch") != (profile == RuntimeProfileOrca) || slices.Contains(names, "bash") != (profile == RuntimeProfileCoding) || slices.Contains(names, "extract_zip") {
-			t.Error("incorrect profile boundary")
+		if slices.Contains(names, "conversation_dispatch") != (profile == RuntimeProfileOrca) || slices.Contains(names, "bash") || slices.Contains(names, "extract_zip") {
+			t.Error("incorrect initial tool surface")
+		}
+		if slices.Contains(ctrl.ToolNames(), "bash") != (profile == RuntimeProfileCoding) {
+			t.Error("wrong Bash registration")
+		}
+		select {
+		case after := <-seen:
+			found := slices.ContainsFunc(after, func(s provider.ToolSchema) bool { return s.Name == "bash" })
+			if found != (profile == RuntimeProfileCoding) {
+				t.Error("discovery must expose Bash only to coding sessions")
+			}
+		default:
+			t.Fatal("no follow-up request after tool_search")
 		}
 		return schemas
 	default:

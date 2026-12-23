@@ -159,6 +159,8 @@ export const en = {
 
   // tab bar
   "tabBar.closeTab": "Close tab",
+  "tabBar.closeLast": "Open another session before closing the last one.",
+  "tabBar.closeFailed": "Could not close this session. Please try again.",
   "tabBar.closeOtherTabs": "Close other tabs",
   "tabBar.closeTabsToRight": "Close tabs to right",
   "tabBar.newSession": "New session",
@@ -1056,6 +1058,9 @@ export const en = {
   "activity.workflowResult": "Batch results received",
   "activity.tools": "Checking available tools",
   "activity.toolsResult": "Tool inventory received",
+  "tool.commandPurpose": "Purpose: {purpose}",
+  "tool.commandArchived": "Retained {n} bytes",
+  "tool.commandLost": "Warning: {n} bytes of output lost in total",
   "tool.commandRunning": "running",
   "tool.commandExit": "exit code {n}",
   "tool.moreOutput": "more output",
@@ -1546,6 +1551,9 @@ export const en = {
   "settings.providerKey": "Key",
   "settings.providerKeyOptional": "Key",
   "settings.providerKeyPlaceholder": "Enter API key (saved globally)",
+  "settings.qaProviderKey": "Enter API key (saved in QA only)",
+  "settings.qaProviderKeepKey": "Leave blank to keep the key. Re-enter it for a new endpoint.",
+  "settings.qaProviderEnvHint": "Leave blank for a separate key. Reusing a name shares the key; updates affect all providers using it.",
   "settings.testFetchModels": "Test and fetch models",
   "settings.testFetchModelsHint": "Uses the API address and key above to verify the connection and fill the model list.",
   "settings.manualModels": "Model list",

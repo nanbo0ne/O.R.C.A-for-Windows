@@ -334,7 +334,7 @@ func (a *App) buildController(ctx context.Context, opts boot.Options, ownerTabID
 	// through its own catalog (llama.cpp: meta.n_ctx). Probe once when the
 	// stored metadata has none, so the context gauge has a denominator without
 	// requiring a manual model-list refresh.
-	opts.ProbeMissingContext = true
+	opts.ProbeMissingContext = !qaEnabled()
 	trustedComputerUse := false
 	prepare := opts.PrepareRuntimeProviders
 	opts.PrepareRuntimeProviders = func(ctx context.Context, cfg *config.Config, model string) ([]config.ProviderEntry, error) {
@@ -346,6 +346,11 @@ func (a *App) buildController(ctx context.Context, opts boot.Options, ownerTabID
 			if err != nil {
 				return nil, err
 			}
+		}
+		// A portable preview must not fetch a runtime in the background,
+		// including after the first settings save enables project indexing.
+		if qaEnabled() {
+			cfg.Codegraph.AutoInstall = false
 		}
 		local, err := a.prepareLocalRuntimeProviders(ctx, cfg, model)
 		return append(providers, local...), err
