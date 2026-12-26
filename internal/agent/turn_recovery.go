@@ -91,17 +91,19 @@ func commandApproval(ctx context.Context, permit toolPermit, c provider.ToolCall
 	}), false
 }
 
-// The display caption and JSON key ordering do not change the action.
-// Keep the exact command, shell, path, timeout and any other inputs intact.
+// Formatting and the exec_command caption do not change the action.
+// Never let float64 rounding turn a corrected cursor into a repeat.
 func failedAction(c provider.ToolCall) string {
-	if c.Name != "exec_command" || len(c.Arguments) > 16<<10 {
+	if len(c.Arguments) > 16<<10 {
 		return c.Arguments
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(c.Arguments), &fields) != nil || fields == nil {
+	fields, ok := progressArgs(c.Arguments)
+	if !ok {
 		return c.Arguments
 	}
-	delete(fields, "description")
+	if c.Name == "exec_command" {
+		delete(fields, "description")
+	}
 	b, err := json.Marshal(fields)
 	if err != nil {
 		return c.Arguments
@@ -168,15 +170,21 @@ func (u *unchangedFailures) observe(calls []provider.ToolCall, out []toolOutcome
 	// Count one completed provider round, never individual parallel refusals.
 	deniedBy := out[0].deniedBy
 	for i, c := range calls {
+		rejected := !out[i].blocked && strings.HasPrefix(out[i].errMsg, rejectedArgs)
 		poll := c.Name == "job_output" || c.Name == "write_stdin" || c.Name == "wait"
-		if out[i].errMsg == "" || out[i].drained || (poll && out[i].deniedBy == nil) {
+		if out[i].errMsg == "" || out[i].drained || (poll && !rejected && out[i].deniedBy == nil) {
 			*u = unchangedFailures{}
 			return
 		}
 		if out[i].deniedBy == nil || (deniedBy != nil && !deniedBy.matches(*out[i].deniedBy)) {
 			deniedBy = nil
 		}
-		action, reason := failedAction(c), out[i].errMsg
+		// A preflight rejection has no execution target. Changing values
+		// without addressing the same structural error is not progress.
+		action, reason := "", out[i].errMsg
+		if !rejected {
+			action = failedAction(c)
+		}
 		if path, ok := unavailableRead(c, out[i]); ok {
 			action = path
 			if out[i].pathMissing {

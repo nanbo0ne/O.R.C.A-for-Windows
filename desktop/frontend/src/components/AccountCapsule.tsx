@@ -37,7 +37,7 @@ export function AccountCapsule() {
   }, []);
 
   const refresh = useCallback(() => {
-    const generation = statusGeneration.current;
+    const generation = ++statusGeneration.current;
     void app.WhaleStackStatus().then((next) => {
       if (generation === statusGeneration.current) setStatus(next ?? { signedIn: false });
     }).catch(() => undefined);
@@ -154,6 +154,16 @@ export function AccountCapsule() {
       setPhase({ kind: "failed", message: err instanceof Error ? err.message : String(err) });
     }
   }, [refresh]);
+
+  useEffect(() => {
+    if (status.disabled) return;
+    const openAccount = () => {
+      if (status.signedIn) setOpen(true);
+      else void startSignIn();
+    };
+    window.addEventListener("orca:open-account", openAccount);
+    return () => window.removeEventListener("orca:open-account", openAccount);
+  }, [status.disabled, status.signedIn, startSignIn]);
 
   if (status.disabled) return null;
   const label = status.signedIn

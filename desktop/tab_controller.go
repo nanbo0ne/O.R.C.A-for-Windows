@@ -84,6 +84,7 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 		})
 	}
 	// Observe the very config boot uses, including project overrides.
+	opts.OfflineWhenUnconfigured = true
 	prepare := opts.PrepareRuntimeProviders
 	opts.PrepareRuntimeProviders = func(ctx context.Context, cfg *config.Config, model string) ([]config.ProviderEntry, error) {
 		if qaEnabled() {
@@ -92,8 +93,12 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 			}
 		} else {
 			runtime, _ := a.desktopModelCatalog(cfg)
-			if _, ok := runtime.ResolveExactModel(model); !ok {
+			entry, ok := runtime.ResolveExactModel(model)
+			if !ok {
 				return nil, boot.ErrUnknownModel
+			}
+			if !modelProviderAccessAllowed(providerAccessSet(runtime.Desktop.ProviderAccess), entry.Name) {
+				return nil, errDesktopModelNotConnected
 			}
 			*cfg = *runtime
 		}
@@ -109,6 +114,7 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 		return tabControllerBuild{}, err
 	}
 	a.bindControllerDisplayRecorder(ctrl)
+	a.bindStudioJobs(tab, ctrl)
 	ctrl.EnableInteractiveApproval()
 	built.ctrl = ctrl
 	return built, nil

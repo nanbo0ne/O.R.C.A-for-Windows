@@ -207,15 +207,24 @@ base_url = "https://example.invalid"
 model = "x"
 api_key_env = "DEEPSEEK_ORCA_TEST_KEY_UNSET"
 `)
-	ctrl, err := Build(context.Background(), Options{RuntimeProfile: RuntimeProfileOrca, WorkspaceRoot: dir})
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	defer ctrl.Close()
-	sys := systemMessage(ctrl.History())
-	for _, want := range []string{"You are Orca, the fixed control conversation", "conversation_dispatch", "conversation_wait"} {
-		if !strings.Contains(sys, want) {
-			t.Fatalf("Orca prompt missing %q", want)
+	for _, enabled := range []bool{false, true} {
+		opts := Options{RuntimeProfile: RuntimeProfileOrca, WorkspaceRoot: dir}
+		if enabled {
+			opts.ExtraTools = []tool.Tool{profileTestTool{name: "conversation_dispatch"}, profileTestTool{name: "conversation_wait"}}
+		}
+		ctrl, err := Build(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		sys := systemMessage(ctrl.History())
+		ctrl.Close()
+		if !strings.Contains(sys, "You are Orca, the fixed control conversation") {
+			t.Fatal("missing control identity")
+		}
+		for _, name := range []string{"conversation_dispatch", "conversation_wait"} {
+			if strings.Contains(sys, name) != enabled {
+				t.Fatalf("broker enabled=%t: incorrect guidance for %s", enabled, name)
+			}
 		}
 	}
 }

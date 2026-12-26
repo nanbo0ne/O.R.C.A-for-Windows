@@ -1,7 +1,7 @@
 ﻿import { createContext, memo, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { Item, LiveStream } from "../lib/useController";
 import type { CheckpointMeta, JobView, ProcessDisplayMode } from "../lib/types";
-import { activityIndicatorPhase, buildTimelineSegments, type ActivityIndicatorPhase, type TimelineProcessItem } from "../lib/transcriptTimeline";
+import { activityIndicatorPhase, buildTimelineSegments, type ActivityIndicatorPhase, type TimelineProcessItem, type TimelineSegment } from "../lib/transcriptTimeline";
 import { useLayoutEffect } from "react";
 import { useT } from "../lib/i18n";
 import { activitySummary } from "../lib/activitySummary";
@@ -11,7 +11,7 @@ import { useTranscriptObstruction } from "../lib/useTranscriptObstruction";
 import { AssistantMessage, TurnActions, UserMessage } from "./Message";
 import { ProcessBrainIcon, ProcessCard, ProcessInfoIcon, ProcessPhaseIcon, ProcessStatusIcon, ProcessToolIcon } from "./ProcessCard";
 import { ToolCard } from "./ToolCard";
-import { ArrowDown, ArrowRightLeft, Check, ChevronRight, TriangleAlert } from "lucide-react";
+import { ArrowDown, ArrowRightLeft, Check, ChevronRight, ListChecks, TriangleAlert } from "lucide-react";
 import { Welcome } from "./Welcome";
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
@@ -374,6 +374,7 @@ function formatTurnElapsed(ms: number): string {
 
 function turnStatsLabel(t: ReturnType<typeof useT>, item: TurnStatsItem): string {
   const outcome = item.outcome ?? (item.success ? "success" : "failed");
+  if (outcome === "background") return t("process.timeline.backgroundHandoff");
   if (outcome !== "success") {
     const key = outcome === "cancelled"
       ? "process.timeline.cancelled"
@@ -441,7 +442,28 @@ function TurnStatsHeader({
   );
 }
 
-function TurnStatsRow({ item }: { item: TurnStatsItem }) {
+function TurnStatsRow({ item, idle }: { item: TurnStatsItem; idle: boolean }) {
+  const t = useT();
+  if (item.outcome === "background") {
+    const ready = idle && item.liveHandoff;
+    const cost = turnStatsCostLabel(t, item);
+    return (
+      <div className="turn-stats-row" data-outcome="background" style={{
+        ...turnStatsHeaderStyle, width: "min(100%, 820px)", gap: "4px 8px", background: "var(--bg-soft)", color: "var(--fg-dim)",
+      }}>
+        <span role={ready ? "status" : undefined} style={{ color: "var(--fg)" }}>
+          {turnStatsLabel(t, item)}{ready && <> · {t("process.timeline.backgroundReady")}</>}
+        </span>
+        {item.elapsedMs != null && item.elapsedMs >= 1000 && <span>{formatTurnElapsed(item.elapsedMs)}</span>}
+        {item.tokens != null && item.tokens > 0 && <span>{turnStatsTokenLabel(t, item)}</span>}
+        {cost && <span>{cost}</span>}
+        {ready && <button type="button" aria-haspopup="dialog" style={{ color: "var(--accent)" }}
+          onClick={() => window.dispatchEvent(new Event("orca:open-jobs"))}>
+          <ListChecks size={14} aria-hidden />{t("process.timeline.openJobs")}
+        </button>}
+      </div>
+    );
+  }
   return (
     <div className="turn-stats-row">
       <TurnStatsHeader item={item} />
@@ -521,6 +543,32 @@ function deriveTranscriptStructure(items: Item[]): TranscriptStructure {
   return structure;
 }
 
+// The shared timeline groups by user messages. A background continuation has
+// its own turn ID and stats but no new question, checkpoint or user bubble.
+function timelineWithHandoffs(items: readonly Item[], running: boolean): TimelineSegment[] {
+  const out: TimelineSegment[] = [];
+  let start = 0;
+  let continuing = false;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "user") continuing = false;
+    if (item.kind !== "turn_stats" || (!continuing && item.outcome !== "background")) continue;
+    // Place this receipt after its own process, even when there is no user
+    // group for the normal builder to attach it to.
+    for (const segment of buildTimelineSegments(items.slice(start, i + 1), false)) {
+      if (segment.kind !== "stats" || segment.item !== item) out.push(segment);
+    }
+    out.push({ kind: "stats", item });
+    start = i + 1;
+    continuing = item.outcome === "background";
+  }
+  if (!start) return buildTimelineSegments(items, running);
+  for (const segment of buildTimelineSegments(items.slice(start), running)) {
+    out.push(continuing && running && segment.kind === "process" ? { ...segment, completed: false } : segment);
+  }
+  return out;
+}
+
 function TimelineItems({
   items,
   running,
@@ -558,14 +606,15 @@ function TimelineItems({
   activityLabel?: string;
   previewId?: string;
 }) {
-  const segments = useMemo(() => buildTimelineSegments(items, running).filter((segment) =>
+  const segments = useMemo(() => timelineWithHandoffs(items, running).filter((segment) =>
     processDisplayMode === "detailed" || segment.kind !== "process" || segment.items.some((item) => item.kind !== "assistant" || item.text.trim()),
   ), [items, running, processDisplayMode]);
   const [processOpenOverrides, setProcessOpenOverrides] = useState<Map<string, boolean>>(() => new Map());
   const activityPhase = activityIndicatorPhase(items, activityIndicatorEnabled, running, paused);
   const activity = { ...useActivityPhaseTransition(activityPhase), label: activityPhase ? activityLabel : undefined,
     previewId: activityPhase === "model" ? previewId : undefined };
-  const currentTurnStart = segments.reduce((last, segment, index) => segment.kind === "user" ? index : last, -1);
+  const currentTurnStart = segments.reduce((last, segment, index) =>
+    segment.kind === "user" || (segment.kind === "stats" && segment.item.outcome === "background") ? index : last, -1);
   const activeProcessSegment = activity.phase
     ? [...segments.slice(currentTurnStart + 1)].reverse().find((segment) => segment.kind === "process")
     : undefined;
@@ -619,9 +668,10 @@ function TimelineItems({
         break;
       }
       case "stats":
+        if (segment.item.outcome === "background") actionText = "";
         nodes.push(
           <div className="timeline-entry timeline-entry--stats" data-transcript-anchor={segment.item.id} key={segment.item.id}>
-            <TurnStatsRow item={segment.item} />
+            <TurnStatsRow item={segment.item} idle={!running && segment === segments[segments.length - 1]} />
           </div>,
         );
         break;

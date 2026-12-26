@@ -1,11 +1,11 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +57,11 @@ func deferPlugin(name string) bool {
 // tool. With both available, don't advertise multiple defaults on Windows.
 func (t *ToolSearch) allSchemas() []provider.ToolSchema {
 	all := t.reg.Schemas()
+	// One malformed deferred schema would break both include_schema and
+	// every subsequent provider request. Recheck on catalog refresh.
+	all = slices.DeleteFunc(all, func(s provider.ToolSchema) bool {
+		return strings.HasPrefix(s.Name, tool.MCPNamePrefix) && !json.Valid(s.Parameters)
+	})
 	if _, ok := t.reg.Get("exec_command"); !ok || runtime.GOOS != "windows" {
 		return all
 	}
@@ -190,20 +195,14 @@ func (t *ToolSearch) Execute(ctx context.Context, raw json.RawMessage) (string, 
 		Offset, Limit int
 		Include       bool `json:"include_schema"`
 	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
-		return "", fmt.Errorf("tool_search expects an object")
+	if err := checkDispatchArgs(t, raw); err != nil {
+		return "", fmt.Errorf("%s%w", rejectedArgs, err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&p); err != nil {
+	if err := json.Unmarshal(raw, &p); err != nil {
 		return "", err
 	}
 	query := strings.TrimSpace(p.Query)
 	q := strings.ToLower(query)
-	if len([]rune(q)) > 200 || p.Offset < 0 || p.Limit < 0 || p.Limit > 100 {
-		return "", fmt.Errorf("invalid tool_search range")
-	}
 	if p.Limit == 0 {
 		p.Limit = 8
 		if q == "" && !p.Include {
@@ -259,7 +258,7 @@ func (t *ToolSearch) Execute(ctx context.Context, raw json.RawMessage) (string, 
 			item.Parameters = s.Parameters
 		}
 		switch {
-		case focused && s.Name == query:
+		case s.Name == query:
 			item.rank = 6
 		case name == q:
 			item.rank = 5
@@ -283,13 +282,11 @@ func (t *ToolSearch) Execute(ctx context.Context, raw json.RawMessage) (string, 
 		for _, m := range matches[start:end] {
 			// Don't load incidental matches alongside an exact request, or
 			// let plugin prose capture a page with indexed results.
-			if focused {
-				if start == 0 && matches[0].rank >= 5 && m.Name != matches[0].Name {
-					break
-				}
-				if m.rank == 0 && matches[start].rank > 0 {
-					break
-				}
+			if start == 0 && matches[0].rank >= 5 && m.Name != matches[0].Name {
+				break
+			}
+			if focused && m.rank == 0 && matches[start].rank > 0 {
+				break
 			}
 			if surface.deferred(m.Name) && len(locals) < localWindow {
 				locals = append(locals, m.Name)
@@ -307,7 +304,10 @@ func (t *ToolSearch) Execute(ctx context.Context, raw json.RawMessage) (string, 
 		t.mu.Unlock()
 		return "", fmt.Errorf("tool_search context changed")
 	}
-	t.active = t.activate(t.active, plugins, pluginWindow, deferPlugin)
+	t.active = t.activate(t.active, plugins, pluginWindow, func(name string) bool {
+		// A registered plugin may have been replaced with a broken schema.
+		return deferPlugin(name) && slices.ContainsFunc(all, func(s provider.ToolSchema) bool { return s.Name == name })
+	})
 	result := map[string]any{"tools": matches[start:end], "total": len(matches), "has_more": end < len(matches), "next_offset": end, "selected_plugins": append([]string{}, t.active...)}
 	if focused {
 		t.local = t.activate(t.local, locals, localWindow, surface.deferred)

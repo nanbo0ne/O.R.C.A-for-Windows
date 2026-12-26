@@ -1,5 +1,10 @@
 # Changelog
 
+## Desktop 4.0.0 / 桌面版 4.0.0
+
+- [O.R.C.A. Studio](docs/releases/desktop-v4.0.0.md): 后台任务与自动续跑、模型接入、工具调度和离线补全 / Background commands, model setup, tool execution and offline completion.
+- [Build / 构建](docs/build/desktop-v4.0.0.md) · [Verification / 验收](docs/audits/desktop-v4.0.0-verification.md)
+
 ## Desktop 3.0.26 / 桌面版 3.0.26
 
 - [草稿、模型来源与界面修复 / Drafts, model sources and UI fixes](docs/releases/desktop-v3.0.26.md): first-message indexing, history recovery, account menu, side chat and browser tabs.

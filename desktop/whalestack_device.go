@@ -19,6 +19,7 @@ import (
 )
 
 type whaleSignInAttempt struct {
+	target    *studioModelTarget
 	ctx       context.Context
 	cancel    context.CancelFunc
 	requestID string
@@ -48,6 +49,7 @@ func (a *App) whaleSignInClient() *http.Client {
 }
 
 func (a *App) beginWhaleSignIn(requestID string) *whaleSignInAttempt {
+	target := a.studioActiveTarget()
 	a.whaleSignIn.mu.Lock()
 	defer a.whaleSignIn.mu.Unlock()
 	parent := a.ctx
@@ -55,7 +57,7 @@ func (a *App) beginWhaleSignIn(requestID string) *whaleSignInAttempt {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
-	next := &whaleSignInAttempt{ctx: ctx, cancel: cancel, requestID: requestID}
+	next := &whaleSignInAttempt{ctx: ctx, cancel: cancel, requestID: requestID, target: target}
 	if requestID != "" {
 		id, err := strconv.ParseUint(requestID, 10, 64)
 		if err != nil || id <= a.whaleSignIn.latestRequest {

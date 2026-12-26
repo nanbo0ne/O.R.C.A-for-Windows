@@ -84,6 +84,9 @@ func isolateBrowserPreview() error {
 }
 
 func desktopTitle(goos string) string {
+	if studioPreviewEnabled() {
+		return studioPreviewTitle
+	}
 	if qaEnabled() {
 		return "O.R.C.A. Portable QA"
 	}
@@ -97,6 +100,9 @@ func desktopTitle(goos string) string {
 }
 
 func browserPreviewWebviewDataPath() string {
+	if studioPreviewEnabled() {
+		return studioPreviewWebviewDataPath()
+	}
 	if qaEnabled() {
 		return filepath.Join(qaProfileRoot, "Local", "WebView2")
 	}
@@ -114,6 +120,9 @@ func browserPreviewWebviewDataPath() string {
 }
 
 func browserWindowClass() string {
+	if studioPreviewEnabled() {
+		return studioPreviewWindowClass
+	}
 	if qaEnabled() {
 		return "OrcaPortableQAWindow"
 	}

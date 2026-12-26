@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,14 +64,14 @@ type Memory struct {
 }
 
 // StoreFor resolves the auto-memory directory for a project working dir under
-// the user config root, e.g. ~/.config/orca/projects/-Users-me-proj/memory.
+// the user config root. The readable label alone is not a workspace identity.
 // A "" userDir (config dir unresolvable) yields a zero Store, which all methods
 // treat as a disabled no-op.
 func StoreFor(userDir, cwd string) Store {
 	if userDir == "" {
 		return Store{}
 	}
-	return Store{Dir: filepath.Join(userDir, "projects", slugify(absOf(cwd)), "memory")}
+	return Store{Dir: filepath.Join(userDir, "projects", workspaceKey(cwd), "memory")}
 }
 
 // AssistantStoreFor resolves the separate assistant-mode memory directory. It is
@@ -80,7 +81,53 @@ func AssistantStoreFor(userDir, cwd string) Store {
 	if userDir == "" {
 		return Store{}
 	}
-	return Store{Dir: filepath.Join(userDir, "projects", slugify(absOf(cwd)), "assistant-memory")}
+	return Store{Dir: filepath.Join(userDir, "projects", workspaceKey(cwd), "assistant-memory")}
+}
+
+const workspacePrefix = "ws2-"
+
+// Legacy labels map both "a-b" and "a/b" to "a-b". Bind both profiles to
+// the cleaned absolute path, not to the lossy label or the enclosing repo.
+// Keep the segment short even for deeply nested Windows worktrees.
+func workspaceKey(cwd string) string {
+	path := absOf(cwd)
+	sum := sha256.Sum256([]byte(path))
+	label := slugify(path)
+	if len(label) > 96 {
+		label = strings.ToValidUTF8(label[len(label)-96:], "")
+	}
+	return fmt.Sprintf("%s%s-%x", workspacePrefix, label, sum[:16])
+}
+
+// Profile confinement alone does not prevent one project from linking to a
+// sibling under the same profile. Do not follow redirected notes, indexes
+// or workspace directories, including Windows directory junctions.
+func (s Store) checkPath(path string) error {
+	if s.Dir == "" {
+		return fmt.Errorf("memory store unavailable (no user config dir)")
+	}
+	if err := config.ValidateProfileDataPath(path); err != nil {
+		return err
+	}
+	root := filepath.Clean(s.Dir)
+	if parent := filepath.Dir(root); filepath.Base(filepath.Dir(parent)) == "projects" {
+		root = parent
+	}
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return errBoundary
+		}
+		if p == root {
+			return nil
+		}
+		if p == filepath.Dir(p) {
+			return errBoundary
+		}
+	}
 }
 
 // ClearAssistantStores removes every assistant-mode memory store under userDir
@@ -139,10 +186,7 @@ func slugify(absPath string) string {
 // Index returns the MEMORY.md contents (the per-line index of saved memories),
 // or "" if there are none yet. This is what loads into the cached prefix.
 func (s Store) Index() string {
-	if config.ValidateProfileDataPath(filepath.Join(s.Dir, indexFile)) != nil {
-		return ""
-	}
-	if s.Dir == "" {
+	if s.checkPath(filepath.Join(s.Dir, indexFile)) != nil {
 		return ""
 	}
 	b, err := os.ReadFile(filepath.Join(s.Dir, indexFile))
@@ -159,7 +203,7 @@ func (s Store) Path(name string) string {
 
 // Exists reports whether a memory file exists in this store.
 func (s Store) Exists(name string) bool {
-	if s.Dir == "" {
+	if s.checkPath(s.Path(name)) != nil {
 		return false
 	}
 	_, err := os.Stat(s.Path(name))
@@ -171,14 +215,11 @@ func (s Store) Exists(name string) bool {
 // editor, and any future importer all go through here so the index never drifts
 // from the files. Returns the path written.
 func (s Store) Save(m Memory) (string, error) {
-	if err := config.ValidateProfileDataPath(s.Path(m.Name)); err != nil {
+	if err := s.checkPath(s.Path(m.Name)); err != nil {
 		return "", err
 	}
-	if err := config.ValidateProfileDataPath(filepath.Join(s.Dir, indexFile)); err != nil {
+	if err := s.checkPath(filepath.Join(s.Dir, indexFile)); err != nil {
 		return "", err
-	}
-	if s.Dir == "" {
-		return "", fmt.Errorf("memory store unavailable (no user config dir)")
 	}
 	name := slug(m.Name)
 	if name == "" {
@@ -201,14 +242,11 @@ func (s Store) Save(m Memory) (string, error) {
 // path and the user's way to prune a stale fact. A missing file is not an error;
 // the goal state (gone) holds either way.
 func (s Store) Delete(name string) error {
-	if err := config.ValidateProfileDataPath(s.Path(name)); err != nil {
+	if err := s.checkPath(s.Path(name)); err != nil {
 		return err
 	}
-	if err := config.ValidateProfileDataPath(filepath.Join(s.Dir, indexFile)); err != nil {
+	if err := s.checkPath(filepath.Join(s.Dir, indexFile)); err != nil {
 		return err
-	}
-	if s.Dir == "" {
-		return fmt.Errorf("memory store unavailable (no user config dir)")
 	}
 	name = slug(name)
 	if name == "" {
@@ -334,10 +372,7 @@ func (s Store) reindex(name string, m Memory) error {
 // by `/memory` and the desktop memory panel. Files that fail to parse are
 // skipped so one bad file never hides the rest.
 func (s Store) List() []Memory {
-	if config.ValidateProfileDataPath(s.Dir) != nil {
-		return nil
-	}
-	if s.Dir == "" {
+	if s.checkPath(s.Dir) != nil {
 		return nil
 	}
 	entries, err := os.ReadDir(s.Dir)
@@ -346,7 +381,7 @@ func (s Store) List() []Memory {
 	}
 	var out []Memory
 	for _, e := range entries {
-		if e.IsDir() || e.Name() == indexFile || !strings.HasSuffix(e.Name(), ".md") {
+		if !e.Type().IsRegular() || e.Name() == indexFile || !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
 		if m, ok := loadMemory(filepath.Join(s.Dir, e.Name())); ok {

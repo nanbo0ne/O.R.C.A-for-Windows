@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
@@ -469,13 +471,71 @@ func ContinueSessionPath(prevPath, dir, model string) string {
 	return NewSessionPath(dir, model)
 }
 
-// NewSessionPath returns the path to use for a fresh session, namespaced by
-// the model so the filename hints at what the conversation was with. dir is
-// typically config.SessionDir().
-func NewSessionPath(dir, model string) string {
-	safe := strings.NewReplacer("/", "-", "\\", "-").Replace(model)
-	if safe == "" {
-		safe = "session"
+// A timestamp, separator and .jsonl take 32 bytes. Keep the basename within
+// 128 bytes so checkpoint, metadata and telemetry suffixes fit as well.
+const sessionHintBytes = 96
+
+func sessionModelHint(model string) string {
+	if model == "" {
+		return "session"
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s-%s.jsonl", time.Now().UTC().Format("20060102-150405.000000000"), safe))
+	hint := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '-'
+		}
+		return r
+	}, model)
+	hint = strings.Trim(hint, " .")
+	if hint == "" {
+		hint = "session"
+	} else if sessionDeviceName(hint) {
+		hint = "_" + hint
+	}
+	if hint == model && len(hint) <= sessionHintBytes {
+		return hint
+	}
+
+	// A lossy replacement or truncation must not give unrelated model IDs
+	// the same hint (e.g. vendor/model, vendor:model and vendor-model).
+	sum := sha256.Sum256([]byte(model))
+	suffix := fmt.Sprintf("-%x", sum[:8])
+	if end := sessionHintBytes - len(suffix); len(hint) > end {
+		for !utf8.RuneStart(hint[end]) {
+			end--
+		}
+		hint = hint[:end]
+	}
+	return hint + suffix
+}
+
+// Windows reserves device stems even with an extension or a superscript
+// port number. Apply the same rule on all hosts for portable sessions.
+func sessionDeviceName(name string) bool {
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		port := stem[3:]
+		return utf8.RuneCountInString(port) == 1 && strings.Contains("0123456789\u00b9\u00b2\u00b3", port)
+	}
+	return false
+}
+
+var sessionPathClock struct {
+	sync.Mutex
+	last int64
+}
+
+// NewSessionPath names only fresh sessions. Preserve the existing UTC layout
+// while distinguishing allocations within one system clock tick.
+func NewSessionPath(dir, model string) string {
+	sessionPathClock.Lock()
+	stamp := max(time.Now().UnixNano(), sessionPathClock.last+1)
+	sessionPathClock.last = stamp
+	sessionPathClock.Unlock()
+	prefix := time.Unix(0, stamp).UTC().Format("20060102-150405.000000000")
+	return filepath.Join(dir, prefix+"-"+sessionModelHint(model)+".jsonl")
 }

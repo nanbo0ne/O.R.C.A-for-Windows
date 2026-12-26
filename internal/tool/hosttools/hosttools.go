@@ -1658,49 +1658,11 @@ func readSearchResults(r io.Reader, source searchSource, limit int) ([]searchRes
 }
 
 func parseBingHTML(html string, limit int) []searchResult {
-	var out []searchResult
-	parts := strings.Split(html, `<li class="b_algo"`)
-	for _, part := range parts[1:] {
-		if len(out) >= limit {
-			break
-		}
-		href := extractBetween(part, `href="`, `"`)
-		titleBlock := extractBetween(part, "<h2", "</h2>")
-		title := stripHTML(titleBlock)
-		snippet := stripHTML(extractBetween(part, `<p>`, `</p>`))
-		if title != "" && strings.HasPrefix(href, "http") {
-			out = append(out, searchResult{Title: htmlUnescape(title), URL: htmlUnescape(href), Snippet: htmlUnescape(snippet)})
-		}
-	}
-	return out
+	return parseSearchHTML(html, limit, searchBing)
 }
 
 func parseBaiduHTML(html string, limit int) []searchResult {
-	var out []searchResult
-	parts := strings.Split(html, `class="result`)
-	for _, part := range parts[1:] {
-		if len(out) >= limit {
-			break
-		}
-		href := extractBetween(part, `href="`, `"`)
-		titleBlock := extractBetween(part, `<h3`, `</h3>`)
-		if i := strings.Index(titleBlock, ">"); i >= 0 {
-			titleBlock = titleBlock[i+1:]
-		}
-		title := stripHTML(titleBlock)
-		snippet := stripHTML(extractBetween(part, `<span class="content-right_8Zs40">`, `</span>`))
-		if snippet == "" {
-			snippetBlock := extractBetween(part, `<div class="c-abstract`, `</div>`)
-			if i := strings.Index(snippetBlock, ">"); i >= 0 {
-				snippetBlock = snippetBlock[i+1:]
-			}
-			snippet = stripHTML(snippetBlock)
-		}
-		if title != "" && strings.HasPrefix(href, "http") {
-			out = append(out, searchResult{Title: htmlUnescape(title), URL: htmlUnescape(href), Snippet: htmlUnescape(snippet)})
-		}
-	}
-	return out
+	return parseSearchHTML(html, limit, searchBaidu)
 }
 
 type nodeRepl struct{ rt *RuntimeManager }
@@ -1935,42 +1897,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func extractBetween(s, start, end string) string {
-	i := strings.Index(s, start)
-	if i < 0 {
-		return ""
-	}
-	s = s[i+len(start):]
-	j := strings.Index(s, end)
-	if j < 0 {
-		return ""
-	}
-	return s[:j]
-}
-
-func stripHTML(s string) string {
-	var b strings.Builder
-	inTag := false
-	for _, r := range s {
-		switch r {
-		case '<':
-			inTag = true
-		case '>':
-			inTag = false
-		default:
-			if !inTag {
-				b.WriteRune(r)
-			}
-		}
-	}
-	return strings.Join(strings.Fields(b.String()), " ")
-}
-
-func htmlUnescape(s string) string {
-	r := strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`, "&#39;", "'", "&#x27;", "'")
-	return r.Replace(s)
 }
 
 func init() {

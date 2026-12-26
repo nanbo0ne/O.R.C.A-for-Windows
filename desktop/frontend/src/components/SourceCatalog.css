@@ -1,0 +1,57 @@
+.source-account { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 14px; display: grid; gap: 10px; }
+.source-actions, .source-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.source-list-heading, .source-bulk { font-size: var(--font-control); }
+.source-list-heading .btn, .source-bulk summary { color: var(--accent); cursor: pointer; }
+.source-bulk .mem-input { width: 100%; margin-block: 8px; }
+.source-advanced .provider-editor > input.mem-input { height: 36px; min-height: 36px; }
+.source-advanced .provider-editor .mem-input { font-size: var(--text-md); }
+.source-advanced .provider-editor .prov-card__actions { margin-top: 8px; }
+.source-advanced .source-list-heading .btn { color: var(--accent); }
+.provider-editor:has(.source-list-heading) { gap: 7px; }
+.provider-editor:has(.source-list-heading) .provider-model-fetch-row { padding-top: 6px; }
+.source-catalog {
+  box-sizing: border-box;
+  width: min(490px, calc(100vw - 28px));
+  height: min(510px, calc(100dvh - 36px));
+  padding: 16px 18px;
+  margin: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  background: var(--bg-elev);
+  font-size: var(--text-md);
+  box-shadow: 0 12px 48px #18222f22;
+}
+.source-catalog[open] { display: flex; flex-direction: column; gap: 8px; }
+.source-catalog::backdrop { background: #18222f33; }
+.source-catalog__row, .source-catalog__search, .source-catalog__actions,
+.source-models > div, .source-catalog .source-catalog__list label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.source-catalog__row { justify-content: space-between; }
+.source-catalog__row > span, .source-catalog__list p { color: var(--fg-dim); }
+.source-catalog__search { border: 1px solid var(--border); border-radius: 6px; padding-inline: 10px; }
+.source-catalog__search:focus-within { border-color: var(--accent); }
+.source-catalog .source-catalog__search input[type=search] {
+  padding: 9px 0; font: inherit; border: none; min-width: 0; flex: 1;
+  outline: none; background: transparent; color: inherit; box-shadow: none;
+}
+.source-catalog__list { overflow: auto; flex: 1; min-height: 55px; }
+.source-catalog .source-catalog__list label, .source-catalog .source-catalog__list .btn {
+  width: 100%; padding: 8px; border-radius: 4px; cursor: pointer;
+  overflow-wrap: anywhere; white-space: normal; color: var(--fg); text-align: left;
+}
+.source-catalog .source-catalog__list label:hover, .source-models > div:hover { background: var(--bg-soft); }
+.source-catalog__list input { accent-color: var(--accent); flex-shrink: 0; }
+.source-catalog__actions { justify-content: flex-end; border-top: 1px solid var(--border); padding-top: 12px; }
+.source-models { overflow: auto; max-height: 180px; min-width: 0; }
+.source-models > div { border-bottom: 1px solid var(--border); gap: 2px; padding-block: 3px; }
+.source-models > div > span { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.source-models > div > button {
+  display: inline-flex; align-items: center; justify-content: center; padding: 4px; min-width: 28px;
+  color: var(--fg-dim); background: transparent; border: none; cursor: pointer; border-radius: 4px;
+}
+.source-models > div > button:disabled { opacity: .35; cursor: default; }
+.source-models > div > button:hover:enabled { color: var(--accent); background: var(--bg-soft); }

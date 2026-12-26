@@ -27,7 +27,7 @@ export type EventKind =
   | "item_delta"
   | "item_completed";
 
-export type TurnOutcome = "success" | "failed" | "cancelled" | "interrupted";
+export type TurnOutcome = "success" | "failed" | "cancelled" | "interrupted" | "background";
 export type TurnItemType = "user_message" | "agent_message" | "reasoning" | "tool" | "plan" | "notice" | "compaction";
 export type TurnItemStatus = "started" | "streaming" | "completed" | "failed";
 
@@ -164,6 +164,9 @@ export interface TabMeta {
   label: string;
   ready: boolean;
   running: boolean;
+  turnId?: string;
+  cancelRequested?: boolean;
+  outcome?: TurnOutcome;
   mode: Mode;
   collaborationMode?: CollaborationMode;
   toolApprovalMode?: ToolApprovalMode;
@@ -445,6 +448,7 @@ export interface Meta {
   ready: boolean;
   startupErr?: string;
   modelUnavailable?: boolean;
+  needsModel?: boolean;
   eventChannel: string;
   cwd: string;
   autoApproveTools?: boolean;

@@ -1,12 +1,15 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/boot"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/orcaaccount"
 )
+
+var errDesktopModelNotConnected = fmt.Errorf("%w: connect a model first", boot.ErrUnknownModel)
 
 func reservedAccountProvider(p ProviderView) bool {
 	name := strings.TrimSpace(p.Name)
@@ -53,8 +56,7 @@ func (a *App) desktopModelCatalog(cfg *config.Config) (*config.Config, whaleCata
 	return &runtime, live
 }
 
-// Ordinary providers may construct a controller before a key is entered.
-// Missing account authorization, unlike a setup placeholder, unbinds a model.
+// Resolve a catalog entry. Runtime authorization is checked again when booting.
 func (a *App) resolveDesktopModel(cfg *config.Config, ref string) (*config.ProviderEntry, bool) {
 	if qaEnabled() {
 		return cfg.ResolveModel(ref)

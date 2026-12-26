@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ClipboardEvent, DragEvent, KeyboardEvent, MouseEvent } from "react";
-import { ArrowUp, Brain, Check, ChevronDown, FileImage, FileText, Folder, Gauge, List, MessageSquare, MoreHorizontal, Paperclip, Pause, Play, Plus, RefreshCw, Search, Shield, ShieldAlert, ShieldCheck, Slash, Sparkles, Square, Target, X } from "lucide-react";
+import { ArrowUp, Brain, Check, ChevronDown, FileImage, FileText, Folder, Gauge, List, MessageSquare, MoreHorizontal, Paperclip, Pause, Play, Plus, RefreshCw, Search, Shield, ShieldAlert, ShieldCheck, Slash, Sparkles, Square, Target, TextCursorInput, X } from "lucide-react";
 import { asArray } from "../lib/array";
 import { filterAtMatches } from "../lib/atMatches";
 import { DedupIndex } from "../lib/attachDedup";
 import { ClipboardPasteArbiter, ClipboardPasteOperation, clipboardFiles, clipboardItemFiles, uniqueClipboardFiles, uniqueClipboardPaths } from "../lib/composerClipboard";
 import { app, onFilesDropped } from "../lib/bridge";
 import { SPINNER_WORDS, useI18n } from "../lib/i18n";
+import type { CompletionContext } from "../lib/inlineCompletion";
+import { setInlineCompletionEnabled } from "../lib/inlineCompletionSettings";
 import { clearLayoutSize } from "../lib/layoutPreferences";
 import { composerDraftState } from "../lib/composerRunningAction";
 import {
@@ -23,6 +25,7 @@ import {
 } from "../lib/workspaceDrag";
 import { SlashMenu } from "./SlashMenu";
 import { ArgMenu } from "./ArgMenu";
+import { useInlineCompletion } from "./InlineCompletion";
 import { VirtualMenu } from "./VirtualMenu";
 import { ANCHORED_POPOVER_CLOSE_MS, AnchoredPopover } from "./AnchoredPopover";
 import { EffortSwitcher } from "./EffortSwitcher";
@@ -164,7 +167,16 @@ function composerAutoInputMaxHeight(node: HTMLTextAreaElement): number {
   const measuredLineHeight = Number.parseFloat(style.lineHeight);
   const lineHeight = Number.isFinite(measuredLineHeight) ? measuredLineHeight : 22;
   const padding = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
-  const lineLimit = Math.ceil(lineHeight * COMPOSER_AUTO_MAX_LINES + padding);
+  // Budget whole lines after accounting for the live toolbar, status rail and attachments.
+  const footer = node.closest(".footer");
+  const pane = footer?.closest(".chat-pane");
+  let lines = COMPOSER_AUTO_MAX_LINES;
+  if (footer && pane?.clientHeight) {
+    const otherHeight = footer.clientHeight - node.offsetHeight;
+    const available = pane.clientHeight / 2 - otherHeight - padding;
+    lines = Math.max(2, Math.min(lines, Math.floor(available / lineHeight)));
+  }
+  const lineLimit = Math.ceil(lineHeight * lines + padding);
   return Math.max(32, lineLimit);
 }
 
@@ -369,6 +381,7 @@ export function Composer({
   cwd,
   modelLabel,
   tabId,
+  completionContext,
   effort,
   onSend,
   onGuide,
@@ -387,6 +400,7 @@ export function Composer({
   onSwitchModel,
   onSetEffort,
   onRefreshEffort,
+  onNeedModel,
   insertRequest,
   pasteRequest = 0,
   disabled,
@@ -418,6 +432,7 @@ export function Composer({
   cwd?: string;
   modelLabel: string;
   tabId?: string;
+  completionContext?: CompletionContext;
   effort?: EffortInfo;
   onSend: (displayText: string, submitText?: string) => void | Promise<void>;
   onGuide?: (displayText: string, submitText?: string) => void | Promise<void>;
@@ -436,8 +451,9 @@ export function Composer({
   onSetGoal: (goal: string) => void;
   onClearGoal: () => void;
   onSwitchModel: (name: string, displayLabel?: string) => void;
-  onSetEffort: (level: string) => void;
-  onRefreshEffort?: () => void;
+  onSetEffort: (level: string) => void | Promise<void>;
+  onRefreshEffort?: () => void | Promise<void>;
+  onNeedModel?: () => void;
   insertRequest?: ComposerInsertRequest | null;
   pasteRequest?: number;
   disabled?: boolean;
@@ -489,6 +505,7 @@ export function Composer({
     if (!showToolApprovalControls) setApprovalMenuOpen(false);
   }, [showToolApprovalControls]);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const keepInputEndVisible = useRef(false);
   const intentMenuAnchorRef = useRef<HTMLButtonElement>(null);
   const moreMenuAnchorRef = useRef<HTMLButtonElement>(null);
   const promptModeMenuAnchorRef = useRef<HTMLButtonElement>(null);
@@ -773,6 +790,13 @@ export function Composer({
           ? atMenuItems.length
           : 0;
 
+  const completion = useInlineCompletion({
+    input: taRef, tabId, context: completionContext, onSend, text, setText,
+    dismissSignal: transientDismissSignal,
+    blocked: Boolean(disabled || decisionPending || submitting || pendingPaste || dragOver ||
+      menuMode || showPastChats || intentMenuOpen || moreMenuOpen || promptModeMenuOpen || approvalMenuOpen),
+  });
+
   // Reset highlight + un-dismiss whenever the active query changes.
   useEffect(() => {
     setActive(0);
@@ -810,6 +834,7 @@ export function Composer({
   const rememberCaret = () => {
     const ta = taRef.current;
     if (!ta) return;
+    completion.checkCaret(ta);
     lastSelectionRef.current = { start: ta.selectionStart ?? text.length, end: ta.selectionEnd ?? text.length };
   };
 
@@ -986,6 +1011,10 @@ export function Composer({
 
   const submit = async (guide = false) => {
     if (disabled || submittingRef.current || (!running && promptModeSwitching)) return;
+    if (onNeedModel && !running) {
+      onNeedModel();
+      return;
+    }
     const trimmedText = text.trim();
     if (pendingPaste > 0) return;
     const readyAttachments = attachments.filter((attachment) => attachment.status === "ready" && attachment.path);
@@ -1024,7 +1053,7 @@ export function Composer({
       ].join("\n");
       const baseSubmitText = [attachmentManifest, trimmedText, refs].filter(Boolean).join("\n");
       const submitText = sessionContext ? `${sessionContext}${baseSubmitText}` : baseSubmitText;
-      await submitComposerDraft(
+      const accepted = await submitComposerDraft(
         () => {
           if (running && guide && onGuide) return onGuide(displayText, submitText);
           return onSend(displayText, submitText);
@@ -1044,6 +1073,10 @@ export function Composer({
         },
         !running && tabId ? beginComposerSubmission(submittedDraft, displayText) : undefined,
       );
+      if (accepted && !cancelledSubmissionRef.current && !running && !guide &&
+          !attachments.length && !workspaceRefs.length && !sessionRefs.length) {
+        completion.remember(trimmedText);
+      }
     } catch (error) {
       // Preparation can reject before submitComposerDraft handles the send.
       const detail = error instanceof Error ? error.message : String(error);
@@ -1360,6 +1393,8 @@ export function Composer({
     const stopOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.target === taRef.current && (composingRef.current ||
+          Date.now() - lastCompositionEndAt.current < IME_CONFIRM_GRACE_MS)) return;
       if (taRef.current?.closest("[inert]") ||
         document.querySelector("[aria-modal='true'], dialog[open], [data-anchored-popover='active']")) return;
       event.preventDefault();
@@ -1386,9 +1421,12 @@ export function Composer({
   const measureTextareaAutoHeight = useCallback(() => {
     const node = taRef.current;
     if (!node) return;
+    const maxHeight = composerAutoInputMaxHeight(node);
+    // A shrinking textarea keeps scrollTop, which can leave the typing caret below the fold.
+    keepInputEndVisible.current = node === document.activeElement && node.selectionStart === node.value.length &&
+      node.clientHeight > maxHeight && node.scrollHeight - node.scrollTop - node.clientHeight <= 2;
     const previousHeight = node.style.height;
     node.style.height = "auto";
-    const maxHeight = composerAutoInputMaxHeight(node);
     const nextHeight = Math.min(node.scrollHeight, maxHeight);
     const nextOverflow = node.scrollHeight > maxHeight + 1;
     node.style.height = previousHeight;
@@ -1399,6 +1437,12 @@ export function Composer({
   useLayoutEffect(() => {
     measureTextareaAutoHeight();
   }, [text, measureTextareaAutoHeight]);
+
+  useLayoutEffect(() => {
+    const node = taRef.current;
+    if (keepInputEndVisible.current && node) node.scrollTop = node.scrollHeight;
+    keepInputEndVisible.current = false;
+  }, [textareaAutoHeight]);
 
   useEffect(() => {
     let frame = 0;
@@ -1418,6 +1462,8 @@ export function Composer({
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     if (taRef.current) resizeObserver?.observe(taRef.current);
     if (taRef.current?.parentElement) resizeObserver?.observe(taRef.current.parentElement);
+    const footer = taRef.current?.closest(".footer");
+    if (footer) resizeObserver?.observe(footer);
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", update);
@@ -1628,6 +1674,11 @@ export function Composer({
       }
     }
 
+    if ((e.key === "Tab" || e.key === "Escape") && !composing && !menuMode && completion.handleKey(e)) {
+      rememberCaret();
+      return;
+    }
+
     // Enter queues while the agent is running; Ctrl/Cmd+Enter guides the
     // current turn immediately. Shift+Enter remains newline.
     if (e.key === "Enter" && !e.shiftKey && !composing) {
@@ -1667,7 +1718,7 @@ export function Composer({
   };
 
   const textareaStyle = textareaAutoHeight !== null
-    ? ({ height: `${textareaAutoHeight}px`, overflowY: textareaAutoOverflow ? "auto" : "hidden" } as CSSProperties)
+    ? ({ height: `${textareaAutoHeight}px`, transitionProperty: "none", overflowY: textareaAutoOverflow ? "auto" : "hidden" } as CSSProperties)
     : undefined;
   const composerAutoExpanded = textareaAutoHeight !== null && textareaAutoHeight > 40;
   const draftGoal = text.trim();
@@ -1838,6 +1889,18 @@ export function Composer({
             <span className="composer-access-menu__copy">
               <span className="composer-access-menu__title">/ {t("topicBar.command")}</span>
             </span>
+          </button>
+          <button
+            type="button"
+            className="composer-access-menu__item composer-intent-menu__item"
+            aria-pressed={completion.enabled}
+            onClick={() => setInlineCompletionEnabled(!completion.enabled)}
+          >
+            <TextCursorInput size={16} />
+            <span className="composer-access-menu__copy">
+              <span className="composer-access-menu__title">{locale === "zh" ? "离线输入补全" : "Offline inline completion"}</span>
+            </span>
+            {completion.enabled && <Check size={14} />}
           </button>
         </div>
         <div className="composer-access-menu__section">
@@ -2281,6 +2344,7 @@ export function Composer({
       >
         <div
           className={`composer${dragOver ? " composer--dragover" : ""}${disabled ? " composer--disabled" : ""}${shellModeActive ? " composer--shell" : ""}`}
+          style={{ position: "relative" }}
           onClick={focusComposerSurface}
           onDrop={onDrop}
           onDragOver={onDragOver}
@@ -2290,29 +2354,35 @@ export function Composer({
           <textarea
             ref={taRef}
             className="composer__input"
+            {...completion.aria}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
+              if (!composingRef.current) completion.request(e.currentTarget, e.nativeEvent);
               if (composerPrompt) setComposerPrompt(null);
             }}
             onSelect={rememberCaret}
             onClick={rememberCaret}
             onKeyUp={rememberCaret}
             onFocus={rememberCaret}
+            onBlur={completion.dismiss}
             onPaste={onPaste}
             onKeyDown={onKeyDown}
             onCompositionStart={() => {
               composingRef.current = true;
+              completion.dismiss();
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={(e) => {
               composingRef.current = false;
               lastCompositionEndAt.current = Date.now();
+              completion.request(e.currentTarget);
             }}
             style={textareaStyle}
             placeholder={modelUnavailable ? t("composer.chooseModel") : disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder")}
             rows={1}
             disabled={disabled}
           />
+          {completion.overlay}
           {composerPrompt && (
             <span className="composer__prompt" role="status">
               {composerPrompt}

@@ -28,7 +28,7 @@ func (c *Controller) TryRetireIdleForClose() (saved bool, recovery string, err e
 		return false, "", errors.New("permission update in progress")
 	}
 	defer c.permissionMu.Unlock()
-	if c.Retired() || c.Running() || (c.jobs != nil && c.jobs.HasActiveExecutions()) {
+	if c.Retired() || c.Running() || c.HasActiveExecutions() {
 		return false, "", nil
 	}
 	recovery, err = c.SnapshotForClose()
@@ -37,6 +37,11 @@ func (c *Controller) TryRetireIdleForClose() (saved bool, recovery string, err e
 	}
 	c.Retire()
 	return true, recovery, nil
+}
+
+// HasActiveExecutions also counts cancelled workers that are still unwinding.
+func (c *Controller) HasActiveExecutions() bool {
+	return c.jobs != nil && c.jobs.HasActiveExecutions()
 }
 
 // Retire permanently closes foreground admission before requesting cancellation.

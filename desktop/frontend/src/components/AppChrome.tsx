@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { Bot, CalendarClock, Download, FolderOpen, GitBranch, Globe, Library, Minus, PanelLeft, PanelRight, Search, Settings, Square, SquarePen, Sparkles, SquareStop, UserRound, X } from "lucide-react";
+import { Bot, CalendarClock, Download, FolderOpen, GitBranch, Globe, Library, ListChecks, Minus, PanelLeft, PanelRight, Search, Settings, Square, SquarePen, Sparkles, SquareStop, UserRound, X } from "lucide-react";
 import { useT, type DictKey } from "../lib/i18n";
 import { browserTaskLabel } from "../lib/browserTask";
 import { UNKNOWN_ACCOUNT_SUMMARY, type BetaAccountSummary } from "../lib/betaBridge";
@@ -345,6 +345,7 @@ function ModernAppChrome(props: AppChromeProps) {
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenPalette} icon={<Search size={15} />}>{t("modernMenu.commandPalette")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenSkills} icon={<Sparkles size={15} />}>{t("topbar.skills")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenBots} icon={<Bot size={15} />}>{t("topbar.bot")}</ModernMenuItem>
+            <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={() => window.dispatchEvent(new CustomEvent("orca:open-jobs"))} icon={<ListChecks size={15} />}>{t("process.timeline.background")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenAutomations} icon={<CalendarClock size={15} />}>{t("topbar.automation")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenToolLibrary} icon={<Library size={15} />}>{t("topbar.toolLibrary")}</ModernMenuItem>
           </ModernMenu>

@@ -25,7 +25,13 @@ func TestAssistantMemoryWorkerSupportsAssistantAndOrca(t *testing.T) {
 	if !productCapabilities().AutomationWorkspaceEnabled || !assistantMemoryFeatureAvailable(automationWorkspaceRoot()) {
 		t.Fatal("automation workspace should retain the internal assistant memory worker")
 	}
-	app := NewApp()
+	app, cfg, _ := auxiliaryFixture(t)
+	app.schedulePendingAssistantMemories()
+	if app.assistantMemoryTimer != nil {
+		app.assistantMemoryTimer.Stop()
+		t.Fatal("availability alone should not schedule an automatic memory update")
+	}
+	queueSyntheticMemory(t, app, cfg)
 	app.schedulePendingAssistantMemories()
 	if app.assistantMemoryTimer == nil {
 		t.Fatal("automation memory worker should create an idle timer")

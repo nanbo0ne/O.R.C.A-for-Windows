@@ -10,7 +10,7 @@ import (
 var dataURI = regexp.MustCompile(`(?i)data:[^\s"']+`)
 var bearer = regexp.MustCompile(`(?i)bearer\s+[a-z0-9._~+/=-]+`)
 var knownKey = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,})`)
-var assignedSecret = regexp.MustCompile(`(?i)\b(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|authorization|cookie|password|secret)["']?\s*(?:=|:)\s*(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s"',;}]+)`)
+var assignedSecret = regexp.MustCompile(`(?i)\b(?:[\w-]*(?:api[_-]?key|token|authorization|cookie|password|secret))["']?\s*(?:=|:)\s*(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s"',;}]+)`)
 
 func Text(s string) (string, bool) {
 	// A whole structured fragment can be filtered by key, including encoded JSON

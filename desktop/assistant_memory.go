@@ -2,18 +2,22 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/agent"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/boot"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/memory"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/netclient"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
@@ -25,7 +29,8 @@ type AssistantMemorySettings struct {
 }
 
 type assistantMemoryPendingFile struct {
-	Items map[string]assistantMemoryPendingItem `json:"items"`
+	Items   map[string]assistantMemoryPendingItem `json:"items"`
+	loadErr error
 }
 
 type assistantMemoryPendingItem struct {
@@ -33,6 +38,7 @@ type assistantMemoryPendingItem struct {
 	TopicID               string `json:"topicID"`
 	WorkspaceRoot         string `json:"workspaceRoot"`
 	Model                 string `json:"model,omitempty"`
+	SourceID              string `json:"sourceID,omitempty"`
 	LastProcessedMessages int    `json:"lastProcessedMessages"`
 	LastQueuedMessages    int    `json:"lastQueuedMessages,omitempty"`
 	MarkedAt              int64  `json:"markedAt"`
@@ -77,21 +83,16 @@ type assistantMemoryResponse struct {
 func (a *App) GetAssistantMemorySettings() (AssistantMemorySettings, error) {
 	cfg, _, err := a.loadDesktopUserConfigForEdit()
 	if err != nil {
-		return AssistantMemorySettings{AssistantAutoMemoryEnabled: true, AssistantMemoryRecallEnabled: true}, err
+		return AssistantMemorySettings{AssistantMemoryRecallEnabled: true}, err
 	}
 	return AssistantMemorySettings{
-		AssistantAutoMemoryEnabled:   cfg.DesktopAssistantAutoMemoryEnabled(),
+		AssistantAutoMemoryEnabled:   config.UserAllowsAssistantAutoMemory() && cfg.DesktopAssistantAutoMemoryEnabled(),
 		AssistantMemoryRecallEnabled: cfg.DesktopAssistantMemoryRecallEnabled(),
 	}, nil
 }
 
 func (a *App) SetAssistantMemorySettings(settings AssistantMemorySettings) error {
-	if err := a.applyConfigOnly(func(c *config.Config) error {
-		if err := c.SetDesktopAssistantAutoMemory(settings.AssistantAutoMemoryEnabled); err != nil {
-			return err
-		}
-		return c.SetDesktopAssistantMemoryRecall(settings.AssistantMemoryRecallEnabled)
-	}); err != nil {
+	if err := a.saveAssistantMemorySettings(settings); err != nil {
 		return err
 	}
 	a.mu.RLock()
@@ -108,8 +109,42 @@ func (a *App) SetAssistantMemorySettings(settings AssistantMemorySettings) error
 	return nil
 }
 
+func (a *App) saveAssistantMemorySettings(settings AssistantMemorySettings) error {
+	a.assistantMemoryMu.Lock()
+	defer a.assistantMemoryMu.Unlock()
+	enabling := settings.AssistantAutoMemoryEnabled && !config.UserAllowsAssistantAutoMemory()
+	if enabling {
+		// A previous opt-out might have been made by editing the user file.
+		// Invalidate stale work before persisting permission to run it again.
+		if err := a.stopPendingAssistantMemoriesLocked(); err != nil {
+			return err
+		}
+		if err := a.baselineOpenAssistantMemoriesLocked(); err != nil {
+			return err
+		}
+	}
+	if err := a.applyConfigOnly(func(c *config.Config) error {
+		if err := c.SetDesktopAssistantAutoMemory(settings.AssistantAutoMemoryEnabled); err != nil {
+			return err
+		}
+		return c.SetDesktopAssistantMemoryRecall(settings.AssistantMemoryRecallEnabled)
+	}); err != nil {
+		return err
+	}
+	if !settings.AssistantAutoMemoryEnabled {
+		return a.stopPendingAssistantMemoriesLocked()
+	}
+	return nil
+}
+
 func (a *App) ClearAssistantMemories() error {
-	if err := memory.ClearAssistantStores(config.MemoryUserDir()); err != nil {
+	a.assistantMemoryMu.Lock()
+	err := a.stopPendingAssistantMemoriesLocked()
+	if err == nil {
+		err = memory.ClearAssistantStores(config.MemoryUserDir())
+	}
+	a.assistantMemoryMu.Unlock()
+	if err != nil {
 		return err
 	}
 	a.mu.RLock()
@@ -127,27 +162,128 @@ func (a *App) ClearAssistantMemories() error {
 }
 
 func assistantMemoryStatePath() string {
+	if config.IsolatedProfileEnabled() {
+		return filepath.Join(filepath.Dir(config.UserConfigPath()), "assistant-memory-pending.json")
+	}
 	return filepath.Join(desktopConfigDir(), "assistant-memory-pending.json")
+}
+
+// Each app runs at most one memory worker. Keep only a live request's cancel
+// handle; never hold the queue mutex across the provider's Stream call.
+var assistantMemoryStreams sync.Map // *App -> context.CancelCauseFunc
+
+func (a *App) stopPendingAssistantMemoriesLocked() error {
+	if a.assistantMemoryTimer != nil {
+		a.assistantMemoryTimer.Stop()
+		a.assistantMemoryTimer = nil
+	}
+	if cancel, ok := assistantMemoryStreams.Load(a); ok {
+		cancel.(context.CancelCauseFunc)(errAssistantMemoryNotAuthorized)
+	}
+	f := loadAssistantMemoryPendingFile()
+	if f.loadErr != nil {
+		return f.loadErr
+	}
+	changed := false
+	for key, item := range f.Items {
+		// Unknown gaps (including time spent opted out) must not be sent
+		// when a closed session is next visited, even for a completed task.
+		if item.SourceID != "" {
+			item.SourceID = ""
+			changed = true
+		}
+		switch item.Status {
+		case "pending", "running", "failed":
+			item.ignoreQueuedMessages()
+			changed = true
+		}
+		f.Items[key] = item
+	}
+	if changed {
+		return saveAssistantMemoryPendingFile(f)
+	}
+	return nil
+}
+
+// Only snapshot open assistant tabs on explicit opt-in. No history scan is
+// needed for dormant tasks: their invalidated source forces a fresh cursor.
+func (a *App) baselineOpenAssistantMemoriesLocked() error {
+	a.mu.RLock()
+	var open []assistantMemoryCandidate
+	for _, tab := range a.tabs {
+		c := a.assistantMemoryCandidateForTabLocked(tab)
+		if usesAssistantMemory(c.PromptMode) && c.SessionPath != "" {
+			open = append(open, c)
+		}
+	}
+	a.mu.RUnlock()
+	if len(open) == 0 {
+		return nil
+	}
+	f := loadAssistantMemoryPendingFile()
+	for _, c := range open {
+		key := canonicalTabSessionPath(c.SessionPath)
+		item := assistantMemoryPendingItem{
+			SessionPath: key, TopicID: c.TopicID, WorkspaceRoot: c.WorkspaceRoot,
+			Model: c.Model, Status: "ignored",
+		}
+		// Pin only local routing metadata before granting permission. A
+		// missing source leaves a blank ID, forcing a fresh cursor later.
+		if cfg, err := config.LoadForRoot(c.WorkspaceRoot); err == nil {
+			if entry, ok := cfg.ResolveExactModel(c.Model); ok {
+				_, total, err := assistantMemoryMessagesSince(key, 0)
+				if err != nil {
+					f.Items[key] = item
+					continue
+				}
+				item.SourceID = assistantMemorySourceID(entry)
+				item.LastProcessedMessages, item.LastQueuedMessages = total, total
+			}
+		}
+		f.Items[key] = item
+	}
+	return saveAssistantMemoryPendingFile(f)
+}
+
+func (item *assistantMemoryPendingItem) ignoreQueuedMessages() {
+	item.LastProcessedMessages = max(item.LastProcessedMessages, item.LastQueuedMessages)
+	item.Status, item.Error = "ignored", ""
 }
 
 func loadAssistantMemoryPendingFile() assistantMemoryPendingFile {
 	out := assistantMemoryPendingFile{Items: map[string]assistantMemoryPendingItem{}}
-	b, err := os.ReadFile(assistantMemoryStatePath())
-	if err != nil {
+	path := assistantMemoryStatePath()
+	if err := config.ValidateProfileDataPath(path); err != nil {
+		out.loadErr = err
 		return out
 	}
-	_ = json.Unmarshal(b, &out)
-	if out.Items == nil {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			out.loadErr = err
+		}
+		return out
+	}
+	out.Items = nil
+	if err := json.Unmarshal(b, &out); err != nil || out.Items == nil {
+		// A damaged cursor must not cause a resend from message zero.
 		out.Items = map[string]assistantMemoryPendingItem{}
+		out.loadErr = errors.New("automatic memory queue is unreadable")
 	}
 	return out
 }
 
 func saveAssistantMemoryPendingFile(f assistantMemoryPendingFile) error {
+	if f.loadErr != nil {
+		return f.loadErr
+	}
 	if f.Items == nil {
 		f.Items = map[string]assistantMemoryPendingItem{}
 	}
 	path := assistantMemoryStatePath()
+	if err := config.ValidateProfileDataPath(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -155,7 +291,19 @@ func saveAssistantMemoryPendingFile(f assistantMemoryPendingFile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".assistant-memory-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return fileutil.ReplaceFile(tmp.Name(), path)
 }
 
 func (a *App) assistantMemoryCandidateForTabLocked(tab *WorkspaceTab) assistantMemoryCandidate {
@@ -182,17 +330,39 @@ func (a *App) markAssistantMemoryPendingForCandidate(c assistantMemoryCandidate,
 	if !usesAssistantMemory(c.PromptMode) || strings.TrimSpace(c.SessionPath) == "" {
 		return
 	}
-	cfg, err := config.LoadForRoot(c.WorkspaceRoot)
-	if err != nil || !cfg.DesktopAssistantAutoMemoryEnabled() {
+	model := strings.TrimSpace(c.Model)
+	entry, err := assistantMemoryProvider(c.WorkspaceRoot, model)
+	if err != nil {
 		return
 	}
-	_, totalMessages, _ := assistantMemoryMessagesSince(c.SessionPath, 0)
+	sourceID := assistantMemorySourceID(entry)
+	_, totalMessages, err := assistantMemoryMessagesSince(c.SessionPath, 0)
+	if err != nil || totalMessages == 0 {
+		return
+	}
 	a.assistantMemoryMu.Lock()
+	if !config.UserAllowsAssistantAutoMemory() {
+		a.assistantMemoryMu.Unlock()
+		return
+	}
 	f := loadAssistantMemoryPendingFile()
+	if f.loadErr != nil {
+		a.assistantMemoryMu.Unlock()
+		return
+	}
 	key := canonicalTabSessionPath(c.SessionPath)
-	item := f.Items[key]
+	item, exists := f.Items[key]
+	if exists && (item.SourceID != sourceID || item.WorkspaceRoot != c.WorkspaceRoot || item.TopicID != c.TopicID) {
+		// No per-message source attribution exists. Start the new source after
+		// this snapshot rather than handing it earlier, possibly mixed history.
+		item = assistantMemoryPendingItem{LastProcessedMessages: totalMessages}
+	}
 	if item.LastProcessedMessages < 0 {
 		item.LastProcessedMessages = 0
+	}
+	if item.Status == "running" && totalMessages == item.LastQueuedMessages {
+		a.assistantMemoryMu.Unlock()
+		return
 	}
 	if (item.Status == "failed" || item.Status == "ignored") && totalMessages <= item.LastQueuedMessages {
 		status := item.Status
@@ -207,18 +377,22 @@ func (a *App) markAssistantMemoryPendingForCandidate(c assistantMemoryCandidate,
 	item.SessionPath = key
 	item.TopicID = c.TopicID
 	item.WorkspaceRoot = c.WorkspaceRoot
-	item.Model = strings.TrimSpace(c.Model)
+	item.Model = model
+	item.SourceID = sourceID
 	item.LastQueuedMessages = totalMessages
-	item.MarkedAt = time.Now().UnixMilli()
+	item.MarkedAt = max(time.Now().UnixMilli(), item.MarkedAt+1)
 	item.Status = "pending"
+	if totalMessages <= item.LastProcessedMessages {
+		item.Status = "done"
+	}
 	item.LastAttemptAt = 0
 	item.LastErrorAt = 0
 	item.RetryCount = 0
 	item.Error = ""
 	f.Items[key] = item
-	_ = saveAssistantMemoryPendingFile(f)
+	err = saveAssistantMemoryPendingFile(f)
 	a.assistantMemoryMu.Unlock()
-	if runNow {
+	if err == nil && runNow && item.Status == "pending" {
 		a.schedulePendingAssistantMemories()
 	}
 }
@@ -237,6 +411,10 @@ func (a *App) schedulePendingAssistantMemories() {
 		return
 	}
 	a.assistantMemoryMu.Lock()
+	if !config.UserAllowsAssistantAutoMemory() {
+		a.assistantMemoryMu.Unlock()
+		return
+	}
 	if a.assistantMemoryTimer != nil {
 		a.assistantMemoryTimer.Stop()
 	}
@@ -247,7 +425,7 @@ func (a *App) schedulePendingAssistantMemories() {
 }
 
 func (a *App) startPendingAssistantMemoriesIfIdle() {
-	if !assistantMemoryFeatureAvailable("") {
+	if !assistantMemoryFeatureAvailable("") || !config.UserAllowsAssistantAutoMemory() {
 		return
 	}
 	a.assistantMemoryMu.Lock()
@@ -268,7 +446,7 @@ func (a *App) startPendingAssistantMemoriesIfIdle() {
 			a.assistantMemoryMu.Lock()
 			a.assistantMemoryWorkerRunning = false
 			a.assistantMemoryMu.Unlock()
-			if shouldReschedule || a.hasRunnableAssistantMemoryPending() {
+			if (shouldReschedule && config.UserAllowsAssistantAutoMemory()) || a.hasRunnableAssistantMemoryPending() {
 				a.schedulePendingAssistantMemories()
 			}
 		}()
@@ -292,10 +470,13 @@ func (a *App) anyTabRunning() bool {
 func (a *App) hasRunnableAssistantMemoryPending() bool {
 	a.assistantMemoryMu.Lock()
 	defer a.assistantMemoryMu.Unlock()
+	if !config.UserAllowsAssistantAutoMemory() {
+		return false
+	}
 	f := loadAssistantMemoryPendingFile()
 	now := time.Now()
 	for _, item := range f.Items {
-		if item.Status == "pending" || (item.Status == "failed" && assistantMemoryShouldRetry(item, now)) {
+		if item.runnable(now) {
 			return true
 		}
 	}
@@ -324,30 +505,44 @@ func (a *App) processPendingAssistantMemories() bool {
 func (a *App) claimNextAssistantMemoryPending() (string, assistantMemoryPendingItem, bool) {
 	a.assistantMemoryMu.Lock()
 	defer a.assistantMemoryMu.Unlock()
+	if !config.UserAllowsAssistantAutoMemory() {
+		return "", assistantMemoryPendingItem{}, false
+	}
 	f := loadAssistantMemoryPendingFile()
 	now := time.Now()
 	for key, item := range f.Items {
-		if item.Status != "pending" && item.Status != "failed" {
-			continue
-		}
-		if item.Status == "failed" && !assistantMemoryShouldRetry(item, now) {
+		if !item.runnable(now) {
 			continue
 		}
 		item.Status = "running"
 		item.LastAttemptAt = now.UnixMilli()
 		item.Error = ""
 		f.Items[key] = item
-		_ = saveAssistantMemoryPendingFile(f)
+		if err := saveAssistantMemoryPendingFile(f); err != nil {
+			return "", assistantMemoryPendingItem{}, false
+		}
 		return key, item, true
 	}
 	return "", assistantMemoryPendingItem{}, false
+}
+
+func (item assistantMemoryPendingItem) runnable(now time.Time) bool {
+	if item.Status != "pending" && !(item.Status == "failed" && assistantMemoryShouldRetry(item, now)) {
+		return false
+	}
+	_, err := item.currentProvider()
+	return err == nil
 }
 
 func (a *App) finishAssistantMemoryPending(key string, item assistantMemoryPendingItem, err error) {
 	a.assistantMemoryMu.Lock()
 	defer a.assistantMemoryMu.Unlock()
 	f := loadAssistantMemoryPendingFile()
-	current := f.Items[key]
+	current, exists := f.Items[key]
+	if !exists || current.Status == "ignored" || current.SourceID != item.SourceID ||
+		current.WorkspaceRoot != item.WorkspaceRoot || current.TopicID != item.TopicID {
+		return
+	}
 	// If a newer tab switch marked the same session while generation was running,
 	// keep its pending state so the new messages are processed by a later pass.
 	if current.Status == "pending" && current.MarkedAt > item.MarkedAt {
@@ -358,7 +553,9 @@ func (a *App) finishAssistantMemoryPending(key string, item assistantMemoryPendi
 		}
 		return
 	}
-	if err != nil {
+	if errors.Is(err, errAssistantMemoryNotAuthorized) {
+		item.ignoreQueuedMessages()
+	} else if err != nil {
 		item.Status = "failed"
 		item.Error = err.Error()
 		item.RetryCount++
@@ -410,10 +607,16 @@ func (a *App) processAssistantMemoryItem(item *assistantMemoryPendingItem) error
 	if sessionPath == "" {
 		return nil
 	}
+	if _, err := item.currentProvider(); err != nil {
+		return err
+	}
 	msgs, total, err := assistantMemoryMessagesSince(sessionPath, item.LastProcessedMessages)
 	if err != nil {
 		return err
 	}
+	// Never include messages appended after this task was queued.
+	total = min(total, item.LastQueuedMessages)
+	msgs = msgs[:min(len(msgs), max(0, total-item.LastProcessedMessages))]
 	if len(msgs) == 0 {
 		item.LastProcessedMessages = total
 		return nil
@@ -421,6 +624,15 @@ func (a *App) processAssistantMemoryItem(item *assistantMemoryPendingItem) error
 	updates, err := a.generateAssistantMemoryUpdates(*item, msgs)
 	if err != nil {
 		return err
+	}
+	// Order the final check and local writes with revocation and clearing.
+	a.assistantMemoryMu.Lock()
+	defer a.assistantMemoryMu.Unlock()
+	if !a.assistantMemoryStillAuthorizedLocked(*item) {
+		// A newer same-source marker may have superseded this completed
+		// request. Advance its cursor without committing a stale response.
+		item.LastProcessedMessages = total
+		return errAssistantMemoryNotAuthorized
 	}
 	store := memory.AssistantStoreFor(config.MemoryUserDir(), item.WorkspaceRoot)
 	if isAutomationWorkspaceRoot(item.WorkspaceRoot) {
@@ -540,14 +752,15 @@ func isAutomationWorkspaceRoot(root string) bool {
 }
 
 func (a *App) generateAssistantMemoryUpdates(item assistantMemoryPendingItem, msgs []provider.Message) ([]assistantMemoryUpdate, error) {
-	entry, err := a.providerEntryForWorkspace(item.WorkspaceRoot, item.Model)
+	entry, err := item.currentProvider()
 	if err != nil {
 		return nil, err
 	}
-	if err := automaticAuxiliaryAllowed(entry); err != nil {
-		return nil, err
+	proxy := netclient.ProxySpec{Mode: netclient.ModeAuto}
+	if entry.NoProxy || entry.Keyless {
+		proxy.Mode = netclient.ModeOff
 	}
-	prov, err := boot.NewProviderWithProxy(entry, netclient.ProxySpec{Mode: netclient.ModeAuto})
+	prov, err := boot.NewProviderWithProxy(entry, proxy)
 	if err != nil {
 		return nil, err
 	}
@@ -558,26 +771,81 @@ func (a *App) generateAssistantMemoryUpdates(item assistantMemoryPendingItem, ms
 		MaxTokens:   1200,
 		Messages: []provider.Message{
 			{Role: provider.RoleSystem, Content: assistantMemoryUpdateSystemPrompt},
-			{Role: provider.RoleUser, Content: assistantMemoryUpdateUserPrompt(item, msgs)},
+			{Role: provider.RoleUser, Content: assistantMemoryUpdateUserPrompt(msgs)},
 		},
 	}
-	ch, err := prov.Stream(ctx, bindAuxiliaryRequest(ctx, auxiliaryMemory, req))
+	req = bindAuxiliaryRequest(ctx, auxiliaryMemory, req)
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	a.assistantMemoryMu.Lock()
+	authorized := a.assistantMemoryStillAuthorizedLocked(item)
+	if authorized {
+		assistantMemoryStreams.Store(a, stop)
+	}
+	a.assistantMemoryMu.Unlock()
+	if !authorized {
+		return nil, errAssistantMemoryNotAuthorized
+	}
+	defer assistantMemoryStreams.Delete(a)
+	ch, err := prov.Stream(ctx, req)
+	if errors.Is(context.Cause(ctx), errAssistantMemoryNotAuthorized) {
+		return nil, errAssistantMemoryNotAuthorized
+	}
 	if err != nil {
 		return nil, err
 	}
 	text, err := collectAuxiliaryText(ctx, ch)
+	if errors.Is(context.Cause(ctx), errAssistantMemoryNotAuthorized) {
+		return nil, errAssistantMemoryNotAuthorized
+	}
 	if err != nil {
 		return nil, err
 	}
 	return parseAssistantMemoryUpdates(text)
 }
 
-func (a *App) providerEntryForWorkspace(workspaceRoot string, modelRef string) (*config.ProviderEntry, error) {
-	cfg, err := config.LoadForRoot(workspaceRoot)
-	if err != nil {
-		return nil, err
+var errAssistantMemoryNotAuthorized = errors.New("automatic memory is disabled or its original model is unavailable")
+
+func assistantMemoryProvider(workspaceRoot, modelRef string) (*config.ProviderEntry, error) {
+	if !assistantMemoryFeatureAvailable(workspaceRoot) || !config.UserAllowsAssistantAutoMemory() {
+		return nil, errAssistantMemoryNotAuthorized
 	}
-	return exactAuxiliaryProvider(cfg, modelRef)
+	cfg, err := config.LoadForRoot(workspaceRoot)
+	if err != nil || !cfg.DesktopAssistantAutoMemoryEnabled() {
+		return nil, errAssistantMemoryNotAuthorized
+	}
+	entry, err := exactAuxiliaryProvider(cfg, modelRef)
+	if err != nil || entry.Name+"/"+entry.Model != modelRef || automaticAuxiliaryAllowed(entry) != nil {
+		return nil, errAssistantMemoryNotAuthorized
+	}
+	return entry, nil
+}
+
+func assistantMemorySourceID(entry *config.ProviderEntry) string {
+	// Pin the routing identity, never the credential itself.
+	source := strings.Join([]string{entry.Name, entry.Kind, entry.BaseURL, entry.Model, entry.APIKeyEnv, fmt.Sprint(entry.Keyless)}, "\x00")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(source)))
+}
+
+func (item assistantMemoryPendingItem) currentProvider() (*config.ProviderEntry, error) {
+	if item.SourceID == "" {
+		return nil, errAssistantMemoryNotAuthorized
+	}
+	entry, err := assistantMemoryProvider(item.WorkspaceRoot, item.Model)
+	if err != nil || assistantMemorySourceID(entry) != item.SourceID {
+		return nil, errAssistantMemoryNotAuthorized
+	}
+	return entry, nil
+}
+
+func (a *App) assistantMemoryStillAuthorizedLocked(item assistantMemoryPendingItem) bool {
+	if _, err := item.currentProvider(); err != nil {
+		return false
+	}
+	current := loadAssistantMemoryPendingFile().Items[item.SessionPath]
+	return current.Status == "running" && current.SourceID == item.SourceID &&
+		current.WorkspaceRoot == item.WorkspaceRoot && current.TopicID == item.TopicID &&
+		current.MarkedAt == item.MarkedAt && current.LastAttemptAt == item.LastAttemptAt
 }
 
 const assistantMemoryUpdateSystemPrompt = `You update Orca's private assistant-mode profile memory.
@@ -595,19 +863,10 @@ If the user says not to remember something, or asks to forget something, return 
 
 Use confidence >= 0.75 only when the memory is clearly durable and helpful for future conversations. Prefer none over speculative profile building.`
 
-func assistantMemoryUpdateUserPrompt(item assistantMemoryPendingItem, msgs []provider.Message) string {
+func assistantMemoryUpdateUserPrompt(msgs []provider.Message) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Conversation title/topic ID: %s\n", item.TopicID)
-	fmt.Fprintf(&b, "Workspace: %s\n", item.WorkspaceRoot)
-	b.WriteString("\nExisting assistant memory index:\n")
-	store := memory.AssistantStoreFor(config.MemoryUserDir(), item.WorkspaceRoot)
-	if isAutomationWorkspaceRoot(item.WorkspaceRoot) {
-		if canonical, err := memory.EnsureCanonicalAssistantStore(config.MemoryUserDir()); err == nil {
-			store = canonical
-		}
-	}
-	b.WriteString(strings.TrimSpace(store.Index()))
-	b.WriteString("\n\nNew real user/assistant messages since the last memory update:\n")
+	// The shared index may contain records learned through other sources.
+	b.WriteString("New real user/assistant messages since the last memory update:\n")
 	for _, m := range msgs {
 		role := "assistant"
 		if m.Role == provider.RoleUser {

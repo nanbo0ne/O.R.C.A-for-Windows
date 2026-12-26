@@ -26,8 +26,9 @@ const (
 	commandOutputWait   = 30 * time.Second
 )
 
-// CommandSessions owns foreground pipes for ONE controller. Unlike bash's
-// background jobs, these processes die with the initiating turn or Close.
+// CommandSessions owns one controller's processes. Foreground pipes die with
+// their turn. Detached reservations share admission limits and Reset/Close,
+// but expose no foreground session handles.
 type CommandSessions struct {
 	workspace Workspace
 	project   string
@@ -190,8 +191,8 @@ func (m *CommandSessions) Tools(sessionID ...func(context.Context) string) []too
 	}
 	return []tool.Tool{
 		commandSessionTool{m, scope, "exec_command",
-			"Run a command (PowerShell on Windows; bash or sh elsewhere). Describe its purpose. Waits up to 10s for exit; yield_time_ms:0 for interactive work. Reuse session_id with job_output(wait:true) or write_stdin. Inspect exit_code (even for failure) and total_dropped_bytes. Buffer: 4 MiB. Large previews include archive.ref for read_tool_result.",
-			`{"type":"object","additionalProperties":false,"properties":{"description":{"type":"string","maxLength":80,"description":"Short user-facing purpose in their language. No paths, secrets or claims of success."},"command":{"type":"string","minLength":1,"description":"For a user-supplied verbatim command, copy the original text exactly, including quotes and newlines. No wrappers, joined lines, appended status checks or reruns. The tool reports the exit code. For restricted commands every line must be allowed; list, search and verify with dedicated tools, not extra shell statements."},"shell":{"type":"string","enum":["powershell","pwsh","bash","cmd"]},"workdir":{"type":"string","description":"Directory within the workspace."},"timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Total runtime; cannot extend the configured shell timeout."},` + commandYield + `},"required":["command"]}`, false},
+			"Run a command (PowerShell on Windows; bash or sh elsewhere). Describe its purpose. Use run_in_background:true for a finite noninteractive background command; never poll job_output for a background job. Foreground waits up to 10s for exit; yield_time_ms:0 for interactive work. Reuse session_id with job_output(wait:true) or write_stdin. Inspect exit_code (even for failure) and total_dropped_bytes. Buffer: 4 MiB. Large previews include archive.ref for read_tool_result.",
+			`{"type":"object","additionalProperties":false,"properties":{"description":{"type":"string","maxLength":80,"description":"Short user-facing purpose in their language. No paths, secrets or claims of success."},"command":{"type":"string","minLength":1,"description":"For a user-supplied verbatim command, copy the original text exactly, including quotes and newlines. No wrappers, joined lines, appended status checks or reruns. The tool reports the exit code. For restricted commands every line must be allowed; list, search and verify with dedicated tools, not extra shell statements."},"shell":{"type":"string","enum":["powershell","pwsh","bash","cmd"]},"workdir":{"type":"string","description":"Directory within the workspace."},"timeout_ms":{"type":"integer","minimum":1,"maximum":86400000,"description":"Total runtime; may shorten but never extend the applicable foreground or background limit."},"run_in_background":{"type":"boolean","description":"Returns a background job_id instead of session_id. Stdin closed. Do not combine with yield_time_ms."},` + commandYield + `},"required":["command"]}`, false},
 		commandSessionTool{m, scope, "write_stdin",
 			"Send exact UTF-8 chars (include a newline if needed) to a running exec_command, or omit chars to poll new output. close_stdin sends EOF after chars. stop terminates the process tree.",
 			`{"type":"object","additionalProperties":false,"properties":{` + commandSessionID + `,"chars":{"type":"string","description":"At most 65536 UTF-8 bytes."},"close_stdin":{"type":"boolean"},"stop":{"type":"boolean"},` + commandYield + `},"required":["session_id"]}`, false},
@@ -208,6 +209,7 @@ func (m *CommandSessions) Tools(sessionID ...func(context.Context) string) []too
 }
 
 type commandSessionArgs struct {
+	Background  bool   `json:"run_in_background"`
 	Command     string `json:"command"`
 	Description string `json:"description"`
 	Shell       string `json:"shell"`
@@ -249,6 +251,9 @@ func (t commandSessionTool) parse(args json.RawMessage) (commandSessionArgs, err
 	}
 	if p.YieldMS != nil && (*p.YieldMS < 0 || *p.YieldMS > 60000) {
 		return p, errors.New("yield_time_ms must be between 0 and 60000")
+	}
+	if p.Background && p.YieldMS != nil {
+		return p, errors.New("yield_time_ms is for foreground commands only")
 	}
 	if p.Offset != nil && *p.Offset < 0 {
 		return p, errors.New("offset must be a nonnegative UTF-8 byte position")
@@ -294,6 +299,9 @@ func (t commandSessionTool) Execute(ctx context.Context, args json.RawMessage) (
 		if strings.TrimSpace(p.Command) == "" {
 			return "", errors.New("command is required")
 		}
+		if p.Background {
+			return t.manager.startBackground(ctx, owner, p)
+		}
 		yield = commandStartWait
 		s, err = t.manager.start(ctx, owner, p)
 	default:
@@ -333,7 +341,7 @@ func (m *CommandSessions) lookup(owner commandOwner, id string) *commandSession 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, s := range m.sessions {
-		if s.owner == owner && s.id == id {
+		if !s.detached && s.owner == owner && s.id == id {
 			return s
 		}
 	}
@@ -345,7 +353,7 @@ func (m *CommandSessions) list(owner commandOwner) (string, error) {
 	defer m.mu.Unlock()
 	results := []commandResult{}
 	for _, s := range m.sessions {
-		if s.owner == owner {
+		if !s.detached && s.owner == owner {
 			s.mu.Lock()
 			r, _ := s.readPageLocked(false, nil)
 			s.reportedRunning = !r.Terminal
@@ -427,14 +435,18 @@ func (m *CommandSessions) admit(s *commandSession) error {
 }
 
 func (m *CommandSessions) discardStart(s *commandSession) {
-	m.mu.Lock()
-	if i := slices.Index(m.sessions, s); i >= 0 {
-		m.sessions = slices.Delete(m.sessions, i, i+1)
-	}
-	m.mu.Unlock()
+	m.remove(s)
 	s.mu.Lock()
 	s.result.Status, s.result.StdinClosed = "failed", true
 	close(s.done)
 	s.mu.Unlock()
 	m.wg.Done()
+}
+
+func (m *CommandSessions) remove(s *commandSession) {
+	m.mu.Lock()
+	if i := slices.Index(m.sessions, s); i >= 0 {
+		m.sessions = slices.Delete(m.sessions, i, i+1)
+	}
+	m.mu.Unlock()
 }

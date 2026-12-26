@@ -95,6 +95,9 @@ func Load(opts Options) *Set {
 			index = combineIndexes(index, promptIndex(assistantStore))
 		}
 	}
+	if warning == "" && hasUnboundMemory(opts.UserDir, cwd, profile, assistantStore) {
+		warning = "[Unverified legacy workspace memory left in place. Confirm ownership before importing.]"
+	}
 	return &Set{
 		Docs:             docs,
 		discoveryWarning: warning,
@@ -108,6 +111,24 @@ func Load(opts Options) *Set {
 	}
 }
 
+// An old directory has no owner metadata. Check only for its presence,
+// never load, claim for the first opener, or rewrite a possibly shared file.
+func hasUnboundMemory(userDir, cwd, profile string, assistant Store) bool {
+	if userDir == "" {
+		return false
+	}
+	exists := func(name string) bool {
+		p := filepath.Join(userDir, "projects", slugify(absOf(cwd)), name)
+		if config.ValidateProfileDataPath(p) != nil {
+			return false
+		}
+		info, err := os.Lstat(p)
+		return err == nil && info.IsDir()
+	}
+	return profile != ProfileAssistant && exists("memory") ||
+		profile != ProfileSharedAgent && assistant == AssistantStoreFor(userDir, cwd) && exists("assistant-memory")
+}
+
 // Cap only the automatic prompt view. Store.Index and the editor retain the
 // complete source. Never present a partial link as a usable memory reference.
 func promptIndex(store Store) string {
@@ -115,11 +136,11 @@ func promptIndex(store Store) string {
 		return ""
 	}
 	path := filepath.Join(store.Dir, indexFile)
+	if store.checkPath(path) != nil {
+		return "[memory index blocked by profile policy]"
+	}
 	if _, err := os.Lstat(path); os.IsNotExist(err) {
 		return ""
-	}
-	if config.ValidateProfileDataPath(path) != nil {
-		return "[memory index blocked by profile policy]"
 	}
 	const limit = 12 << 10
 	f, _, err := openDocument(store.Dir, path)
@@ -281,7 +302,7 @@ func (s *Set) AssistantRecallBlock(bodyCharBudget int) string {
 	}
 	index := promptIndex(s.AssistantStore)
 	memories := s.AssistantStore.List()
-	if index == "" && len(memories) == 0 {
+	if index == "" && len(memories) == 0 && s.discoveryWarning == "" {
 		return ""
 	}
 	if bodyCharBudget <= 0 {
@@ -290,6 +311,9 @@ func (s *Set) AssistantRecallBlock(bodyCharBudget int) string {
 	var b strings.Builder
 	b.WriteString("# Assistant Memories\n\n")
 	b.WriteString("Persistent assistant-mode memory from prior Orca conversations. Use only the parts relevant to the user's current request. Do not mention the memory system unless the user asks why you know something.\n")
+	if s.discoveryWarning != "" {
+		fmt.Fprintf(&b, "\n%s\n", s.discoveryWarning)
+	}
 	if index != "" {
 		b.WriteString("\n## Memory index\n\n")
 		b.WriteString(index)

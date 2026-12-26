@@ -52,7 +52,6 @@ func auxiliaryFixture(t *testing.T) (*App, *config.Config, *auxiliaryFixtureProv
 	p := &auxiliaryFixtureProvider{reply: "{\"memories\":[]}"}
 	kind := "synthetic-auxiliary-" + event.NewRequestID()
 	provider.Register(kind, func(provider.Config) (provider.Provider, error) { return p, nil })
-	t.Setenv("ORCA_SYNTHETIC_AUX_KEY", "synthetic-only")
 	cfg := config.Default()
 	cfg.Providers = []config.ProviderEntry{{Name: p.Name(), Kind: kind, Model: "model", APIKeyEnv: "ORCA_SYNTHETIC_AUX_KEY"}}
 	cfg.DefaultModel, cfg.Bot.Model = p.Name()+"/model", ""
@@ -60,15 +59,20 @@ func auxiliaryFixture(t *testing.T) (*App, *config.Config, *auxiliaryFixtureProv
 	if err := cfg.SaveTo(config.UserConfigPath()); err != nil {
 		t.Fatal(err)
 	}
+	// Isolated profiles intentionally ignore API keys in the process environment.
+	if err := os.WriteFile(config.UserCredentialsPath(), []byte("ORCA_SYNTHETIC_AUX_KEY=synthetic-only\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Providers[0].WithAPIKey("synthetic-only")
 	app := &App{tabs: map[string]*WorkspaceTab{"side": {ID: "side", WorkspaceRoot: root, model: cfg.DefaultModel}},
 		sideChatCancels: map[string]sideChatCancel{}}
 	return app, cfg, p
 }
 
 func TestAuxiliaryMissingSourceNeverFallsBack(t *testing.T) {
-	for _, mode := range []string{"memory", "continuity", "welcome", "sidebar"} {
+	for _, mode := range []string{"memory", "continuity", "sidebar"} {
 		t.Run(mode, func(t *testing.T) {
-			app, cfg, p := auxiliaryFixture(t)
+			app, _, p := auxiliaryFixture(t)
 			var err error
 			switch mode {
 			case "memory":
@@ -76,12 +80,6 @@ func TestAuxiliaryMissingSourceNeverFallsBack(t *testing.T) {
 			case "continuity":
 				p.reply = "NEW"
 				_, err = app.decideBotContinuity(context.Background(), "removed-source", bot.SessionChoice{}, "synthetic")
-			case "welcome":
-				cfg.Bot.Model = "removed-web/model"
-				if err := cfg.SaveTo(config.UserConfigPath()); err != nil {
-					t.Fatal(err)
-				}
-				_, err = app.generateWelcomeSuggestions()
 			case "sidebar":
 				app.tabs["side"].model = "removed-source"
 				err = app.SendSideChat("side", "synthetic")
@@ -94,19 +92,21 @@ func TestAuxiliaryMissingSourceNeverFallsBack(t *testing.T) {
 }
 
 func TestAuxiliaryDirectRequestsHaveHostAttribution(t *testing.T) {
-	for _, mode := range []string{"memory", "continuity", "welcome", "probe", "sidebar"} {
+	for _, mode := range []string{"memory", "continuity", "probe", "sidebar"} {
 		t.Run(mode, func(t *testing.T) {
 			app, cfg, p := auxiliaryFixture(t)
 			var err error
 			switch mode {
 			case "memory":
-				_, err = app.generateAssistantMemoryUpdates(assistantMemoryPendingItem{Model: cfg.DefaultModel}, nil)
+				queueSyntheticMemory(t, app, cfg)
+				_, item, ok := app.claimNextAssistantMemoryPending()
+				if !ok {
+					t.Fatal("configured memory request was not admitted")
+				}
+				_, err = app.generateAssistantMemoryUpdates(item, nil)
 			case "continuity":
 				p.reply = "NEW"
 				_, err = app.decideBotContinuity(context.Background(), cfg.DefaultModel, bot.SessionChoice{}, "synthetic")
-			case "welcome":
-				p.reply = "[\"Review synthetic work\",\"Check synthetic plans\",\"Summarize synthetic notes\",\"Explain synthetic steps\"]"
-				_, err = app.generateWelcomeSuggestions()
 			case "probe":
 				err = probeProviderCredential(context.Background(), cfg.Providers[0], "synthetic-only")
 			case "sidebar":
@@ -123,7 +123,7 @@ func TestAuxiliaryDirectRequestsHaveHostAttribution(t *testing.T) {
 				t.Fatal("auxiliary request has no host request/task/purpose attribution")
 			}
 			want := map[string]provider.RequestPurpose{"memory": auxiliaryMemory, "continuity": provider.RequestPurposeClassifier,
-				"welcome": auxiliaryWelcome, "probe": auxiliaryProbe, "sidebar": provider.RequestPurposeTurn}
+				"probe": auxiliaryProbe, "sidebar": provider.RequestPurposeTurn}
 			if req.Purpose != want[mode] {
 				t.Fatal("auxiliary purpose was mislabeled")
 			}
@@ -162,7 +162,7 @@ func TestSideChatCancellationDoesNotCommitPartialReply(t *testing.T) {
 }
 
 func TestAutomaticAuxiliaryWebSourceNeverUsesDefault(t *testing.T) {
-	for _, mode := range []string{"memory", "continuity", "welcome", "title", "probe"} {
+	for _, mode := range []string{"memory", "continuity", "title", "probe"} {
 		t.Run(mode, func(t *testing.T) {
 			app, cfg, p := auxiliaryFixture(t)
 			web := config.ProviderEntry{Name: "deepseek-web-beta", Kind: cfg.Providers[0].Kind, Model: "web"}
@@ -178,8 +178,6 @@ func TestAutomaticAuxiliaryWebSourceNeverUsesDefault(t *testing.T) {
 				_, err = app.generateAssistantMemoryUpdates(assistantMemoryPendingItem{Model: ref}, nil)
 			case "continuity":
 				_, err = app.decideBotContinuity(context.Background(), ref, bot.SessionChoice{}, "synthetic")
-			case "welcome":
-				_, err = app.generateWelcomeSuggestions()
 			case "title":
 				_, err = app.generateTopicTitleWithProvider("", "synthetic user", "synthetic answer", ref)
 			case "probe":

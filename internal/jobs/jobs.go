@@ -13,6 +13,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -20,7 +21,6 @@ import (
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/event"
-	fileenc "github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil/encoding"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/nilutil"
 )
 
@@ -28,10 +28,11 @@ import (
 type Status string
 
 const (
-	Running Status = "running"
-	Done    Status = "done"
-	Failed  Status = "failed"
-	Killed  Status = "killed"
+	Running  Status = "running"
+	Done     Status = "done"
+	Failed   Status = "failed"
+	TimedOut Status = "timed_out"
+	Killed   Status = "killed"
 )
 
 // View is a read-only snapshot of a job for the status bar.
@@ -57,16 +58,20 @@ type Result struct {
 // take the same lock.
 type Job struct {
 	ID    string
-	Kind  string // "bash" | "task"
+	Kind  string // "bash" | "exec_command" | "task"
 	Label string
 
 	mu         sync.Mutex
 	buf        bytes.Buffer
-	readOffset int
+	readOffset int64 // absolute stream positions, including any omitted bytes
+	streamSize int64
 	status     Status
 	result     string
 	resultRead bool // result already surfaced by Output (task jobs stream nothing to buf)
 	startedAt  int64
+	finishedAt int64
+	exitCode   *int
+	truncated  bool
 	owner      *Scope
 	cancel     context.CancelFunc
 	done       chan struct{}
@@ -99,6 +104,12 @@ type Manager struct {
 	order     []string
 	completed []string // finished-job summaries awaiting drain into the next turn
 	stopped   bool
+	changed   func()
+
+	commandTimeout func() time.Duration
+
+	retained      []*Job
+	retainedBytes int
 }
 
 // NewManager returns a Manager whose jobs run under a fresh session-scoped
@@ -120,7 +131,8 @@ type jobWriter struct{ j *Job }
 func (w jobWriter) Write(p []byte) (int, error) {
 	w.j.mu.Lock()
 	defer w.j.mu.Unlock()
-	return w.j.buf.Write(p)
+	w.j.captureLocked(p)
+	return len(p), nil // always drain the child, even when retention is full
 }
 
 // Start launches run on a goroutine under the manager's session context and
@@ -137,6 +149,27 @@ func (m *Manager) start(owner *Scope, kind, label string, run func(context.Conte
 	return j
 }
 
+// SetCommandTimeoutSource binds a host preference to future detached commands.
+// Synchronous callers and hosts without the preference keep their prior limits.
+func (m *Manager) SetCommandTimeoutSource(source func() time.Duration) {
+	m.mu.Lock()
+	m.commandTimeout = source
+	m.mu.Unlock()
+}
+
+func (s *Scope) CommandTimeout(fallback time.Duration) time.Duration {
+	m := s.manager
+	m.mu.Lock()
+	source := m.commandTimeout
+	m.mu.Unlock()
+	if source != nil {
+		if d := source(); d > 0 && d <= 24*time.Hour {
+			return d
+		}
+	}
+	return fallback
+}
+
 // StartIfActive checks the caller only at admission. Once registered, the job
 // belongs to the session, even if the foreground turn ends immediately.
 func (s *Scope) StartIfActive(ctx context.Context, kind, label string, run func(context.Context, io.Writer) (string, error)) (*Job, error) {
@@ -144,6 +177,7 @@ func (s *Scope) StartIfActive(ctx context.Context, kind, label string, run func(
 }
 
 func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string, run func(context.Context, io.Writer) (string, error)) (*Job, error) {
+	label = safeLabel(label)
 	m.mu.Lock()
 	if err := caller.Err(); err != nil {
 		m.mu.Unlock()
@@ -152,6 +186,10 @@ func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string
 	if owner != nil && (owner != m.current || m.stopped) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("background job session is closed")
+	}
+	if owner != nil && m.changed != nil && len(m.active) >= 8 {
+		m.mu.Unlock()
+		return nil, errors.New("too many active background jobs; finish or stop one first")
 	}
 	owner = m.current
 	m.seq++
@@ -170,7 +208,12 @@ func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string
 	m.active[j.done] = struct{}{}
 	m.mu.Unlock()
 
-	owner.EmitTo(m.sink, event.Event{Kind: event.Notice, Level: event.LevelInfo, Text: startedText(kind, id, label)})
+	observe, _ := caller.Value(admissionKey{}).(func(*Job))
+	if observe != nil {
+		observe(j)
+	}
+	owner.EmitTo(m.sink, event.Event{Kind: event.Notice, Level: event.LevelInfo, Text: startedText(kind, id, "")})
+	owner.notify()
 
 	go func() {
 		defer func() {
@@ -179,13 +222,16 @@ func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string
 			delete(m.active, j.done)
 			close(j.done) // WaitStopped can return as soon as this is published.
 			m.mu.Unlock()
+			owner.notify()
 		}()
 		result, err := run(ctx, jobWriter{j})
 
 		var st Status
 		switch {
-		case ctx.Err() != nil:
+		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			st = Killed
+		case errors.Is(err, context.DeadlineExceeded):
+			st = TimedOut
 		case err != nil:
 			st = Failed
 			if result == "" {
@@ -194,48 +240,43 @@ func (m *Manager) admit(caller context.Context, owner *Scope, kind, label string
 		default:
 			st = Done
 		}
-		// Queue the drain note (and emit the closing Notice) BEFORE publishing the
-		// terminal status. Wait(nil)/resolve only block on Running jobs, so if the
-		// status flipped to terminal before the note was queued, a Wait could observe
-		// completion, skip j.done, and DrainCompletedNote would race ahead of the
-		// bookkeeping (the TestDrainMultiple -race flake). Recording first makes an
-		// observed terminal status imply the note is already queued.
-		j.owner.recordCompletion(id, kind, label, st, err)
-
+		// Commit status and note together. A racing Kill must not publish a
+		// success notification; a fast Wait must not miss the completion.
+		m.mu.Lock()
 		j.mu.Lock()
-		j.result = result
-		if j.status != Killed { // a concurrent Kill already published Killed — keep it
-			j.status = st
+		if j.status == Killed || m.stopped || m.current != owner {
+			st = Killed
 		}
+		j.status, j.finishedAt = st, nowMs()
+		j.result = result
+		if len(result) > outputLimit {
+			j.result = clippedResult(result)
+			j.truncated = true
+		}
+		if m.current == owner && observe == nil {
+			m.completed = append(m.completed, fmt.Sprintf("%s: %s", id, st))
+		}
+		size := j.buf.Cap() + len(j.result)
 		j.mu.Unlock()
+		if m.current == owner && m.changed != nil && size != 0 {
+			m.retainLocked(j, size)
+		}
+		m.mu.Unlock()
+		owner.recordCompletion(id, kind, st)
 	}()
 	return j, nil
 }
 
-// recordCompletion queues the finished-job summary for DrainCompletedNote and
-// emits a closing Notice (warn for a failure, info otherwise).
-func (s *Scope) recordCompletion(id, kind, label string, st Status, err error) {
-	tag := id
-	if label != "" {
-		tag = fmt.Sprintf("%s (%s)", id, label)
-	}
-	m := s.manager
-	m.mu.Lock()
-	if s != m.current {
-		m.mu.Unlock()
-		return
-	}
-	m.completed = append(m.completed, fmt.Sprintf("%s — %s", tag, st))
-	m.mu.Unlock()
-
+// Never put command lines, task answers or raw errors into lifecycle notices.
+func (s *Scope) recordCompletion(id, kind string, st Status) {
 	level, text := event.LevelInfo, fmt.Sprintf("background %s finished: %s", kind, id)
 	switch st {
-	case Failed:
-		level, text = event.LevelWarn, fmt.Sprintf("background %s failed: %s — %v", kind, id, err)
+	case Failed, TimedOut:
+		level, text = event.LevelWarn, fmt.Sprintf("background %s %s: %s", kind, st, id)
 	case Killed:
 		text = fmt.Sprintf("background %s killed: %s", kind, id)
 	}
-	s.EmitTo(m.sink, event.Event{Kind: event.Notice, Level: level, Text: text})
+	s.EmitTo(s.manager.sink, event.Event{Kind: event.Notice, Level: level, Text: text})
 }
 
 func (s *Scope) get(id string) *Job {
@@ -262,9 +303,8 @@ func (s *Scope) Output(id string) (text string, status Status, ok bool) {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	full := j.buf.Bytes()
-	text = fileenc.DecodeText(full[j.readOffset:])
-	j.readOffset = len(full)
+	text = j.streamLocked(j.readOffset)
+	j.readOffset = j.streamSize
 	// A task job streams nothing to the buffer — its answer lands in result. Once
 	// it is terminal with no buffered output, surface that result once so a task's
 	// answer is visible here too (bash_output's description promises task support).
@@ -381,11 +421,11 @@ func (s *Scope) results(targets []*Job) []Result {
 		j.mu.Lock()
 		text := j.result
 		if text == "" {
-			text = fileenc.DecodeText(j.buf.Bytes())
-		} else if j.Kind == "bash" && j.status == Failed && j.buf.Len() != 0 {
+			text = j.streamLocked(0)
+		} else if (j.Kind == "bash" || j.Kind == "exec_command") && j.status == Failed && j.buf.Len() != 0 {
 			// Bash returns the exit error separately from its diagnostics.
 			// Wait reads the entire stream without advancing bash_output.
-			text += "\n" + fileenc.DecodeText(j.buf.Bytes())
+			text += "\n" + j.streamLocked(0)
 		}
 		out = append(out, Result{ID: j.ID, Kind: j.Kind, Label: j.Label, Status: j.status, Output: text})
 		j.mu.Unlock()

@@ -19,7 +19,8 @@ type Session struct {
 	disk            sessionVersion // protected by mu; inherited by same-path rebuilds
 	carried         bool           // message-only rebuild, awaiting initial controller binding
 	Messages        []provider.Message
-	rewriteVersion  int // bumped each time the log is rewritten (compact/fold)
+	rewriteVersion  int    // bumped each time the log is rewritten (compact/fold)
+	historyRevision uint64 // in-memory invalidation for parked turns, including same-size edits
 	display         *displayState
 	usage           sessionUsage
 	activeUsageTurn string
@@ -48,6 +49,10 @@ func (s *Session) addMessage(m provider.Message, display string, composed bool) 
 	m.Files = cloneFileSnapshots(m.Files)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addMessageLocked(m, display, composed)
+}
+
+func (s *Session) addMessageLocked(m provider.Message, display string, composed bool) string {
 	s.ensureDisplayLocked()
 	s.Messages = append(s.Messages, m)
 	s.appendDisplayLocked(m)
@@ -75,6 +80,7 @@ func (s *Session) Replace(msgs []provider.Message) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.carried = len(msgs) > 0 && len(s.Messages) == 0 && s.display == nil && s.disk.path == ""
+	s.historyRevision++
 	s.ensureDisplayLocked()
 	// Same-size edits (for example removing an internal goal marker) update
 	// their original display entries without discarding archived conversation.

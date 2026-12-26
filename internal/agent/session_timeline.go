@@ -128,6 +128,7 @@ func (s *Session) commitCompaction(ctx context.Context, before, msgs []provider.
 }
 
 func (s *Session) rewriteContextLocked(msgs []provider.Message, marker *DisplayEntry) {
+	s.historyRevision++
 	s.ensureDisplayLocked()
 	ids := make([]string, len(msgs))
 	if marker != nil || len(msgs) != len(s.Messages) {
@@ -205,6 +206,7 @@ var displayAttachmentPath = regexp.MustCompile(`(?:\.orca|\.deepseek-orca)/attac
 func (s *Session) RelocateImages(resolve func(string) string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.historyRevision++
 	s.ensureDisplayLocked()
 	mapMessage := func(m provider.Message) provider.Message {
 		m.Images = append([]provider.ImageContent(nil), m.Images...)

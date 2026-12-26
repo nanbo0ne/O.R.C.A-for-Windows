@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,6 +63,9 @@ type Options struct {
 	Model      string
 	MaxSteps   int
 	RequireKey bool
+	// OfflineWhenUnconfigured keeps desktop history and drafts available
+	// before setup. Never bind an unconfigured preset to an HTTP transport.
+	OfflineWhenUnconfigured bool
 	// ProbeMissingContext reads the provider catalog once when the resolved
 	// model has no context window. The desktop enables it so a local
 	// OpenAI-compatible server (llama.cpp reports meta.n_ctx) fills the
@@ -166,6 +170,27 @@ func normalizePromptMode(mode string, enhanced bool) string {
 	}
 }
 
+// Recheck before each network attempt, including redirects and fallback
+// mirrors. A user can revoke permission while the first attempt is pending.
+type codegraphDownloadTransport struct {
+	codegraph config.CodegraphConfig
+	next      http.RoundTripper
+}
+
+func (t codegraphDownloadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	err := req.Context().Err()
+	if err == nil && !t.codegraph.UserAllowsAutoInstall() {
+		err = errors.New("codegraph: download not authorized")
+	}
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	return t.next.RoundTrip(req)
+}
+
 // Build loads config, resolves the model(s), and returns a Controller wrapping a
 // single Agent, or a two-model Coordinator when agent.planner_model is set. The
 // returned controller owns plugin subprocesses; call Close (via Controller.Close)
@@ -210,7 +235,8 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	metadataStore := modelmeta.Load("")
 	mainMetadata := modelmeta.Resolve(entry, metadataStore)
-	if opts.ProbeMissingContext {
+	offline := opts.OfflineWhenUnconfigured && !entry.Configured()
+	if opts.ProbeMissingContext && !offline {
 		mainMetadata = modelmeta.DiscoverMissingContext(ctx, entry, metadataStore, mainMetadata)
 	}
 	entry.ContextWindow = mainMetadata.ContextWindow
@@ -249,7 +275,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	// A resolvable model whose API key env is unset would otherwise build fine
 	// (RequireKey is false so the UI stays reachable) and then fail silently on the
 	// first request, showing as an empty/dead model. Surface the cause up front.
-	if !opts.RequireKey && entry.APIKeyEnv != "" && entry.APIKey() == "" {
+	if !offline && !opts.RequireKey && entry.APIKeyEnv != "" && entry.APIKey() == "" {
 		sink.Emit(event.Event{Kind: event.Notice, Text: fmt.Sprintf("model %q is selected but its API key %s is not set — requests will fail until you set it", modelName, entry.APIKeyEnv)})
 	}
 	jm := jobs.NewManager(sink)
@@ -263,7 +289,13 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		return nil, err
 	}
 
-	execProv, err := newProviderWithEffort(entry, proxySpec, opts.EffortOverride != nil)
+	runtimeProvider := func(e *config.ProviderEntry, manual bool) (provider.Provider, error) {
+		if offline || (opts.OfflineWhenUnconfigured && !e.Configured()) {
+			return disconnectedProvider(e.Name), nil
+		}
+		return newProviderWithEffort(e, proxySpec, manual)
+	}
+	execProv, err := runtimeProvider(entry, opts.EffortOverride != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +316,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			riskMetadata := modelmeta.Resolve(reviewerEntry, metadataStore)
 			riskPricing = riskMetadata.Pricing
 			riskEndpoint = reviewerEntry.BaseURL
-			reviewerProv, reviewerErr := NewProviderWithProxy(reviewerEntry, proxySpec)
+			reviewerProv, reviewerErr := runtimeProvider(reviewerEntry, false)
 			if reviewerErr != nil {
 				slog.Warn("risk reviewer provider unavailable; automatic review will use fallback behavior", "model", configured, "err", reviewerErr)
 				riskProv = nil
@@ -421,22 +453,14 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	lazySpecs := PluginSpecs(lazyEntries)
 	bgSpecs := PluginSpecs(bgEntries)
 
-	// CodeGraph is a built-in MCP server fetched on first use. When it resolves,
-	// inject it as one more stdio plugin pinned to the project root (it is
-	// cwd-aware); EnsureInit only creates .codegraph/ (fast, size-independent),
-	// serve's daemon then indexes in the background, so startup never blocks even
-	// on a large repo. When it is not yet installed, fetch it in the background
-	// (one-time, ~45MB) if auto_install is on — startup still never blocks, the
-	// tools come online next session — otherwise point the user at the explicit
-	// install command. A failed init or fetch is a notice, not fatal.
-	//
-	// CodeGraph is fixed to background startup. Legacy tier values are ignored so
-	// enabling it never blocks chat startup.
+	// A local CodeGraph launcher needs no download permission. EnsureInit
+	// creates .codegraph/; the daemon indexes in the background. Only a
+	// separate user opt-in can fetch a missing launcher for the next session.
 	useCodegraph := codingMode && cfg.Codegraph.Enabled && !opts.DisabledMCP["codegraph"]
 	if useCodegraph {
 		bin, ok := codegraph.Resolve(cfg.Codegraph.Path)
 		switch {
-		case ok && !codegraph.IndexableRoot(root):
+		case !codegraph.IndexableRoot(root):
 			sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn,
 				Text: "codegraph: project root is a filesystem root — skipped to avoid indexing the whole volume"})
 		case ok:
@@ -465,15 +489,17 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 			}
 			bgSpecs = append(bgSpecs, spec)
 			bgNotice()
-		case cfg.Codegraph.AutoInstall:
+		case ctx.Err() == nil && cfg.Codegraph.UserAllowsAutoInstall():
 			notify := func(msg string) { sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelInfo, Text: msg}) }
-			notify("codegraph: fetching code-intelligence runtime in the background (one-time) — symbol-graph tools available next session")
-			codegraphClient, err := netclient.NewHTTPClient(proxySpec, netclient.TransportOptions{})
+			transport, err := netclient.NewTransport(proxySpec, netclient.TransportOptions{})
 			if err != nil {
 				notify("codegraph: install skipped (" + err.Error() + ")")
 			} else {
+				client := &http.Client{Transport: codegraphDownloadTransport{cfg.Codegraph, transport}}
 				go func() {
-					if _, err := codegraph.InstallWithClient(context.WithoutCancel(ctx), codegraphClient, nil); err != nil {
+					defer transport.CloseIdleConnections()
+					notify("codegraph: fetching code-intelligence runtime in the background (one-time) — symbol-graph tools available next session")
+					if _, err := codegraph.InstallWithClient(ctx, client, nil); err != nil {
 						notify("codegraph: install failed (" + err.Error() + ") — using grep/glob; retries next session")
 					} else {
 						notify("codegraph: installed — symbol-graph tools available next session")
@@ -635,7 +661,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		resolvedMetadata := modelmeta.Resolve(&me, metadataStore)
 		me.ContextWindow = resolvedMetadata.ContextWindow
 		me.Price = resolvedMetadata.Pricing
-		p, err := NewProviderWithProxy(&me, proxySpec)
+		p, err := runtimeProvider(&me, false)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -900,7 +926,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	spec.Deferred = runtimeTools.FocusLocalTools()
 	spec.Routing = config.BuildToolRoutingPolicy(routingLibrary, !codingMode, hasTool)
 	spec.ToolGuide = sessionToolGuidance(reg)
-	sysPrompt := spec.Build()
+	sysPrompt := spec.BuildForTools(hasTool)
 	if codingMode {
 		sysPrompt = memory.Compose(sysPrompt, mem)
 	}
@@ -954,7 +980,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		pe.ContextWindow = plannerMetadata.ContextWindow
 		pe.Price = plannerMetadata.Pricing
 		if pe.Model != entry.Model {
-			plannerProv, err := NewProviderWithProxy(pe, proxySpec)
+			plannerProv, err := runtimeProvider(pe, false)
 			if err != nil {
 				return nil, fmt.Errorf("planner %q: %w", pm, err)
 			}
@@ -980,7 +1006,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		if !ok {
 			return nil, fmt.Errorf("auto_plan_classifier %q is not a configured provider", cm)
 		}
-		classifierProv, err := NewProviderWithProxy(ce, proxySpec)
+		classifierProv, err := runtimeProvider(ce, false)
 		if err != nil {
 			return nil, fmt.Errorf("auto_plan_classifier %q: %w", cm, err)
 		}
@@ -1010,7 +1036,7 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 		Cleanup:                cleanup,
 		BalanceURL:             entry.BalanceURL,
 		BalanceKey:             entry.APIKey(),
-		BalanceClient:          balanceClient,
+		BalanceClient:          netclient.ModelBalanceClient(balanceClient, entry.BalanceURL),
 		ModelRef:               mainMetadata.ModelRef,
 		ProviderKind:           entry.Kind,
 		ContextWindowConfirmed: mainMetadata.ContextConfirmed,
@@ -1033,6 +1059,9 @@ func Build(ctx context.Context, opts Options) (*control.Controller, error) {
 	}
 	if classifier != nil {
 		ctrlOpts.Classifier = classifier
+	}
+	if offline {
+		ctrlOpts.ModelUnavailable = ErrModelNotConnected
 	}
 	return control.New(ctrlOpts), nil
 }

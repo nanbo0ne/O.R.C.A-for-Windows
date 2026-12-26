@@ -126,6 +126,22 @@ func TestPromoteProviderKeysLeavesExistingCredentialsKey(t *testing.T) {
 	}
 }
 
+func TestMigrationRequiresKnownLegacyVersion(t *testing.T) {
+	isolateDesktopUserDirs(t)
+	path := config.UserConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"", "config_version = 10", "config_version = 11", "config_version = 12", "config_version = 9\n[", "[agent]\nconfig_version = 9"} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if userConfigPredatesV10() {
+			t.Errorf("unsafe migration for %q", raw)
+		}
+	}
+}
+
 func TestMigrateMimoCredentialsV10AssignsSharedKeyToActivePlan(t *testing.T) {
 	isolateDesktopUserDirs(t)
 	if err := os.MkdirAll(filepath.Dir(config.UserConfigPath()), 0o755); err != nil {

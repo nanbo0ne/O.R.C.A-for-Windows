@@ -30,6 +30,49 @@ func TestAssistantPromptDoesNotExposeConversationDispatch(t *testing.T) {
 	}
 }
 
+func TestBrokerGuidanceFollowsRegisteredTools(t *testing.T) {
+	const custom = "fixture-project-persona"
+	names := []string{"conversation_list", "conversation_read", "conversation_dispatch", "conversation_wait", "automation_history"}
+	for mask := 0; mask < 1<<len(names); mask++ {
+		enabled := map[string]bool{}
+		for i, name := range names {
+			enabled[name] = mask&(1<<i) != 0
+		}
+		for _, profile := range []string{RuntimeProfileCoding, RuntimeProfileAssistant, RuntimeProfileOrca} {
+			spec := SystemSpec{Profile: profile, Custom: custom}
+			sys := spec.BuildForTools(func(name string) bool { return enabled[name] })
+			orca := profile == RuntimeProfileOrca
+			for _, name := range names {
+				if strings.Contains(sys, name) != (orca && enabled[name]) {
+					t.Fatalf("%s mask=%d: wrong guidance for %s", profile, mask, name)
+				}
+			}
+			if strings.Contains(sys, custom) == orca || strings.Contains(sys, "<conversation_routing>") != orca {
+				t.Fatalf("%s mask=%d: persona or broker boundary changed", profile, mask)
+			}
+			if orca && (!strings.Contains(sys, "Never dispatch to the current automation conversation") ||
+				!strings.Contains(sys, "<safety>") || !strings.Contains(sys, "never substitute shell")) {
+				t.Fatalf("missing control guardrails for mask=%d", mask)
+			}
+			if strings.Contains(sys, "start-only") != (orca && enabled["conversation_dispatch"] && !enabled["conversation_wait"]) {
+				t.Fatalf("%s mask=%d: dispatch without wait", profile, mask)
+			}
+		}
+	}
+}
+
+func TestDeferredIndexRequiresDiscoveryAndLiveNames(t *testing.T) {
+	spec := SystemSpec{Profile: RuntimeProfileAssistant, Deferred: []string{"clock", "retired_tool"}}
+	if strings.Contains(spec.BuildForTools(nil), "Deferred local tools") ||
+		strings.Contains(spec.BuildForTools(func(name string) bool { return name == "clock" }), "Deferred local tools") {
+		t.Fatal("offered tools without discovery")
+	}
+	sys := spec.BuildForTools(func(name string) bool { return name == "clock" || name == "tool_search" })
+	if !strings.Contains(sys, "Deferred local tools: clock") || strings.Contains(sys, "retired_tool") || len(spec.Deferred) != 2 {
+		t.Fatal("stale index or mutated input")
+	}
+}
+
 func TestPromptsKeepDirectRequestsToolLight(t *testing.T) {
 	builders := map[string]string{
 		"coding":    CodingSystemPrompt("", "", "", "", "", ""),

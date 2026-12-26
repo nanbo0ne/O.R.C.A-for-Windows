@@ -5,6 +5,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -68,6 +70,9 @@ type Config struct {
 	env               map[string]string
 	loadErr           error
 	providersFromFile bool
+	// Keep an explicit project override for round trips, separate from the
+	// effective (user-authorized) CodeGraph download permission.
+	projectAutoInstall *bool
 	// Original account model IDs before the desktop overlays authorization.
 	accountModelOwners map[string]string
 }
@@ -96,7 +101,7 @@ func (c *Config) Environment() map[string]string {
 	env := make(map[string]string)
 	for _, entry := range os.Environ() {
 		if key, value, ok := strings.Cut(entry, "="); ok {
-			if ProfileEnvironmentKey(key) {
+			if ProfileEnvironmentKey(key) && !IsManualProviderKey(key) {
 				env[key] = value
 			}
 		}
@@ -107,7 +112,7 @@ func (c *Config) Environment() map[string]string {
 			seen[environmentKey(key)] = struct{}{}
 		}
 		for key, value := range c.env {
-			if _, hostSet := seen[environmentKey(key)]; !hostSet {
+			if _, hostSet := seen[environmentKey(key)]; !hostSet && !IsManualProviderKey(key) {
 				env[key] = value
 			}
 		}
@@ -169,29 +174,31 @@ type UIConfig struct {
 // separate from top-level language and [ui] so desktop choices do not affect CLI
 // language, terminal colours, or provider-visible prompt/request data.
 type DesktopConfig struct {
-	Language              string   `toml:"language"`                          // auto|en|zh; empty/auto = browser/OS auto-detect
-	Theme                 string   `toml:"theme"`                             // desktop is fixed to light; legacy values are ignored
-	ThemeStyle            string   `toml:"theme_style"`                       // desktop is fixed to slate; legacy values are ignored
-	UIStyle               string   `toml:"ui_style"`                          // modern|classic; presentation-only and applied on restart
-	CloseBehavior         string   `toml:"close_behavior"`                    // quit|background; desktop window close behavior
-	CheckUpdates          *bool    `toml:"check_updates"`                     // startup update checks; nil keeps the default enabled
-	ProviderAccess        []string `toml:"provider_access"`                   // desktop-only list of provider entries shown in Settings > Model > Access
-	ExpandThinking        bool     `toml:"expand_thinking"`                   // true = show reasoning text expanded by default; false = collapsed
-	ProcessDisplayMode    string   `toml:"process_display_mode"`              // compact|detailed; standard is accepted as a legacy alias for compact
-	ShowReasoning         *bool    `toml:"show_reasoning,omitempty"`          // display only; legacy process layout preferences never hide progress
-	ActivityIndicator     bool     `toml:"activity_indicator_enabled"`        // show the optional animated process activity mark
-	VisionEnabled         bool     `toml:"vision_enabled"`                    // send attached image bytes to the selected model
-	VisionMode            string   `toml:"vision_mode"`                       // off|auto|on; vision_enabled is retained for legacy configs
-	UIScale               int      `toml:"ui_scale"`                          // legacy V2 field; V3 reads and ignores it
-	AssistantAutoMemory   *bool    `toml:"assistant_auto_memory_enabled"`     // assistant-mode silent profile memory updates; nil = enabled
-	AssistantMemoryRecall *bool    `toml:"assistant_memory_recall_enabled"`   // inject assistant memories before assistant-mode turns; nil = enabled
-	AutomationFullAccess  bool     `toml:"automation_full_access_approved"`   // one-time consent for trusted automation turns
-	OnboardingCompleted   bool     `toml:"onboarding_completed"`              // generic V3 provider/local-model onboarding has been acknowledged
-	ComputerControlModel  string   `toml:"computer_control_model"`            // fully-qualified provider/model ref used by Computer Use
-	ComputerUseFullAccess bool     `toml:"computer_use_full_access_approved"` // persistent one-time Computer Use consent
-	ComputerUseConsent    int      `toml:"computer_use_consent_version"`      // versioned scope of the persisted consent
-	ComputerDebugCapture  bool     `toml:"computer_debug_capture"`            // persist diagnostic screenshots; disabled by default
-	ConversationMode      string   `toml:"conversation_mode"`                 // coding|assistant; latest choice for new conversations
+	Language              string   `toml:"language"`                        // auto|en|zh; empty/auto = browser/OS auto-detect
+	Theme                 string   `toml:"theme"`                           // desktop is fixed to light; legacy values are ignored
+	ThemeStyle            string   `toml:"theme_style"`                     // desktop is fixed to slate; legacy values are ignored
+	UIStyle               string   `toml:"ui_style"`                        // modern|classic; presentation-only and applied on restart
+	CloseBehavior         string   `toml:"close_behavior"`                  // quit|background; desktop window close behavior
+	CheckUpdates          *bool    `toml:"check_updates"`                   // startup update checks are opt-in
+	ProviderAccess        []string `toml:"provider_access"`                 // desktop-only list of provider entries shown in Settings > Model > Access
+	ExpandThinking        bool     `toml:"expand_thinking"`                 // true = show reasoning text expanded by default; false = collapsed
+	ProcessDisplayMode    string   `toml:"process_display_mode"`            // compact|detailed; standard is accepted as a legacy alias for compact
+	ShowReasoning         *bool    `toml:"show_reasoning,omitempty"`        // display only; legacy process layout preferences never hide progress
+	ActivityIndicator     bool     `toml:"activity_indicator_enabled"`      // show the optional animated process activity mark
+	VisionEnabled         bool     `toml:"vision_enabled"`                  // send attached image bytes to the selected model
+	VisionMode            string   `toml:"vision_mode"`                     // off|auto|on; vision_enabled is retained for legacy configs
+	UIScale               int      `toml:"ui_scale"`                        // legacy V2 field; V3 reads and ignores it
+	AssistantAutoMemory   *bool    `toml:"assistant_auto_memory_enabled"`   // background model requests require opt-in; independent of local recall
+	AssistantMemoryRecall *bool    `toml:"assistant_memory_recall_enabled"` // inject assistant memories before assistant-mode turns; nil = enabled
+	AutomationFullAccess  bool     `toml:"automation_full_access_approved"` // one-time consent for trusted automation turns
+	OnboardingCompleted   bool     `toml:"onboarding_completed"`            // provider onboarding has been acknowledged
+
+	BackgroundCommandTimeoutSeconds int    `toml:"background_command_timeout_seconds"`
+	ComputerControlModel            string `toml:"computer_control_model"`            // fully-qualified provider/model ref used by Computer Use
+	ComputerUseFullAccess           bool   `toml:"computer_use_full_access_approved"` // persistent one-time Computer Use consent
+	ComputerUseConsent              int    `toml:"computer_use_consent_version"`      // versioned scope of the persisted consent
+	ComputerDebugCapture            bool   `toml:"computer_debug_capture"`            // persist diagnostic screenshots; disabled by default
+	ConversationMode                string `toml:"conversation_mode"`                 // coding|assistant; latest choice for new conversations
 }
 
 // LocalAIConfig controls the optional O.R.C.A-managed llama.cpp sidecar. The
@@ -374,16 +381,20 @@ func (c *Config) UICloseBehavior() string {
 // DesktopCheckUpdates reports whether the desktop should check for updates.
 func (c *Config) DesktopCheckUpdates() bool {
 	if c == nil || c.Desktop.CheckUpdates == nil {
-		return true
+		return false
 	}
 	return *c.Desktop.CheckUpdates
 }
 
 func (c *Config) DesktopAssistantAutoMemoryEnabled() bool {
-	if c == nil || c.Desktop.AssistantAutoMemory == nil {
-		return true
-	}
-	return *c.Desktop.AssistantAutoMemory
+	return c != nil && c.Desktop.AssistantAutoMemory != nil && *c.Desktop.AssistantAutoMemory
+}
+
+// UserAllowsAssistantAutoMemory reads only persisted user permission, not
+// workspace defaults or a potentially stale in-memory settings snapshot.
+func UserAllowsAssistantAutoMemory() bool {
+	memory, _ := userBackgroundGrants()
+	return memory
 }
 
 func (c *Config) DesktopAssistantMemoryRecallEnabled() bool {
@@ -428,10 +439,8 @@ type StatuslineConfig struct {
 // code intelligence (tree-sitter + SQLite) that gives the agent codegraph_*
 // search / context / explore / trace / node tools. Enabled defaults to true so
 // upgrades keep it for existing configs; first-run scaffolds write enabled =
-// false so only brand-new users start without it. AutoInstall (default true)
-// lets deepseek-orca fetch the CodeGraph runtime into its cache when CodeGraph is
-// enabled but missing; set false to require an explicit `deepseek-orca codegraph
-// install` (e.g. for air-gapped or headless runs). Path overrides binary
+// false so only brand-new users start without it. AutoInstall is a separate
+// user opt-in to download a missing runtime. Path overrides binary
 // resolution; empty resolves the cache, then a `codegraph` on PATH, then a
 // bundle beside the executable. CodeGraph always starts in the background when
 // enabled; legacy tier values are ignored and removed during config load.
@@ -444,6 +453,78 @@ type CodegraphConfig struct {
 
 func (c CodegraphConfig) ShouldAutoStart() bool {
 	return c.Enabled
+}
+
+// UserAllowsAutoInstall rechecks the user file just before a background fetch.
+// A workspace, legacy defaults or an old boot snapshot cannot authorize it.
+func (c CodegraphConfig) UserAllowsAutoInstall() bool {
+	if !c.Enabled || !c.AutoInstall {
+		return false
+	}
+	_, download := userBackgroundGrants()
+	return download
+}
+
+// The old renderer wrote true without a user action. Its exact annotations
+// are the only available evidence of those ambiguous defaults. Handwritten
+// values and the new opt-in template still round-trip normally.
+func legacyBackgroundDefaults(path, text string) (memory, download bool) {
+	const header = "# O.R.C.A configuration."
+	if !strings.HasPrefix(text, header) {
+		// The V4.1 migration re-encodes TOML without comments. Only consult
+		// its preserved template for that encoder's output, never for a new
+		// settings save. No value from the original can grant permission.
+		if (!strings.Contains(text, "deepseek_v41_migrated = true") && !strings.Contains(text, "config_version = 12")) ||
+			(!strings.Contains(text, "\n  auto_install = true") && !strings.Contains(text, "\n  assistant_auto_memory_enabled = true")) {
+			return false, false
+		}
+		original := path + ".pre-v41.bak"
+		if ValidateProfileDataPath(original) != nil {
+			return true, true
+		}
+		info, err := os.Lstat(original)
+		if os.IsNotExist(err) {
+			return false, false
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return true, true
+		}
+		b, err := os.ReadFile(original)
+		if err != nil {
+			return true, true
+		}
+		text = string(b)
+		if !strings.HasPrefix(text, header) {
+			return false, false
+		}
+	}
+	memory = strings.Contains(text, "\nassistant_auto_memory_enabled = true   # desktop: assistant mode silently updates profile memories when leaving a conversation")
+	download = strings.Contains(text, "\nauto_install = true   # fetch the runtime when CodeGraph is enabled but missing")
+	return memory, download
+}
+
+func userBackgroundGrants() (memory, download bool) {
+	path := UserConfigPath()
+	if path == "" || ValidateProfileDataPath(path) != nil {
+		return false, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	var user struct {
+		Desktop struct {
+			AutoMemory bool `toml:"assistant_auto_memory_enabled"`
+		} `toml:"desktop"`
+		Codegraph CodegraphConfig `toml:"codegraph"`
+	}
+	user.Codegraph.Enabled = true // omitted means local support is enabled
+	text := string(b)
+	if _, err := toml.Decode(text, &user); err != nil {
+		return false, false
+	}
+	oldMemory, oldDownload := legacyBackgroundDefaults(path, text)
+	return user.Desktop.AutoMemory && !oldMemory, user.Codegraph.Enabled && user.Codegraph.AutoInstall && !oldDownload
 }
 
 func (c CodegraphConfig) ResolvedTier() string {
@@ -1303,7 +1384,7 @@ func Default() *Config {
 		// desktop onboarding overlay can replace this choice before sending.
 		DefaultModel: "deepseek/deepseek-flash",
 		UI:           UIConfig{Theme: "auto"},
-		Desktop:      DesktopConfig{Language: "zh", Theme: "light", ThemeStyle: "slate", UIStyle: DesktopUIStyleModern, CheckUpdates: boolPtr(true), VisionMode: VisionModeAuto, ActivityIndicator: true, ConversationMode: "assistant"},
+		Desktop:      DesktopConfig{Language: "zh", Theme: "light", ThemeStyle: "slate", UIStyle: DesktopUIStyleModern, CheckUpdates: boolPtr(false), VisionMode: VisionModeAuto, ActivityIndicator: true, ConversationMode: "assistant"},
 		LocalAI:      LocalAIConfig{IdleUnloadMinutes: 10, VRAMReserveMiB: 2048},
 		Notifications: NotificationsConfig{
 			Enabled:         false,
@@ -1337,8 +1418,8 @@ func Default() *Config {
 		// CodeGraph code-intelligence defaults on so existing configs (which never
 		// wrote a [codegraph] section) keep it after an upgrade. First-run scaffolds
 		// write enabled = false instead, so only brand-new users start without it.
-		// AutoInstall fetches the runtime into the cache when enabled and missing.
-		Codegraph: CodegraphConfig{Enabled: true, AutoInstall: true},
+		// A local launcher is usable without permission to download one.
+		Codegraph: CodegraphConfig{Enabled: true, AutoInstall: false},
 		// LSP tools on by default, but dormant until a language server is on PATH;
 		// a missing server yields an install hint rather than an error.
 		LSP:     LSPConfig{Enabled: true},
@@ -1661,14 +1742,12 @@ func bindProviderEnv(c *Config) {
 	}
 }
 
-// V2 shipped check_updates=false without exposing a setting. V3 enables the
-// feature once, then preserves an explicit V3 opt-out.
+// Older versions had no UI for this setting. Migrate the schema without
+// silently turning an offline profile into a network-enabled one.
 func normalizeDesktopUpdatePreference(c *Config) {
 	if c == nil || c.ConfigVersion >= 3 {
 		return
 	}
-	enabled := true
-	c.Desktop.CheckUpdates = &enabled
 	c.ConfigVersion = 3
 }
 
@@ -1797,12 +1876,40 @@ func mergeFile(cfg *Config, path string) error {
 		return fmt.Errorf("migrate DeepSeek model settings %s: %w", path, err)
 	}
 	previous := *cfg
+	allowMemory := cfg.DesktopAssistantAutoMemoryEnabled() // decoding may reuse the bool pointer
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+	text := string(b)
 	var source Config
-	if _, err := toml.DecodeFile(path, &source); err != nil {
+	if _, err := toml.Decode(text, &source); err != nil {
 		return fmt.Errorf("config %s: %w", path, err)
 	}
-	if _, err := toml.DecodeFile(path, cfg); err != nil {
+	meta, err := toml.Decode(text, cfg)
+	if err != nil {
 		return fmt.Errorf("config %s: %w", path, err)
+	}
+	// A project may veto background work but not grant it. This also protects
+	// the first desktop save, which may seed the user file via LoadForEdit.
+	name := filepath.Base(path)
+	if strings.EqualFold(name, product.ProjectConfigName) || strings.EqualFold(name, product.LegacyProjectConfigName) ||
+		(IsolatedProfileEnabled() && !isUserConfigPath(path)) {
+		if !allowMemory && cfg.DesktopAssistantAutoMemoryEnabled() {
+			cfg.Desktop.AssistantAutoMemory = boolPtr(false)
+		}
+		if meta.IsDefined("codegraph", "auto_install") {
+			cfg.projectAutoInstall = boolPtr(cfg.Codegraph.AutoInstall)
+		}
+		cfg.Codegraph.AutoInstall = previous.Codegraph.AutoInstall && cfg.Codegraph.AutoInstall
+	} else {
+		oldMemory, oldDownload := legacyBackgroundDefaults(path, text)
+		if oldMemory {
+			cfg.Desktop.AssistantAutoMemory = boolPtr(false)
+		}
+		if oldDownload {
+			cfg.Codegraph.AutoInstall = false
+		}
 	}
 	cfg.Providers = providerCatalogForSource(&previous, source.Providers)
 	cfg.providersFromFile = previous.providersFromFile || len(source.Providers) > 0
@@ -2070,7 +2177,7 @@ func ensureDeepSeekOfficialProvider(c *Config) {
 
 func ensureMimoAPIProvider(c *Config) {
 	if existing, ok := c.Provider("mimo-api"); ok {
-		if isOfficialMimoAPIEndpoint(existing.BaseURL) {
+		if isOfficialMimoAPIEndpoint(existing.BaseURL) && !existing.Keyless && !IsManualProviderKey(existing.APIKeyEnv) {
 			existing.APIKeyEnv = "MIMO_API_KEY"
 		}
 		return
@@ -2089,7 +2196,7 @@ func ensureMimoAPIProvider(c *Config) {
 
 func ensureMimoTokenPlanProvider(c *Config, includeMimoFlash bool) {
 	if existing, ok := c.Provider("mimo-token-plan"); ok {
-		if isOfficialMimoTokenPlanEndpoint(existing.BaseURL) {
+		if isOfficialMimoTokenPlanEndpoint(existing.BaseURL) && !existing.Keyless && !IsManualProviderKey(existing.APIKeyEnv) {
 			existing.APIKeyEnv = "MIMO_TOKEN_PLAN_API_KEY"
 		}
 		return
@@ -2716,16 +2823,57 @@ func (e *ProviderEntry) WithAPIKey(token string) *ProviderEntry {
 	return e
 }
 
-// APIKey resolves the entry's API key from its in-memory override or
-// api_key_env.
+const manualProviderKeyPrefix = "ORCA_STUDIO_MANUAL_"
+const gatewayProviderKeyPrefix = "ORCA_STUDIO_GATEWAY_"
+
+func IsGatewayProviderKey(slot string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(slot)), gatewayProviderKeyPrefix)
+}
+
+// Both guided and advanced API setup store destination-bound credentials.
+func IsManualProviderKey(slot string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(slot)), manualProviderKeyPrefix) || IsGatewayProviderKey(slot)
+}
+
+// A copied slot must not work after a project override changes its owner or
+// any destination. The digest describes public identity, never the secret.
+func (e *ProviderEntry) keyOwner(prefix string) string {
+	identity := fmt.Sprintf("%q", []string{e.Name, e.Kind, e.BaseURL, e.ModelsURL, e.BalanceURL})
+	id := sha256.Sum256([]byte(identity))
+	return fmt.Sprintf("%s%X_", prefix, id[:16])
+}
+
+func (e *ProviderEntry) NewManualAPIKeyEnv() string {
+	return e.keyOwner(manualProviderKeyPrefix) + strings.ToUpper(rand.Text())
+}
+
+func (e *ProviderEntry) NewGatewayAPIKeyEnv() string {
+	return e.keyOwner(gatewayProviderKeyPrefix) + strings.ToUpper(rand.Text())
+}
+
+// Keyless is an explicit opt-out, including for old entries that still have a
+// slot or a runtime override. Discovery and inference must agree on this.
 func (e *ProviderEntry) APIKey() string {
-	if e == nil {
+	if e == nil || e.Keyless {
 		return ""
 	}
 	if e.hasAPIKeyOverride {
 		return e.apiKeyOverride
 	}
 	if e.APIKeyEnv == "" || !e.validModelSource() {
+		return ""
+	}
+	if IsManualProviderKey(e.APIKeyEnv) {
+		prefix := manualProviderKeyPrefix
+		if IsGatewayProviderKey(e.APIKeyEnv) {
+			prefix = gatewayProviderKeyPrefix
+		}
+		if !strings.HasPrefix(e.APIKeyEnv, e.keyOwner(prefix)) {
+			return ""
+		}
+		return e.env[e.APIKeyEnv]
+	}
+	if IsolatedProfileEnabled() && ProfileEnvironmentKey(strings.TrimSpace(e.APIKeyEnv)) {
 		return ""
 	}
 	value, _ := lookupScopedEnv(e.env, e.APIKeyEnv)
@@ -2735,7 +2883,7 @@ func (e *ProviderEntry) APIKey() string {
 // Configured reports whether the provider's api_key_env is set - the same check
 // Validate enforces, so pickers can filter on it.
 func (e *ProviderEntry) Configured() bool {
-	if !e.validModelSource() {
+	if e == nil || !e.validModelSource() {
 		return false
 	}
 	// The desktop account adapter authorizes each request with a scoped runtime
@@ -2750,7 +2898,7 @@ func (e *ProviderEntry) Configured() bool {
 	if e.Keyless {
 		return true
 	}
-	return e.APIKey() != ""
+	return strings.TrimSpace(e.APIKey()) != ""
 }
 
 // ResolveSystemPrompt returns the system prompt, reading system_prompt_file if set.

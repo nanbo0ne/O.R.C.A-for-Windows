@@ -2,6 +2,7 @@
 /bin/
 /dist/
 /.tmp/
+/deliverables/
 /stage/
 /npm/.stage/
 /deepseek-orca

@@ -119,6 +119,11 @@ func (c *Config) SetUIShortcutLayout(layout string) error {
 // are validated; whether the kind is actually registered and the key resolves is
 // checked later by provider.New / Validate, which give actionable errors.
 func (c *Config) UpsertProvider(e ProviderEntry) error {
+	// A failed LoadForEdit cannot be published by SaveTo. Reject the edit
+	// before callers stage a credential for an unsavable provider.
+	if c.loadErr != nil {
+		return c.loadErr
+	}
 	normalizeProviderEffortFields(&e)
 	if err := validateProvider(e); err != nil {
 		return err
@@ -872,7 +877,11 @@ func writeConfigFile(path, body string) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("save: close temp: %w", err)
 	}
-	return fileutil.ReplaceFile(tmpPath, path)
+	if err := fileutil.ReplaceFile(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func renderScopeForPath(path string) RenderScope {

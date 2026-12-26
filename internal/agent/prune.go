@@ -27,11 +27,61 @@ type PruneStats struct {
 	Archive    string
 }
 
+// A summary is not a tool result. Keep the latest live readback in its real
+// batch (including any page cursor), only if the extended tail fits the same
+// budget. The runtime will check availability and permissions again on replay.
+func (a *Agent) readbackTailStart(msgs []provider.Message, head, start int) int {
+	budget := defaultTailTokens
+	if window := a.ContextWindow(); window > 0 {
+		budget = min(budget, int(float64(window)*defaultCompactTarget))
+	}
+	var live map[string]bool
+	for i := len(msgs) - 1; i > head; i-- {
+		budget -= estimateMessagesTokens(msgs[i : i+1])
+		if budget < 0 {
+			break
+		}
+		if msgs[i].Role != provider.RoleTool || len(msgs[i].ToolResultRefs) == 0 {
+			continue
+		}
+		if live == nil {
+			live = a.runtimeTools.store().LiveRefs()
+			if len(live) == 0 {
+				break
+			}
+		}
+		for _, ref := range msgs[i].ToolResultRefs {
+			if !live[ref] || !strings.Contains(msgs[i].Content, ref) {
+				continue
+			}
+			if i >= start {
+				return start
+			}
+			for i > head && msgs[i].Role == provider.RoleTool {
+				i--
+				budget -= estimateMessagesTokens(msgs[i : i+1])
+			}
+			if i > head && budget >= 0 && msgs[i].Role == provider.RoleAssistant && checkSummaryBatches(msgs[i:start]) == nil {
+				return i
+			}
+			return start
+		}
+	}
+	return start
+}
+
 // PruneStaleToolResults elides tool-result content older than the protected
 // recent tail, archiving the originals first. Idempotent; a no-op when
 // compaction is disabled (no context window).
 func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
+	return a.pruneStaleToolResults(context.Background())
+}
+
+func (a *Agent) pruneStaleToolResults(ctx context.Context) (PruneStats, error) {
 	var st PruneStats
+	if err := ctx.Err(); err != nil {
+		return st, err
+	}
 	if a.ContextWindow() <= 0 {
 		return st, nil
 	}
@@ -74,7 +124,7 @@ func (a *Agent) PruneStaleToolResults() (PruneStats, error) {
 		st.SavedChars += len(msgs[i].Content) - len(next[i].Content)
 		st.Results++
 	}
-	if err := s.commitCompaction(context.Background(), msgs, next, nil); err != nil {
+	if err := s.commitCheckpointRange(ctx, msgs, next, 0, nil); err != nil {
 		return PruneStats{}, err
 	}
 	return st, nil

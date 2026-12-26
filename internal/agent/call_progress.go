@@ -135,6 +135,12 @@ func (p *callProgress) fingerprintProgress(calls []provider.ToolCall, outcomes [
 			return batch, false
 		}
 		switch call.Name {
+		case "tool_search":
+			// Discovery changes the provider window. Only count a complete,
+			// isolated result (including its selected tools), never a mixed batch.
+			if len(calls) != 1 || !completeSearchResult(out.output) {
+				return batch, false
+			}
 		case "read_file", "ls", "grep", "glob", "read_tool_result", "web_fetch", "bash", "exec_command":
 		default:
 			// Includes writers, workflows, user interaction, task state,
@@ -142,10 +148,8 @@ func (p *callProgress) fingerprintProgress(calls []provider.ToolCall, outcomes [
 			return batch, false
 		}
 
-		dec := json.NewDecoder(strings.NewReader(call.Arguments))
-		dec.UseNumber() // distinct large offsets must not round to one float
-		var args map[string]any
-		if dec.Decode(&args) != nil || args == nil || strings.TrimSpace(call.Arguments[dec.InputOffset():]) != "" {
+		args, ok := progressArgs(call.Arguments)
+		if !ok {
 			return batch, false
 		}
 		output := out.output
@@ -209,6 +213,27 @@ func (p *callProgress) fingerprintProgress(calls []provider.ToolCall, outcomes [
 	actions.Sum(batch.action[:0])
 	results.Sum(batch.result[:0])
 	return batch, true
+}
+
+func progressArgs(raw string) (map[string]any, bool) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var args map[string]any
+	if dec.Decode(&args) != nil || args == nil || strings.TrimSpace(raw[dec.InputOffset():]) != "" {
+		return nil, false
+	}
+	return args, true
+}
+
+func completeSearchResult(raw string) bool {
+	var r struct {
+		Tools   []json.RawMessage
+		Total   *int
+		Next    *int     `json:"next_offset"`
+		Plugins []string `json:"selected_plugins"`
+	}
+	return json.Unmarshal([]byte(raw), &r) == nil && r.Tools != nil && r.Plugins != nil &&
+		r.Total != nil && r.Next != nil && len(r.Tools) <= *r.Next && *r.Next <= *r.Total
 }
 
 // Paging failures often report only a range, not which page was requested.

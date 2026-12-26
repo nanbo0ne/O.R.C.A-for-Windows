@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
-	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
 )
 
 var desktopModelStateMu sync.Mutex
@@ -335,25 +334,5 @@ func atomicDesktopModelState(path string, body []byte) error {
 }
 
 func writeDesktopModelState(path string, body []byte, validate func() error) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".model-upgrade-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(body); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	// A failed rename leaves the old file intact; never truncate it as fallback.
-	return fileutil.RenameReplaceChecked(f.Name(), path, validate)
+	return writeDesktopStateFile(path, ".model-upgrade-*.tmp", body, validate)
 }

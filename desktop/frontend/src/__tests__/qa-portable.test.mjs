@@ -4,10 +4,13 @@ import { readFileSync } from "node:fs";
 const source = (file) => readFileSync(new URL("../components/" + file, import.meta.url), "utf8");
 const settings = source("SettingsPanel.tsx");
 const models = settings.slice(settings.indexOf("function ModelsSection("), settings.indexOf("function ProvidersSection("));
-const keySave = settings.slice(settings.indexOf("const saveKeyEnvAndAutoRefresh ="), settings.indexOf("const saveProviderKey ="));
+const editor = settings.slice(settings.indexOf("function ProviderEditor("), settings.indexOf("function KeyField("));
 
-assert.match(models, /if \(s\.portableQA \|\| subtab !== "usage"\) return;[\s\S]*?app\.FetchProviderModels\(provider\)/);
-assert.match(keySave, /await app\.SetProviderKey\(apiKeyEnv, value\);\s*if \(s\.portableQA\) return;\s*try \{\s*const fetched = await app\.FetchProviderModels/);
+assert.doesNotMatch(models, /app\.FetchProviderModels\(/);
+assert.doesNotMatch(settings, /app\.SetProviderKey\(|apiKeyEnvFromProviderName/);
+assert.match(editor, /portableQA \? qaProviderCredentials\(/);
+assert.match(editor, /studioDraft: \{ create: !initial, key \}/);
+assert.match(editor, /const fetchModels = async [\s\S]*?await app\.FetchProviderModels\(/);
 assert.match(settings, /setAdding\(s\.portableQA \? "custom" : "official"\)/);
 assert.match(settings, /customOnly=\{s\.portableQA\}/);
 assert.match(settings, /if \(!customOnly && mode === "official"\)/);

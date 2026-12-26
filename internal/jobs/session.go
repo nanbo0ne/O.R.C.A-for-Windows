@@ -25,6 +25,8 @@ func newScope(m *Manager) *Scope {
 	return &Scope{manager: m, root: root, cancel: cancel, closed: make(chan struct{})}
 }
 
+func newPrefix() string { return rand.Text()[:16] + "-" }
+
 func (m *Manager) scope() *Scope {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -46,7 +48,7 @@ func (m *Manager) Reset() {
 	// persisted IDs across rebuilds and restarts; unbound managers keep their
 	// original short IDs. Subsequent resets keep the monotonically rising seq.
 	if m.idPrefix == "" {
-		m.idPrefix = rand.Text()[:16] + "-"
+		m.idPrefix = newPrefix()
 	}
 	if m.stopped {
 		m.current.cancel()
@@ -54,6 +56,7 @@ func (m *Manager) Reset() {
 	m.jobs = map[string]*Job{}
 	m.order = nil
 	m.completed = nil
+	m.retained, m.retainedBytes = nil, 0
 	m.mu.Unlock()
 
 	old.cancel()

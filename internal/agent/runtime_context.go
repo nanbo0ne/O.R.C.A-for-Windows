@@ -40,6 +40,16 @@ func (a *Agent) UsageIdentity() string {
 
 func (a *Agent) RuntimeContextConfirmed() bool { return a.runtimeState.Load() != nil }
 
+// These latches belong to one conversation and runtime generation. Reset
+// them at an idle boundary without changing the configured ratios or usage.
+func (a *Agent) resetCompactionState() {
+	a.softCompactNoticed = false
+	a.autoCompactCooldown = false
+	a.compactStuck = false
+	a.consecutiveCompacts = 0
+	a.compactionBackoffUntil = time.Time{}
+}
+
 func (a *Agent) refreshRuntimeContext() {
 	if a.runtimeContext == nil {
 		return
@@ -52,11 +62,7 @@ func (a *Agent) refreshRuntimeContext() {
 	oldWindow := a.ContextWindow()
 	if previous == nil || *previous != next {
 		a.runtimeState.Store(&next)
-		a.softCompactNoticed = false
-		a.autoCompactCooldown = false
-		a.compactStuck = false
-		a.consecutiveCompacts = 0
-		a.compactionBackoffUntil = time.Time{}
+		a.resetCompactionState()
 		if oldWindow > next.ContextWindow {
 			a.sink.Emit(event.Event{Kind: event.Notice, Level: event.LevelWarn, Text: fmt.Sprintf("Runtime context window decreased from %d to %d tokens; previous occupancy is historical. If the provider rejects this context, compact it or start a new session.", oldWindow, next.ContextWindow)})
 		}

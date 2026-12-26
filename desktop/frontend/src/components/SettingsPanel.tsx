@@ -1,8 +1,10 @@
 ﻿import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
-import { Check, ChevronDown, Download, Pause, Play, RefreshCw, ShieldCheck, Square, Trash2, X } from "lucide-react";
+import { SourceCatalog, SelectedModels } from "./SourceCatalog";
+import { QRCodeSVG } from "qrcode.react";
+import { Check, ChevronDown, Download, KeyRound, Pause, Play, RefreshCw, ShieldCheck, Square, Trash2, X } from "lucide-react";
 import { asArray } from "../lib/array";
 import { useDeferredClose } from "../lib/useMountTransition";
-import { app, onComputerUseChanged, onLocalAIChanged, openExternal } from "../lib/bridge";
+import { app, onComputerUseChanged, onLocalAIChanged, openExternal, type ProviderFormInput } from "../lib/bridge";
 import { normalizeLangPref, useI18n, useT, type DictKey, type LangPref } from "../lib/i18n";
 import { mergedFetchedProviderModels, providerDefaultModel, providerModelCandidates, qaProviderCredentials } from "../lib/providerModels";
 import { DEEPSEEK_EFFORT_LEVELS, isOfficialDeepSeekProvider, officialModelInfo, providerModelIDs, providerModelLabel, providerModelRef } from "../lib/modelCatalog";
@@ -154,16 +156,6 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
       setBusy(false);
     }
   };
-  const backgroundApply = async (fn: () => Promise<void>) => {
-    setErr(null);
-    try {
-      await fn();
-      await reload();
-      onChanged();
-    } catch (e) {
-      setErr(String((e as Error)?.message ?? e));
-    }
-  };
 
   // A portal or a nested dialog gets first refusal, including during its exit.
   useEffect(() => {
@@ -200,8 +192,13 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
             {SETTINGS_TABS.map((id) => (
               <button
                 key={id}
+                title={s ? settingsTabMeta(id, s, t) : undefined}
+                aria-current={id === tab ? "page" : undefined}
                 className={`settings-center__navitem${tab === id ? " settings-center__navitem--active" : ""}`}
-                onClick={() => setTab(id)}
+                onClick={() => {
+                  setTab(id);
+                  dialogRef.current?.querySelector(".settings-center__content")?.scrollTo(0, 0);
+                }}
               >
                 <span>{settingsTabLabel(id, t)}</span>
                 {s && <small>{settingsTabMeta(id, s, t)}</small>}
@@ -216,7 +213,7 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
             ) : (
               <>
                 {tab === "general" && s && <SettingsPageShell key={tab} s={s} tab={tab} busy={busy} apply={apply}><GeneralSection s={s} busy={busy} apply={apply} /></SettingsPageShell>}
-                {tab === "models" && s && <SettingsPageShell key={tab} s={s} tab={tab} busy={busy} apply={apply}><ModelsSection s={s} busy={busy} apply={apply} backgroundApply={backgroundApply} /></SettingsPageShell>}
+                {tab === "models" && s && <SettingsPageShell key={tab} s={s} tab={tab} busy={busy} apply={apply}><ModelsSection s={s} busy={busy} apply={apply} /></SettingsPageShell>}
                 {BOT_SETTINGS_ENABLED && tab === "bots" && s && <SettingsPageShell key={tab} s={s} tab={tab} busy={busy} apply={apply}><BotsSection s={s} busy={busy} apply={apply} promptModes={productCapabilities.promptModes} /></SettingsPageShell>}
                 {tab === "mcp" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><MCPServersSettingsPage /></SettingsPageShell>}
                 {tab === "skills" && <SettingsPageShell key={tab} s={s} tab={tab} busy={false} apply={apply}><SkillsSettingsPage /></SettingsPageShell>}
@@ -373,9 +370,6 @@ type SectionProps = {
   apply: (fn: () => Promise<void>) => Promise<void>;
 };
 
-type ModelsSectionProps = SectionProps & {
-  backgroundApply: (fn: () => Promise<void>) => Promise<void>;
-};
 
 function LocalAISection() {
   const t = useT();
@@ -624,7 +618,7 @@ function botSettingsMeta(bot: BotSettingsView, t: ReturnType<typeof useT>): stri
 function allRefs(s: SettingsView): string[] {
   const out: string[] = [];
   for (const p of s.providers) {
-    if (!p.added || !(p.keySet || (s.portableQA && p.keyless))) continue;
+    if (!p.added || !(p.keySet || p.keyless)) continue;
     for (const m of providerModelIDs(p, p.models)) out.push(`${p.name}/${m}`);
   }
   return [...new Set(out)];
@@ -836,7 +830,7 @@ function normalizeSettingsView(view: SettingsView | null | undefined): SettingsV
     desktopThemeStyle: "slate",
     desktopUIStyle: view.desktopUIStyle === "classic" ? "classic" : "modern",
     closeBehavior: normalizeCloseBehavior(view.closeBehavior),
-    checkUpdates: view.checkUpdates !== false,
+    checkUpdates: view.checkUpdates === true,
     processDisplayMode: view.processDisplayMode === "compact" || view.processDisplayMode === "detailed"
       ? view.processDisplayMode
       : view.expandThinking ? "detailed" : "compact",
@@ -1470,7 +1464,7 @@ function BotsSection({ s, busy, apply, promptModes }: SectionProps & { promptMod
               <>
                 <div className="bot-connect-panel__qr">
                   {install.status === "showing" && install.result?.url ? (
-                    <img src={`https://api.qrserver.com/v1/create-qr-code/?size=196x196&data=${encodeURIComponent(install.result.url)}`} alt={t("settings.botInstallQrAlt")} />
+                    <QRCodeSVG value={install.result.url} size={196} marginSize={4} role="img" title={t("settings.botInstallQrAlt")} />
                   ) : (
                     <div className="bot-connect-panel__placeholder">{install.status === "starting" ? t("settings.botInstallStarting") : t("settings.botInstallPick")}</div>
                   )}
@@ -1922,16 +1916,16 @@ function sanitizeBotDraft(draft: BotSettingsView, promptModes: PromptMode[] = EN
   };
 }
 
-function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) {
+function ModelsSection({ s, busy, apply }: SectionProps) {
   const t = useT();
-  const [subtab, setSubtab] = useState<"usage" | "access">("usage");
-  const autoRefreshKeyRef = useRef("");
+  const [subtab, setSubtab] = useState<"usage" | "access">("access");
   const refs = allRefs(s);
   const defaultRef = toRef(s.defaultModel, s);
   const plannerRef = toRef(s.plannerModel, s);
   const subagentRef = toRef(s.subagentModel, s);
   const plannerSelectRef = plannerRef === defaultRef ? "" : plannerRef;
-  const [defaultProvider, defaultModel] = defaultRef.split("/");
+  const [defaultProvider, ...modelParts] = defaultRef.split("/");
+  const defaultModel = modelParts.join("/");
   const defaultProviderView = s.providers.find((p) => p.name === defaultProvider);
   const currentModelLabel = settingsModelLabel(defaultRef, s, defaultModel) || t("common.none");
   const providerLabel = defaultProvider ? modelProviderLabel(defaultProvider, defaultProviderView, t) : t("common.none");
@@ -1940,7 +1934,7 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
   const subagentEfforts = isOfficialDeepSeekProvider(subagentProvider) && officialModelInfo(subagentRef || defaultRef)
     ? DEEPSEEK_EFFORT_LEVELS.slice(1)
     : subagentProvider?.supportedEfforts.length ? subagentProvider.supportedEfforts : EFFORT_PRESETS;
-  const keyStatusLabel = defaultProviderView?.keySet ? t("settings.keySet") : t("settings.noKey");
+  const keyStatusLabel = defaultProviderView?.keyless ? t("settings.providerKeyless") : defaultProviderView?.keySet ? t("settings.keySet") : t("settings.noKey");
 
 
   const agent = normalizeAgentView(s.agent);
@@ -1957,38 +1951,6 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
     );
   };
 
-  useEffect(() => {
-    if (s.portableQA || subtab !== "usage") return;
-    const groups = providerAccessGroups(s.providers.filter((p) => p.added), t);
-    const candidates = groups
-      .map((group) => {
-        const provider = group.providers.find((p) => p.keySet && p.apiKeyEnv && p.baseUrl);
-        return provider ? { group, provider } : null;
-      })
-      .filter((item): item is { group: ProviderAccessGroup; provider: ProviderView } => Boolean(item));
-    const refreshKey = candidates.map(({ group, provider }) => `${group.id}:${provider.apiKeyEnv}`).join("|");
-    if (!refreshKey || autoRefreshKeyRef.current === refreshKey) return;
-    autoRefreshKeyRef.current = refreshKey;
-
-    void backgroundApply(async () => {
-      for (const { provider } of candidates) {
-        // Background auto-refresh only protects a user-curated model list.
-        // If the user hasn't specified any models, don't silently populate
-        // the provider with every model from the API.
-        if (!provider.models || provider.models.length === 0) continue;
-        try {
-          const fetched = await app.FetchProviderModels(provider);
-          if (fetched.length === 0) continue;
-          const models = mergedFetchedProviderModels(provider.models, fetched, { preserveCurated: true });
-          const currentDefault = providerDefaultModel(provider.default, models);
-          if (sameStringList(provider.models, models) && provider.default === currentDefault) continue;
-          await app.UpdateProviderModels(provider.name, models, currentDefault);
-        } catch {
-          // Background discovery is opportunistic; manual refresh shows errors.
-        }
-      }
-    });
-  }, [backgroundApply, s.portableQA, s.providers, subtab, t]);
 
   return (
     <>
@@ -2113,7 +2075,11 @@ function ModelsSection({ s, busy, apply, backgroundApply }: ModelsSectionProps) 
           </SettingsSection>
         </>
       ) : (
-        <ProvidersSection s={s} busy={busy} apply={apply} />
+        <ProvidersSection s={s} busy={busy} apply={apply}>
+        {!s.portableQA && <button type="button" disabled={busy} className="btn btn--small studio-quick-add" onClick={() => window.dispatchEvent(new CustomEvent("orca:connect-gateway"))}>
+          <KeyRound size={15}/> {t("settings.connectGateway")}
+        </button>}
+        </ProvidersSection>
       )}
     </>
   );
@@ -2325,10 +2291,6 @@ function uniqueModelOptions(options: ModelPickerOption[]): ModelPickerOption[] {
   return out;
 }
 
-function sameStringList(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((value, i) => value === b[i]);
-}
 
 function proxyModeLabel(mode: ProxyMode, t: ReturnType<typeof useT>): string {
   switch (mode) {
@@ -2341,12 +2303,14 @@ function proxyModeLabel(mode: ProxyMode, t: ReturnType<typeof useT>): string {
   }
 }
 
-function ProvidersSection({ s, busy, apply }: SectionProps) {
+function ProvidersSection({ s, busy, apply, children }: SectionProps & { children?: ReactNode }) {
   const t = useT();
   const defaultProvider = toRef(s.defaultModel, s).split("/")[0];
   const [editing, setEditing] = useState<string | null>(null);
   const [adding, setAdding] = useState<AddProviderMode>(null);
   const [fetchingProvider, setFetchingProvider] = useState<string | null>(null);
+  // A card refresh can outlive an edit of the same named provider.
+  const activeModelReads = useRef(new Map<string, symbol>());
   const [fetchResults, setFetchResults] = useState<Record<string, ProviderFetchResult>>({});
   const [modelDrafts, setModelDrafts] = useState<Record<string, ProviderModelDraft>>({});
   // 鲸栈账号：登录一次即可拿到中转站的模型访问，不需要手动填 Base URL 和 Key。
@@ -2367,6 +2331,7 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
       await apply(async () => {
         try {
           await app.WhaleStackSignIn(whaleEmail.trim(), whalePassword);
+          window.dispatchEvent(new CustomEvent("orca:whalestack-signed-in"));
         } catch (e) {
           failure = String((e as Error)?.message ?? e);
           throw e;
@@ -2378,6 +2343,7 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
       setWhaleBusy(false);
       if (failure) setWhaleError(failure);
       else {
+        setWhaleEmail("");
         setWhalePassword("");
         setWhaleOpen(false);
       }
@@ -2429,7 +2395,15 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
     });
   };
 
+  const finishModelRead = (id: string) => {
+    activeModelReads.current.delete(id);
+    setFetchingProvider((current) => current === id ? null : current);
+  };
+
   const refreshModels = async (group: ProviderAccessGroup, p: ProviderView) => {
+    const read = Symbol();
+    activeModelReads.current.set(group.id, read);
+    const isCurrent = () => activeModelReads.current.get(group.id) === read;
     setFetchingProvider(group.id);
     setGroupFetchResult(group.id, null);
     setGroupModelDraft(group.id, null);
@@ -2438,12 +2412,14 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
       try {
         fetched = await app.FetchProviderModels(p);
       } catch (e) {
+        if (!isCurrent()) return;
         setGroupFetchResult(group.id, {
           kind: "warn",
           text: t("settings.fetchModelsFailedForProvider", { provider: group.label, err: String((e as Error)?.message ?? e) }),
         });
         return;
       }
+      if (!isCurrent()) return;
       if (fetched.length === 0) {
         setGroupFetchResult(group.id, {
           kind: "warn",
@@ -2458,7 +2434,7 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
         text: t("settings.fetchModelsReadyForProvider", { provider: group.label, n: draft.candidates.length }),
       });
     } finally {
-      setFetchingProvider(null);
+      if (isCurrent()) finishModelRead(group.id);
     }
   };
 
@@ -2466,50 +2442,6 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
     const probe = group.providers[0];
     if (!probe) return;
     await refreshModels(group, probe);
-  };
-
-  const saveKeyEnvAndAutoRefresh = async (group: ProviderAccessGroup, apiKeyEnv: string, value: string) => {
-    const probe = group.providers[0];
-    if (!probe || !apiKeyEnv) return;
-    setFetchingProvider(group.id);
-    setGroupFetchResult(group.id, null);
-    setGroupModelDraft(group.id, null);
-    try {
-      await apply(async () => {
-        await app.SetProviderKey(apiKeyEnv, value);
-        if (s.portableQA) return;
-        try {
-          const fetched = await app.FetchProviderModels({ ...probe, apiKeyEnv });
-          if (fetched.length > 0) {
-            const draft = modelDraftForFetch({ ...probe, apiKeyEnv }, fetched);
-            setGroupModelDraft(group.id, draft);
-            setGroupFetchResult(group.id, {
-              kind: "ok",
-              text: t("settings.fetchModelsReadyForProvider", { provider: group.label, n: draft.candidates.length }),
-            });
-            return;
-          }
-          setGroupFetchResult(group.id, {
-            kind: "warn",
-            text: t("settings.fetchModelsEmptyForProvider", { provider: group.label }),
-          });
-        } catch (e) {
-          setGroupFetchResult(group.id, {
-            kind: "warn",
-            text: t("settings.fetchModelsAfterKeyFailedForProvider", { provider: group.label, err: String((e as Error)?.message ?? e) }),
-          });
-        }
-      });
-    } finally {
-      setFetchingProvider(null);
-    }
-  };
-
-  const saveProviderKey = async (group: ProviderAccessGroup, apiKeyEnv: string, value: string) => {
-    if (!apiKeyEnv) return;
-    setGroupFetchResult(group.id, null);
-    setGroupModelDraft(group.id, null);
-    await apply(() => app.SetProviderKey(apiKeyEnv, value));
   };
 
   const clearProviderKey = async (apiKeyEnv: string) => {
@@ -2540,12 +2472,15 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
       title={t("settings.providerAccess")}
       description={t("settings.providerAccessHint")}
       actions={
-        <button className="btn btn--small" disabled={busy || adding !== null} onClick={() => setAdding(s.portableQA ? "custom" : "official")}>
-          {t("settings.addProvider")}
-        </button>
+        !adding && !editing && !whaleOpen && <div className="source-actions">
+          {children}
+          <button className="btn btn--small btn--primary source-add" disabled={busy} onClick={() => setAdding(s.portableQA ? "custom" : "official")}>
+            {t("settings.addProvider")}
+          </button>
+        </div>
       }
     >
-      {!s.portableQA && <div style={{ marginBottom: 14, padding: "12px 14px", borderRadius: 12, border: "1px solid var(--border-subtle, #e3e7ec)", display: "flex", flexDirection: "column", gap: 10 }}>
+      {!s.portableQA && !adding && <div className="source-account">
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <strong style={{ fontSize: 13 }}>{t("settings.whalestackTitle")}</strong>
           <span style={{ fontSize: 12, opacity: 0.65 }}>{whaleReady ? t("settings.whalestackReady") : t("settings.whalestackHint")}</span>
@@ -2560,7 +2495,7 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
             <input value={whaleEmail} onChange={(e) => setWhaleEmail(e.target.value)} placeholder={t("settings.whalestackEmail")} autoComplete="username" style={whaleInput} />
             <input type="password" value={whalePassword} onChange={(e) => setWhalePassword(e.target.value)} placeholder={t("settings.whalestackPassword")} autoComplete="current-password" style={whaleInput} />
             <button type="submit" className="btn btn--small btn--primary" disabled={whaleBusy || !whaleEmail.trim() || !whalePassword}>{whaleBusy ? t("settings.whalestackSigningIn") : t("settings.whalestackSubmit")}</button>
-            <button type="button" className="btn btn--small" disabled={whaleBusy} onClick={() => { setWhaleOpen(false); setWhaleError("") }}>{t("settings.whalestackCancel")}</button>
+            <button type="button" className="btn btn--small" disabled={whaleBusy} onClick={() => { setWhaleEmail(""); setWhalePassword(""); setWhaleOpen(false); setWhaleError("") }}>{t("settings.whalestackCancel")}</button>
           </form>
         )}
         {whaleError && <span style={{ color: "#dc2626", fontSize: 12 }}>{whaleError}</span>}
@@ -2570,14 +2505,6 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
           <div className="provider-empty">
             <strong>{t("settings.providerAccessEmptyTitle")}</strong>
             <span>{t("settings.providerAccessEmptyHint")}</span>
-            <div className="provider-empty__actions">
-              {!s.portableQA && <button type="button" className="btn btn--small" disabled={busy} onClick={() => setAdding("official")}>
-                {t("settings.addProvider.officialChoice")}
-              </button>}
-              <button type="button" className="btn btn--small" disabled={busy} onClick={() => setAdding("custom")}>
-                {t("settings.addProvider.customChoice")}
-              </button>
-            </div>
           </div>
         )}
         {adding !== null && (
@@ -2588,7 +2515,10 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
             busy={busy}
             onMode={setAdding}
             onCancel={() => setAdding(null)}
-            onAddOfficial={(kind, key) => apply(() => app.AddOfficialProviderAccess(kind, key)).then(() => setAdding(null))}
+            onAddOfficial={(kind, key) => apply(async () => {
+              await app.AddOfficialProviderAccess(kind, key);
+              setAdding(null);
+            })}
             onAddCustom={(pv) => apply(async () => {
               await app.SaveProvider(pv);
               setAdding(null);
@@ -2612,6 +2542,8 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
             onSave={(pv) => apply(async () => {
               await app.SaveProvider(pv);
               setEditing(null);
+              finishModelRead(group.id);
+              setGroupFetchResult(group.id, null);
               setGroupModelDraft(group.id, null);
             })}
             onRefresh={() => void refreshGroup(group)}
@@ -2624,7 +2556,6 @@ function ProvidersSection({ s, busy, apply }: SectionProps) {
             onClearDraftModels={() => updateModelDraftSelection(group.id, () => [])}
             onCancelDraftModels={() => setGroupModelDraft(group.id, null)}
             onSaveDraftModels={() => void saveModelDraft(group)}
-            onSaveEditorKey={(env, value) => group.builtIn ? saveProviderKey(group, env, value) : saveKeyEnvAndAutoRefresh(group, env, value)}
             onClearEditorKey={clearProviderKey}
             onDelete={(p) => apply(() => app.RemoveProviderAccess(p.name))}
           />
@@ -2683,7 +2614,7 @@ function AddProviderPanel({
   onMode: (mode: AddProviderMode) => void;
   onCancel: () => void;
   onAddOfficial: (kind: OfficialProviderKind, key: string) => Promise<void>;
-  onAddCustom: (p: ProviderView) => void | Promise<void>;
+  onAddCustom: (p: ProviderFormInput) => void | Promise<void>;
 }) {
   const t = useT();
   const [officialKind, setOfficialKind] = useState<OfficialProviderKind>("deepseek");
@@ -2810,7 +2741,6 @@ function ProviderAccessCard({
   onClearDraftModels,
   onCancelDraftModels,
   onSaveDraftModels,
-  onSaveEditorKey,
   onClearEditorKey,
   onDelete,
 }: {
@@ -2825,20 +2755,19 @@ function ProviderAccessCard({
   kinds: string[];
   onEdit: (name: string) => void;
   onCancelEdit: () => void;
-  onSave: (p: ProviderView) => void | Promise<void>;
+  onSave: (p: ProviderFormInput) => void | Promise<void>;
   onRefresh: () => void;
   onToggleDraftModel: (model: string) => void;
   onSelectAllDraftModels: () => void;
   onClearDraftModels: () => void;
   onCancelDraftModels: () => void;
   onSaveDraftModels: () => void;
-  onSaveEditorKey: (apiKeyEnv: string, value: string) => Promise<void>;
   onClearEditorKey?: (apiKeyEnv: string) => Promise<void>;
   onDelete?: (p: ProviderView) => Promise<void>;
 }) {
   const t = useT();
   const editableProvider = group.providers[0];
-  const keyless = portableQA && editableProvider?.keyless;
+  const keyless = editableProvider?.keyless;
   const configured = group.keySet || keyless;
   const isDefault = group.providers.some((p) => p.name === defaultProvider);
   const editingProvider = group.providers.find((p) => editing === p.name);
@@ -2973,7 +2902,6 @@ function ProviderAccessCard({
           busy={busy}
           onCancel={onCancelEdit}
           onSave={onSave}
-          onSaveKey={onSaveEditorKey}
           onClearKey={onClearEditorKey}
         />
       )}
@@ -3152,43 +3080,47 @@ function uniqueStrings(values: string[]): string[] {
   return out;
 }
 
-function apiKeyEnvFromProviderName(name: string): string {
-  const stem = name
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  return stem ? `${stem}_API_KEY` : "CUSTOM_API_KEY";
+function splitProviderModels(text: string) {
+  return text.split(/[,，\n]/).map((id) => id.trim()).filter(Boolean);
 }
 
-function ProviderEditor({
+export function ProviderEditor({
   initial,
+  seed,
   portableQA,
   kinds,
   busy,
   onCancel,
   onSave,
-  onSaveKey,
   onClearKey,
 }: {
   initial?: ProviderView;
+  seed?: { baseUrl: string; key: string; keyless: boolean; enabled: string[]; manual: string };
   portableQA?: boolean;
   kinds: string[];
   busy: boolean;
   onCancel: () => void;
-  onSave: (p: ProviderView) => void;
-  onSaveKey?: (apiKeyEnv: string, value: string) => Promise<void>;
+  onSave: (p: ProviderFormInput) => void | Promise<void>;
   onClearKey?: (apiKeyEnv: string) => Promise<void>;
 }) {
-  const t = useT();
+  const { t, locale } = useI18n();
   const [name, setName] = useState(initial?.name ?? "");
   const [kind, setKind] = useState(initial?.kind || "openai");
-  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
-  const [models, setModels] = useState((initial?.models ?? []).join(", "));
-  const [modelsUrl] = useState(initial?.modelsUrl ?? "");
+  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? seed?.baseUrl ?? "");
+  const [catalog, setCatalog] = useState<string[] | null>(null);
+  // Only non-manual IDs have an owner. Editing a comma-separated list must
+  // not turn every untouched result into a manually entered model.
+  const [models, setModels] = useState(() => {
+    const text = (initial?.models ?? (seed ? [...new Set([seed.manual, ...seed.enabled].filter(Boolean))] : [])).join(", ");
+    const owners = new Map<string, "saved" | "fetched">();
+    for (const id of initial?.models ?? []) owners.set(id, "saved");
+    for (const id of seed?.enabled ?? []) owners.set(id, "fetched");
+    return { text, owners, invalidated: false };
+  });
+  const [modelsUrl, setModelsUrl] = useState(initial?.modelsUrl ?? "");
   const [apiKeyEnv, setApiKeyEnv] = useState(initial?.apiKeyEnv ?? "");
-  const [keyDraft, setKeyDraft] = useState("");
-  const [keyless, setKeyless] = useState(initial?.keyless ?? false);
+  const [keyDraft, setKeyDraft] = useState(seed?.key ?? "");
+  const [keyless, setKeyless] = useState(initial?.keyless ?? seed?.keyless ?? false);
   const [balanceUrl, setBalanceUrl] = useState(initial?.balanceUrl ?? "");
   // Empty when unset so the placeholder (and its "0 = default" hint) reads instead
   // of a bare "0"; saved back as 0.
@@ -3200,6 +3132,7 @@ function ProviderEditor({
   const [customEffortDraft, setCustomEffortDraft] = useState("");
   const [defaultEffort, setDefaultEffort] = useState(initial?.defaultEffort ?? "");
   const providerIdentity = { name: name.trim(), kind: kind.trim(), baseUrl: baseUrl.trim(), builtIn: initial?.builtIn ?? false };
+  const modelNames = providerModelIDs(providerIdentity, splitProviderModels(models.text));
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<string | null>(null);
   const [fetchErr, setFetchErr] = useState<string | null>(null);
@@ -3240,50 +3173,78 @@ function ProviderEditor({
     if (defaultEffort === level) setDefaultEffort("");
   };
 
-  const credentials = async (probe: boolean) => {
-    if (portableQA) return qaProviderCredentials(initial, baseUrl, apiKeyEnv, keyDraft, keyless);
-    const key = keyDraft.trim();
-    const env = apiKeyEnv.trim() || apiKeyEnvFromProviderName(name);
-    if (probe && !apiKeyEnv.trim()) setApiKeyEnv(env);
-    if (key) await app.SetProviderKey(env, key);
+  const sameModelSource = !!initial && initial.name === name.trim() && (initial.kind || "openai") === kind.trim() &&
+    initial.baseUrl === baseUrl.trim() && initial.modelsUrl === modelsUrl.trim();
+  const sameSource = sameModelSource && !initial.keyless &&
+    initial.balanceUrl === balanceUrl.trim() && initial.apiKeyEnv === apiKeyEnv;
+  const authorized = portableQA || keyless || Boolean(keyDraft.trim() || (sameSource && initial?.keySet));
+  const resetProbe = () => {
+    setFetchStatus(null);
+    setFetchErr(null);
+  };
+  const invalidateModels = (change: "endpoint" | "credentials") => {
+    const owners = new Map(models.owners);
+    for (const [id, owner] of owners) {
+      if (change === "endpoint" || owner === "fetched") owners.delete(id);
+    }
+    if (owners.size === models.owners.size) return;
+    const kept = modelNames.filter((id) => !models.owners.has(id) || owners.has(id));
+    setModels({ text: kept.join(", "), owners, invalidated: true });
+  };
+  const changeSource = (change: "endpoint" | "credentials" = "endpoint") => {
+    invalidateModels(change);
+    setKeyDraft("");
+    resetProbe();
+  };
+  const formInput = (ids: string[]): ProviderFormInput => {
+    const key = keyless ? "" : keyDraft.trim();
+    const credentials = portableQA ? qaProviderCredentials(initial, baseUrl, apiKeyEnv, keyDraft, keyless) : {
+      apiKeyEnv: !keyless && sameSource ? apiKeyEnv : "",
+      modelsUrl: modelsUrl.trim(),
+      keySet: !keyless && Boolean(key || (sameSource && initial?.keySet)),
+      keyless,
+      studioDraft: { create: !initial, key },
+    };
     return {
-      apiKeyEnv: env,
-      modelsUrl,
-      keySet: Boolean(key || initial?.keySet),
-      keyless: keyless || (!key && !initial?.keySet),
+      ...providerIdentity,
+      kind: kind.trim() || "openai",
+      added: initial?.added ?? true,
+      models: ids,
+      default: providerDefaultModel(sameModelSource ? initial.default : "", ids),
+      ...credentials,
+      balanceUrl: balanceUrl.trim(),
+      contextWindow: Number(ctx) || 0,
+      modelContextWindows: sameModelSource ? initial.modelContextWindows : undefined,
+      reasoningProtocol,
+      supportedEfforts,
+      defaultEffort: supportedEfforts.length > 0 ? defaultEffort : "",
     };
   };
 
+  const canFetch = Boolean(authorized && name.trim() && baseUrl.trim() && !busy && !fetchingModels);
+  const canSave = canFetch && modelNames.length > 0 && catalog === null;
+  const updateList = (ids: string[]) => {
+    const discovered = new Set(catalog ?? []);
+    const owners = new Map<string, "saved" | "fetched">();
+    for (const id of ids) {
+      const origin = models.owners.get(id);
+      if (origin) owners.set(id, origin);
+      else if (!modelNames.includes(id) && discovered.has(id)) owners.set(id, "fetched");
+    }
+    setModels({ text: ids.join(", "), owners, invalidated: false });
+    setCatalog(null);
+    resetProbe();
+  };
   const fetchModels = async () => {
+    if (!canFetch) return;
     setFetchingModels(true);
-    setFetchStatus(null);
-    setFetchErr(null);
+    resetProbe();
     try {
-      const fetched = await app.FetchProviderModels({
-        name: name.trim() || t("settings.newProviderDraftName"),
-        builtIn: initial?.builtIn ?? false,
-        added: initial?.added ?? true,
-        kind: kind.trim() || "openai",
-        baseUrl: baseUrl.trim(),
-        models: [],
-        default: "",
-        ...await credentials(true),
-        balanceUrl: balanceUrl.trim(),
-        contextWindow: Number(ctx) || 0,
-        modelContextWindows: initial?.modelContextWindows,
-        reasoningProtocol,
-        supportedEfforts,
-        defaultEffort,
-      });
-      if (fetched.length === 0) throw new Error(t("settings.fetchModelsEmpty"));
-      const candidates = providerModelIDs(providerIdentity, fetched);
-      setModels(candidates.join(", "));
-      if (!portableQA) {
-        if (keyDraft.trim()) setKeyDraft("");
-        else if (!initial?.keySet) setKeyless(true);
-      }
-      setDefaultEffort((v) => v);
-      setFetchStatus(t("settings.fetchModelsSuccess", { n: candidates.length }));
+      const fetched = await app.FetchProviderModels(formInput([]));
+      const discovered = providerModelCandidates([], fetched).filter((id) => !id.includes(","));
+      if (!discovered.length) throw new Error(t("settings.fetchModelsEmpty"));
+      setCatalog(discovered);
+      setFetchStatus(t("settings.fetchModelsSuccess", { n: discovered.length }));
     } catch (e) {
       setFetchErr(String((e as Error)?.message ?? e));
     } finally {
@@ -3292,35 +3253,14 @@ function ProviderEditor({
   };
 
   const save = async () => {
-    const ms = providerModelIDs(providerIdentity, models
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean));
-    await onSave({
-      name: name.trim(),
-      builtIn: initial?.builtIn ?? false,
-      added: initial?.added ?? true,
-      kind: kind.trim() || "openai",
-      baseUrl: baseUrl.trim(),
-      models: ms,
-      default: ms[0] ?? "",
-      ...await credentials(false),
-      balanceUrl: balanceUrl.trim(),
-      contextWindow: Number(ctx) || 0,
-      modelContextWindows: initial?.modelContextWindows,
-      reasoningProtocol,
-      supportedEfforts,
-      // Clear the stored default if no levels are selected; the backend's
-      // NormalizeEffort would otherwise silently ignore an unsupported value.
-      defaultEffort: supportedEfforts.length > 0 ? defaultEffort : "",
-    });
+    if (canSave) await onSave(formInput(modelNames));
   };
 
   if (builtIn) {
     const keyEnv = initial?.apiKeyEnv.trim() ?? "";
     return (
       <div className="provider-editor provider-editor--builtin provider-editor--key-only">
-        {initial && onSaveKey && keyEnv && (
+        {initial && keyEnv && (
           <>
             <div className="provider-key-status provider-key-status--managed provider-key-status--compact">
               <span>{initial.keySet ? t("settings.configuredKey", { env: keyEnv }) : t("settings.notConfiguredKey", { env: keyEnv })}</span>
@@ -3339,7 +3279,7 @@ function ProviderEditor({
               apiKeyEnv={keyEnv}
               busy={busy}
               keySet={initial.keySet}
-              onSet={(env, value) => onSaveKey(env, value)}
+              onSet={async (_, value) => onSave({ ...initial, keyless: false, studioDraft: { create: false, key: value } })}
             />
           </>
         )}
@@ -3347,14 +3287,11 @@ function ProviderEditor({
     );
   }
 
-  const modelNames = models
-    .split(",")
-    .map((m) => m.trim())
-    .filter(Boolean);
-  const canFetch = Boolean(name.trim() && baseUrl.trim());
-
-  const protocolField = initial ? (
-    <select className="mem-select" value={kind} onChange={(e) => setKind(e.target.value)}>
+  const protocolField = !portableQA || initial ? (
+    <select className="mem-select" value={kind} disabled={busy || fetchingModels} onChange={(e) => {
+      changeSource();
+      setKind(e.target.value);
+    }}>
       {kindOptions.map((k) => (
         <option key={k} value={k}>
           {k === "openai" ? t("settings.providerProtocolOpenAI") : k}
@@ -3372,16 +3309,29 @@ function ProviderEditor({
     <details className="provider-editor-advanced" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
       <summary>{t("settings.providerAdvancedSettings")}</summary>
       <div className="provider-editor-advanced__body">
-        <label className="set-label">{t("settings.providerApiKeyEnv")}</label>
-        <input
-          className="mem-input"
-          placeholder={portableQA ? t("common.auto") : apiKeyEnvFromProviderName(name)}
-          value={apiKeyEnv}
-          onChange={(e) => setApiKeyEnv(e.target.value)}
-        />
-        <div className="mem-hint">{t(portableQA ? "settings.qaProviderEnvHint" : "settings.providerApiKeyEnvHint")}</div>
+        {portableQA ? (
+          <>
+            <label className="set-label">{t("settings.providerApiKeyEnv")}</label>
+            <input className="mem-input" placeholder={t("common.auto")} value={apiKeyEnv} disabled={busy || fetchingModels}
+              onChange={(e) => { changeSource("credentials"); setApiKeyEnv(e.target.value); }} />
+            <div className="mem-hint">{t("settings.qaProviderEnvHint")}</div>
+          </>
+        ) : (
+          <>
+            <label className="set-label">{t("settings.providerModelsUrl")}</label>
+            <input className="mem-input" placeholder={t("common.auto")} value={modelsUrl} disabled={busy || fetchingModels}
+              onChange={(e) => {
+                if (e.target.value.trim() !== modelsUrl.trim()) changeSource();
+                setModelsUrl(e.target.value);
+              }} />
+          </>
+        )}
         <label className="set-label">{t("settings.providerBalanceUrl")}</label>
-        <input className="mem-input" placeholder={t("settings.balanceUrlPlaceholder")} value={balanceUrl} onChange={(e) => setBalanceUrl(e.target.value)} />
+        <input className="mem-input" placeholder={t("settings.balanceUrlPlaceholder")} value={balanceUrl} disabled={busy || fetchingModels}
+          onChange={(e) => {
+            if (e.target.value.trim() !== balanceUrl.trim()) changeSource("credentials");
+            setBalanceUrl(e.target.value);
+          }} />
         <div className="mem-hint">{t("settings.balanceUrlHint")}</div>
         <label className="set-label">{t("settings.providerContextWindow")}</label>
         <input className="mem-input" placeholder={t("settings.contextWindowPlaceholder")} value={ctx} onChange={(e) => setCtx(e.target.value)} inputMode="numeric" />
@@ -3478,86 +3428,94 @@ function ProviderEditor({
     <div className={`provider-editor${isNewCustomProvider ? " provider-editor--wizard" : ""}`}>
       <label className="set-label">{t("settings.customProviderName")}</label>
       <input className="mem-input" placeholder={t("settings.customProviderNamePlaceholder")} value={name} onChange={(e) => {
-        if (portableQA && name.trim() && e.target.value.trim() !== name.trim()) setKeyDraft("");
+        if (!seed && e.target.value.trim() !== name.trim()) changeSource();
         setName(e.target.value);
-      }} disabled={!!initial || (portableQA && (busy || fetchingModels))} />
+      }} disabled={!!initial || busy || fetchingModels} />
       <label className="set-label">{t("settings.providerProtocol")}</label>
       {protocolField}
       <label className="set-label">{t("settings.providerBaseUrlLabel")}</label>
-      <input className="mem-input" placeholder={t("settings.providerBaseUrl")} value={baseUrl} disabled={portableQA && (busy || fetchingModels)} onChange={(e) => {
-        if (portableQA && baseUrl.trim() && e.target.value.trim() !== baseUrl.trim()) setKeyDraft("");
+      <input className="mem-input" placeholder={t("settings.providerBaseUrl")} value={baseUrl} disabled={busy || fetchingModels} onChange={(e) => {
+        if (e.target.value.trim() !== baseUrl.trim()) {
+          changeSource();
+          setModelsUrl("");
+          setBalanceUrl("");
+        }
         setBaseUrl(e.target.value);
       }} />
-      {(!initial || portableQA) && (
-        <>
-          <label className="set-label">{t("settings.providerKey")}</label>
-          <input
-            className="mem-input"
-            type="password"
-            placeholder={t(portableQA ? (initial?.keySet ? "settings.qaProviderKeepKey" : "settings.qaProviderKey") : "settings.providerKeyPlaceholder")}
-            value={keyDraft}
-            disabled={portableQA && (busy || fetchingModels)}
-            onChange={(e) => {
-              setKeyDraft(e.target.value);
-              if (portableQA && e.target.value.trim()) setKeyless(false);
-            }}
-          />
-        </>
-      )}
-      {!portableQA && initial && onSaveKey && apiKeyEnv.trim() && (
-        <>
-          <label className="set-label">{t("settings.providerKey")}</label>
-          <KeyField
-            apiKeyEnv={apiKeyEnv.trim()}
-            busy={busy || fetchingModels}
-            keySet={initial.keySet}
-            onSet={(env, value) => onSaveKey(env, value)}
-          />
-        </>
-      )}
+      <label className="set-label">{t("settings.providerKey")}</label>
+      <input
+        className="mem-input"
+        type="password"
+        autoComplete="new-password"
+        placeholder={t(!keyless && initial?.keySet && sameSource ? "settings.qaProviderKeepKey" : portableQA ? "settings.qaProviderKey" : "settings.providerKeyPlaceholder")}
+        value={keyDraft}
+        disabled={busy || fetchingModels}
+        onChange={(e) => {
+          if (e.target.value.trim() !== keyDraft.trim()) {
+            invalidateModels("credentials");
+            resetProbe();
+          }
+          setKeyDraft(e.target.value);
+          if (e.target.value.trim()) setKeyless(false);
+        }}
+      />
       <label className="set-check">
-        <input type="checkbox" checked={keyless} disabled={portableQA && (busy || fetchingModels)} onChange={(e) => {
+        <input type="checkbox" checked={keyless} disabled={busy || fetchingModels} onChange={(e) => {
+          invalidateModels("credentials");
+          resetProbe();
           setKeyless(e.target.checked);
-          if (portableQA && e.target.checked) setKeyDraft("");
+          if (e.target.checked) setKeyDraft("");
         }} />
         {t("settings.providerKeyless")}
       </label>
-      <div className="mem-hint">{t("settings.providerKeylessHint")}</div>
+      {keyless && <div className="mem-hint">{t("settings.providerKeylessHint")}</div>}
       <div className="provider-model-fetch-row">
         <button
           type="button"
           className="btn btn--small"
-          disabled={busy || fetchingModels || !canFetch}
+          disabled={!canFetch}
           onClick={() => void fetchModels()}
         >
           {fetchingModels ? t("settings.fetchingModels") : t("settings.testFetchModels")}
         </button>
-        <span>{t("settings.testFetchModelsHint")}</span>
+        <span>{locale === "zh" ? "勾选要启用的模型，保存后生效。" : "Choose models to enable. Changes take effect on save."}</span>
       </div>
       {fetchStatus && <div className="provider-fetch-status provider-fetch-status--ok">{fetchStatus}</div>}
       {fetchErr && <div className="provider-fetch-status provider-fetch-status--error">{fetchErr}</div>}
-      {modelNames.length > 0 && (
-        <div className="provider-card-block">
-          <div className="provider-card-block__label">{t("settings.availableModels")}</div>
-          <div className="provider-model-chips">
-            {modelNames.slice(0, 8).map((model) => (
-              <span className="provider-model-chip" key={model} title={model}>{providerModelLabel(`${name.trim()}/${model}`, providerIdentity, model)}</span>
-            ))}
-            {modelNames.length > 8 && (
-              <span className="provider-model-chip provider-model-chip--more">{t("settings.moreModels", { n: modelNames.length - 8 })}</span>
-            )}
-          </div>
+      {models.invalidated && !fetchingModels && !fetchErr && (
+        <div className="provider-card-status provider-card-status--warn" role="status">
+          {locale === "zh"
+            ? "来源或凭据已变更，旧来源的模型已从草稿移除。请重新读取或手动填写模型。"
+            : "The source or credentials changed. Previous results were removed from this draft. Fetch again or enter models manually."}
         </div>
       )}
-      <label className="set-label">{t("settings.manualModels")}</label>
-      <input className="mem-input" placeholder={t("settings.providerModels")} value={models} onChange={(e) => setModels(e.target.value)} />
+      {catalog !== null && <SourceCatalog available={catalog} selected={modelNames}
+        onApply={updateList} onDismiss={() => { setCatalog(null); resetProbe(); }}/>}
+      <div className="source-list-heading">
+        <strong>{t("settings.manualModels")} · {modelNames.length}</strong>
+        <button type="button" className="btn btn--ghost btn--small source-manual" disabled={busy || fetchingModels}
+          onClick={() => setCatalog([])}>{locale === "zh" ? "手动添加模型" : "Add manually"}</button>
+      </div>
+      <SelectedModels ids={modelNames} onChange={updateList} disabled={busy || fetchingModels}/>
+      <details className="source-bulk"><summary>{locale === "zh" ? "批量编辑模型 ID" : "Edit model IDs in bulk"}</summary>
+      <input className="mem-input" placeholder={t("settings.providerModels")} value={models.text} disabled={busy || fetchingModels} onChange={(e) => {
+        resetProbe();
+        const text = e.target.value;
+        const ids = new Set(splitProviderModels(text));
+        const owners = new Map(models.owners);
+        for (const id of owners.keys()) {
+          if (!ids.has(id)) owners.delete(id);
+        }
+        setModels({ text, owners, invalidated: false });
+      }} />
       <div className="mem-hint">{t("settings.manualModelsHint")}</div>
+      </details>
       {advancedFields}
       <div className="prov-card__actions">
         <button className="btn btn--small" onClick={onCancel} disabled={busy}>
           {t("common.cancel")}
         </button>
-        <button className="btn btn--primary btn--small" onClick={() => void save()} disabled={busy || (portableQA && fetchingModels) || !name.trim() || !baseUrl.trim() || !models.trim()}>
+        <button className="btn btn--primary btn--small" onClick={() => void save()} disabled={!canSave}>
           {t("common.save")}
         </button>
       </div>

@@ -118,6 +118,9 @@ func validateBetaDirectory(dir string) error {
 }
 
 func disabledDesktopUpdateReason() string {
+	if studioPreviewEnabled() {
+		return "updates are disabled in O.R.C.A. Studio preview"
+	}
 	if qaEnabled() {
 		return "updates are disabled in portable QA"
 	}

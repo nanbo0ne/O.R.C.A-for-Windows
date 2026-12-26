@@ -57,10 +57,11 @@ var ErrTurnRunning = errors.New("turn already running")
 // Controller drives one chat session. Construct with New; drive with the command
 // methods; observe through the Sink passed in Options.
 type Controller struct {
-	runner   agent.Runner
-	executor *agent.Agent
-	sink     event.Sink
-	policy   permission.Policy
+	runner           agent.Runner
+	modelUnavailable error
+	executor         *agent.Agent
+	sink             event.Sink
+	policy           permission.Policy
 
 	permissionMu sync.Mutex // idle permission changes vs turn admission
 	gateMu       sync.Mutex // serialize interactive gate installation
@@ -106,7 +107,8 @@ type Controller struct {
 	// jobs is the session-scoped background-job manager. The agent's background
 	// tools spawn into it; Compose drains its completion notes into the next turn;
 	// Close cancels its still-running jobs.
-	jobs *jobs.Manager
+	jobs       *jobs.Manager
+	background backgroundTurns // guarded by mu
 
 	// reg is the live tool registry the executor reads each turn; pluginCtx is the
 	// session-scoped context a hot-added stdio server binds its subprocess to.
@@ -231,17 +233,22 @@ type pendingApproval struct {
 	reply        chan approvalReply
 }
 
-func (c *Controller) pauseState() (bool, chan struct{}) {
+func (c *Controller) prepareStep(ctx context.Context) (bool, chan struct{}) {
 	c.mu.Lock()
-	paused := c.paused
-	wait := c.pauseWait
-	c.mu.Unlock()
-	return paused, wait
+	defer c.mu.Unlock()
+	// The executor has opened its queue, but has not consumed this step's
+	// guidance yet. Only hand off early input to its original live turn.
+	if !c.paused && !c.cancelRequested && !c.retired && ctx.Err() == nil && len(c.background.steers) != 0 {
+		if turn, _ := agent.ParentTurn(ctx); turn == c.activeTurnID {
+			c.flushEarlySteersLocked()
+		}
+	}
+	return c.paused, c.pauseWait
 }
 
 func (c *Controller) waitIfPaused(ctx context.Context) error {
 	for {
-		paused, wait := c.pauseState()
+		paused, wait := c.prepareStep(ctx)
 		if !paused {
 			return nil
 		}
@@ -334,24 +341,26 @@ type RememberResult struct {
 // lets the controller mint and rotate session files; Host/Commands are surfaced
 // to frontends that resolve MCP prompts and slash commands.
 type Options struct {
-	Runner         agent.Runner
-	Executor       *agent.Agent
-	Sink           event.Sink
-	Policy         permission.Policy
-	Label          string
-	SystemPrompt   string
-	SessionDir     string
-	SessionPath    string
-	Host           *plugin.Host
-	Commands       []command.Command
-	Skills         []skill.Skill
-	AllSkills      []skill.Skill
-	SkillStore     *skill.Store
-	AllSkillStore  *skill.Store
-	Hooks          *hook.Runner
-	Memory         *memory.Set
-	EnhancedMode   bool
-	MemoryReminder bool
+	Runner agent.Runner
+	// ModelUnavailable prevents even pre-turn hooks or planning on an offline draft.
+	ModelUnavailable error
+	Executor         *agent.Agent
+	Sink             event.Sink
+	Policy           permission.Policy
+	Label            string
+	SystemPrompt     string
+	SessionDir       string
+	SessionPath      string
+	Host             *plugin.Host
+	Commands         []command.Command
+	Skills           []skill.Skill
+	AllSkills        []skill.Skill
+	SkillStore       *skill.Store
+	AllSkillStore    *skill.Store
+	Hooks            *hook.Runner
+	Memory           *memory.Set
+	EnhancedMode     bool
+	MemoryReminder   bool
 	// TurnContext returns a transient model-only block to prepend to each user
 	// turn. It is evaluated at send time so indexes and statuses stay current.
 	TurnContext   func() string
@@ -413,6 +422,7 @@ func New(opts Options) *Controller {
 	}
 	c := &Controller{
 		runner:                     opts.Runner,
+		modelUnavailable:           opts.ModelUnavailable,
 		executor:                   opts.Executor,
 		sink:                       sink,
 		policy:                     opts.Policy.WithUpdates(),
@@ -582,7 +592,20 @@ func (c *Controller) refreshCheckpointEpochLocked() {
 // it finishes (Err set on failure; nil also for a user Cancel). A no-op if a
 // turn is already in flight.
 func (c *Controller) runGuarded(body func(ctx context.Context) error) {
+	c.startGuarded(body, nil)
+}
+
+func (c *Controller) startGuarded(body func(ctx context.Context) error, resume *pendingBackground) {
 	c.lockTurnStart()
+	c.startGuardedLocked(body, resume)
+}
+
+// Consumes the turn-start lock, including on a rejected admission.
+func (c *Controller) startGuardedLocked(body func(ctx context.Context) error, resume *pendingBackground) {
+	if resume != nil && !c.claimBackgroundLocked(resume) {
+		c.mu.Unlock()
+		return
+	}
 	if c.retired {
 		c.mu.Unlock()
 		c.notice(ErrControllerRetired.Error())
@@ -593,6 +616,12 @@ func (c *Controller) runGuarded(body func(ctx context.Context) error) {
 		return
 	}
 	ctx, cancel := agent.WithParentTurn(context.Background())
+	if c.background.admit != nil {
+		// A fresh interactive turn supersedes a suspended continuation. It
+		// never inherits the suspended turn's cancellation or authority.
+		c.supersedeBackgroundLocked()
+		ctx = agent.WithBackgroundTurns(ctx, c.executor)
+	}
 	ctx = c.workMonitorContext(ctx)
 	c.activeTurnID, _ = agent.ParentTurn(ctx)
 	id := c.activeTurnID
@@ -601,6 +630,7 @@ func (c *Controller) runGuarded(body func(ctx context.Context) error) {
 	c.running = true
 	c.activeContext = ctx
 	c.cancelRequested = false
+	c.background.admitting = resume
 	c.mu.Unlock()
 	waitDrain := captureWebTaskDrain(id)
 
@@ -614,6 +644,7 @@ func (c *Controller) runGuarded(body func(ctx context.Context) error) {
 		defer func() {
 			if r := recover(); r != nil {
 				waitDrain()
+				cancel()
 				c.mu.Lock()
 				c.running = false
 				c.cancel = nil
@@ -626,8 +657,18 @@ func (c *Controller) runGuarded(body func(ctx context.Context) error) {
 		}()
 		err := body(ctx)
 		waitDrain()
+		// TurnDone can synchronously trigger another turn. Release this
+		// turn's provider lifetime and autosave before exposing it as idle.
+		cancel()
+		var wait *agent.BackgroundWait
+		if errors.As(err, &wait) {
+			err = nil
+		}
 		c.mu.Lock()
 		cancelled := c.cancelRequested
+		if wait != nil && !cancelled && !c.retired && c.background.admit != nil {
+			c.background.pending = &pendingBackground{wait: wait, turn: id, path: c.sessionPath}
+		}
 		c.running = false
 		c.cancel = nil
 		c.activeContext = nil
@@ -636,11 +677,19 @@ func (c *Controller) runGuarded(body func(ctx context.Context) error) {
 			outcome = event.TurnOutcomeCancelled
 		} else if err != nil {
 			outcome = event.TurnOutcomeFailed
+		} else if wait != nil {
+			outcome = TurnOutcomeBackground
 		}
 		c.lastOutcome = outcome
 		c.resetCancelledStateLocked()
 		c.mu.Unlock()
+		if cancelled && wait != nil {
+			wait.Cancel()
+		}
 		c.sink.Emit(event.Event{Kind: event.TurnDone, TurnID: id, Outcome: outcome, Err: explainError(err)})
+		if wait != nil {
+			c.releaseBackground(id)
+		}
 	}()
 }
 
@@ -686,6 +735,9 @@ func (c *Controller) runTurn(ctx context.Context, input string) error {
 // composition, checkpoints, hooks, and plan approval. It is for transports that
 // need a blocking request/response boundary, such as ACP session/prompt.
 func (c *Controller) RunTurn(ctx context.Context, input string) (err error) {
+	if c.modelUnavailable != nil {
+		return c.modelUnavailable
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	ctx, endTurn := agent.WithParentTurn(ctx)
 	ctx = c.workMonitorContext(ctx)
@@ -701,6 +753,7 @@ func (c *Controller) RunTurn(ctx context.Context, input string) (err error) {
 		cancel()
 		return ErrTurnRunning
 	}
+	c.supersedeBackgroundLocked()
 	c.cancel = cancel
 	c.running = true
 	c.activeContext = ctx
@@ -750,6 +803,10 @@ func (c *Controller) runGoalLoopWithRichDisplay(ctx context.Context, input agent
 		return err
 	}
 	defer release()
+	return c.runLeasedGoalLoop(ctx, input, raw, display)
+}
+
+func (c *Controller) runLeasedGoalLoop(ctx context.Context, input agent.RichInput, raw, display string) error {
 	if c.refreshOnLease {
 		if err := c.refreshSessionFromDisk(); err != nil {
 			return err
@@ -757,6 +814,11 @@ func (c *Controller) runGoalLoopWithRichDisplay(ctx context.Context, input agent
 	}
 	ctx = agent.WithParentSession(ctx, c.parentSessionID())
 	ctx = c.withTaskImages(ctx, true)
+	c.mu.Lock()
+	if len(c.background.timeoutIDs) != 0 {
+		c.background.timeoutIDs = c.jobs.QueueTimeouts(c.background.timeoutIDs)
+	}
+	c.mu.Unlock()
 	if err := c.runTurnWithRichDisplay(ctx, input, raw, display); err != nil {
 		if ctx.Err() != nil {
 			c.stopGoal(GoalStatusStopped)
@@ -766,7 +828,14 @@ func (c *Controller) runGoalLoopWithRichDisplay(ctx context.Context, input agent
 	return c.continueGoal(ctx)
 }
 
+// ModelUnavailable belongs to the installed controller and cannot change
+// until a replacement is fully built and published.
+func (c *Controller) ModelUnavailable() bool { return c.modelUnavailable != nil }
+
 func (c *Controller) acquireTurnLease(ctx context.Context) (func(), error) {
+	if c.modelUnavailable != nil {
+		return nil, c.modelUnavailable
+	}
 	if c.turnLease == nil {
 		return func() {}, nil
 	}
@@ -790,6 +859,9 @@ func (c *Controller) resetPlanner(sessionChanged bool) {
 }
 
 func (c *Controller) setExecutorSession(s *agent.Session) {
+	c.mu.Lock()
+	c.background.resetSession()
+	c.mu.Unlock()
 	changed := s == nil || c.SessionIdentity() != s.ConversationID()
 	if changed {
 		c.mu.Lock()
@@ -868,7 +940,7 @@ func (c *Controller) runTurnWithRichDisplay(ctx context.Context, rich agent.Rich
 		runErr = c.runner.Run(ctx, input)
 	}
 	if runErr != nil {
-		return runErr
+		return c.preserveBackgroundSteers(ctx, runErr)
 	}
 	c.mu.Lock()
 	plan := c.planMode
@@ -908,7 +980,7 @@ func (c *Controller) runTurnWithRichDisplay(ctx context.Context, rich agent.Rich
 		c.mu.Unlock()
 	}()
 	if err := c.runner.Run(ctx, planApprovedMessage); err != nil {
-		return err
+		return c.preserveBackgroundSteers(ctx, err)
 	}
 	if execution != nil && ctx.Err() == nil && c.executor.Session() == execution {
 		if entries := execution.DisplaySnapshot(); len(entries) > start {
@@ -1395,13 +1467,13 @@ func (c *Controller) runRefTurn(input, display string) {
 // the user's actual prompt text. This lets compiler diagnostics such as
 // "/path/File.kt:12: error" attach @/path/File.kt without rewriting the error.
 func (c *Controller) runRefTurnWithRefs(input, refLine, display string) {
-	c.runGuarded(func(ctx context.Context) error {
+	submit := func(ctx context.Context, run func(context.Context, agent.RichInput, string, string) error) error {
 		if c.providerKind == "deepseekweb-beta" {
 			rich, err := c.resolveWebBetaInput(ctx, input, refLine)
 			if err != nil {
 				return err
 			}
-			return c.runGoalLoopWithRichDisplay(ctx, rich, input, display)
+			return run(ctx, rich, input, display)
 		}
 		block, availableImages, errs, imageErr := c.resolveRefsWithImages(ctx, refLine, true)
 		for _, e := range errs {
@@ -1429,8 +1501,17 @@ func (c *Controller) runRefTurnWithRefs(input, refLine, display string) {
 			sent = "Referenced context:\n\n" + block + "\n\n" + input
 		}
 		ctx = agent.WithTurnImages(ctx, availableImages)
-		return c.runGoalLoopWithRichDisplay(ctx, agent.RichInput{Text: sent, Images: images}, input, display)
-	})
+		return run(ctx, agent.RichInput{Text: sent, Images: images}, input, display)
+	}
+	// An automatic wake publishes Running before it can acquire the lease.
+	// A racing desktop submission owns that slot instead of being discarded.
+	c.lockTurnStart()
+	if p := c.background.admitting; p != nil && !c.retired && !c.cancelRequested {
+		p.inputs = append(p.inputs, func(ctx context.Context) error { return submit(ctx, c.runLeasedGoalLoop) })
+		c.mu.Unlock()
+		return
+	}
+	c.startGuardedLocked(func(ctx context.Context) error { return submit(ctx, c.runGoalLoopWithRichDisplay) }, nil)
 }
 
 // notice emits an informational Notice event.
@@ -1442,6 +1523,9 @@ func (c *Controller) notice(text string) {
 // headless `deepseek-orca run` path, where the Sink renders to stdout and the caller
 // just needs the exit status — no TurnDone event, no cancel bookkeeping.
 func (c *Controller) Run(ctx context.Context, input string) error {
+	if c.modelUnavailable != nil {
+		return c.modelUnavailable
+	}
 	ctx, endTurn := agent.WithParentTurn(ctx)
 	defer endTurn()
 	c.maybeSessionStart(ctx)
@@ -1492,6 +1576,15 @@ func (c *Controller) TurnStatus() TurnStatus {
 // cancellation for an old turn must never target its successor.
 func (c *Controller) CancelTurn(expected string) CancelAck {
 	c.mu.Lock()
+	if pending := c.background.pending; pending != nil && !c.running && (expected == "" || expected == pending.turn) {
+		c.background.pending = nil
+		c.lastOutcome = event.TurnOutcomeCancelled
+		ack := CancelAck{TurnStatus: c.turnStatusLocked(), Accepted: true}
+		c.mu.Unlock()
+		pending.wait.Cancel()
+		c.backgroundChanged()
+		return ack
+	}
 	cancel := c.cancel
 	accepted := c.running && cancel != nil && (expected == "" || expected == c.activeTurnID)
 	if accepted {
@@ -1507,6 +1600,8 @@ func (c *Controller) CancelTurn(expected string) CancelAck {
 }
 
 func (c *Controller) resetCancelledStateLocked() {
+	c.background.admitting = nil
+	c.background.steers = nil
 	c.cancelRequested = false
 	c.paused = false
 	if c.pauseWait != nil {
@@ -1637,17 +1732,15 @@ func (c *Controller) Steer(text string) {
 // Hosts with admission barriers must perform the idle fallback themselves.
 func (c *Controller) SteerRunning(text string) bool {
 	c.mu.Lock()
-	exec := c.executor
-	running := c.running
-	c.mu.Unlock()
-	if exec == nil {
+	defer c.mu.Unlock()
+	if c.executor == nil {
 		return true
 	}
-	if running {
-		exec.Steer(text)
-		return true
+	if c.running && !c.cancelRequested && !c.retired {
+		c.steerTextLocked(text, "")
 	}
-	return false
+	// Only an idle controller may redirect guidance into a fresh submission.
+	return c.running
 }
 
 // SteerConsumed returns true when the steer queue is empty after the last consume.
@@ -1707,7 +1800,7 @@ func (c *Controller) AnswerQuestion(id string, answers []event.AskAnswer) {
 		if active && len(answers) > 0 && c.executor != nil {
 			text := pending.format(answers)
 			// Admission and the end-of-turn seal share the executor's steer lock.
-			c.executor.TrySteerRich(agent.RichInput{Text: text}, text, nil, id)
+			c.steerTextLocked(text, id)
 		}
 		c.mu.Unlock()
 		return
@@ -1750,6 +1843,9 @@ func (c *Controller) ReplayPendingPrompts() {
 // plan-mode marker to outgoing turns.
 func (c *Controller) SetPlanMode(v bool) {
 	c.mu.Lock()
+	if c.planMode != v {
+		c.background.pending = nil
+	}
 	c.planMode = v
 	c.mu.Unlock()
 	if c.executor != nil {
@@ -1815,6 +1911,9 @@ func (c *Controller) SetGoal(goal string) {
 	goal = strings.TrimSpace(goal)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.goal != goal {
+		c.background.pending = nil
+	}
 	if goal == "" {
 		c.goal = ""
 		c.goalStatus = GoalStatusStopped
@@ -1858,6 +1957,9 @@ func (c *Controller) GoalStatus() string {
 // Compact runs one compaction pass on the executor's session on demand.
 // instructions is optional `/compact <focus>` guidance steering what to keep.
 func (c *Controller) Compact(ctx context.Context, instructions string) (err error) {
+	if c.modelUnavailable != nil {
+		return c.modelUnavailable
+	}
 	if c.executor == nil {
 		return nil
 	}
@@ -1876,6 +1978,7 @@ func (c *Controller) Compact(ctx context.Context, instructions string) (err erro
 		cancel()
 		return ErrTurnRunning
 	}
+	c.background.pending = nil
 	c.running, c.cancelRequested, c.cancel = true, false, cancel
 	c.activeTurnID, _ = agent.ParentTurn(ctx)
 	monitorTurn := c.activeTurnID
@@ -1925,6 +2028,7 @@ func (c *Controller) NewSession() error {
 	}
 	c.mu.Lock()
 	running := c.running
+	c.background.pending = nil
 	c.mu.Unlock()
 	if running {
 		return fmt.Errorf("cannot start a new session while a turn is running")
@@ -1963,6 +2067,7 @@ func (c *Controller) ClearSession() error {
 	}
 	c.mu.Lock()
 	running := c.running
+	c.background.pending = nil
 	oldPath := c.sessionPath
 	c.mu.Unlock()
 	if running {
@@ -2044,6 +2149,7 @@ func (c *Controller) Rewind(turn int, scope RewindScope) error {
 	c.mu.Lock()
 	c.refreshCheckpointEpochLocked()
 	running := c.running
+	c.background.pending = nil
 	boundary, hasBound := c.cpBound[turn]
 	c.mu.Unlock()
 	if running {
@@ -2125,6 +2231,9 @@ func (c *Controller) forkNamed(turn int, name string, switchToFork bool) (string
 	c.mu.Lock()
 	c.refreshCheckpointEpochLocked()
 	running := c.running
+	if switchToFork {
+		c.background.pending = nil
+	}
 	boundary, hasBound := c.cpBound[turn]
 	c.mu.Unlock()
 	if running {
@@ -2190,6 +2299,7 @@ func (c *Controller) Branch(name string) (string, error) {
 	}
 	c.mu.Lock()
 	running := c.running
+	c.background.pending = nil
 	c.mu.Unlock()
 	if running {
 		return "", c.rewindFail(fmt.Errorf("cannot branch while a turn is running"))
@@ -2245,6 +2355,7 @@ func (c *Controller) SwitchBranch(ref string) (agent.BranchInfo, error) {
 	}
 	c.mu.Lock()
 	running := c.running
+	c.background.pending = nil
 	c.mu.Unlock()
 	if running {
 		return agent.BranchInfo{}, c.rewindFail(fmt.Errorf("cannot switch branches while a turn is running"))
@@ -2514,6 +2625,9 @@ func (c *Controller) snapshotActivityIfChanged(startMessages int) {
 func (c *Controller) SetSessionPath(p string) {
 	c.mu.Lock()
 	changed := c.sessionPath != p
+	if changed {
+		c.background.resetSession()
+	}
 	c.sessionPath = p
 	c.mu.Unlock()
 	if changed && c.executor != nil {
@@ -3060,7 +3174,11 @@ func (c *Controller) WorkspaceRoot() string { return c.cpRoot }
 func (c *Controller) Close() {
 	c.mu.Lock()
 	started := c.startedOnce
+	background := c.background.admit != nil
 	c.mu.Unlock()
+	if background {
+		c.Retire()
+	}
 	if started {
 		c.hooks.SessionEnd(context.Background())
 	}
@@ -3094,6 +3212,9 @@ func (c *Controller) SetToolApprovalMode(mode string) {
 	c.mu.Lock()
 	previous := normalizeToolApprovalMode(c.toolApprovalMode)
 	refresh := !c.interactiveGateEnabled || previous != mode
+	if refresh {
+		c.background.pending = nil
+	}
 	relaxing := c.interactiveGateEnabled && (previous == ToolApprovalAsk || mode == ToolApprovalYolo)
 	c.interactiveGateEnabled = true
 	c.toolApprovalMode = mode

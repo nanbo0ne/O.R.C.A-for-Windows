@@ -709,8 +709,8 @@ func TestCodegraphDefaultEnabledForUpgrades(t *testing.T) {
 	if !c.Codegraph.Enabled {
 		t.Fatal("default codegraph enabled = false; existing configs without a [codegraph] section would lose it on upgrade")
 	}
-	if !c.Codegraph.AutoInstall {
-		t.Fatal("default codegraph auto_install = false, want true")
+	if c.Codegraph.AutoInstall {
+		t.Fatal("support for an installed codegraph must not imply download permission")
 	}
 	if c.Codegraph.Tier != "" {
 		t.Fatalf("default codegraph tier = %q, want unset (background by default)", c.Codegraph.Tier)

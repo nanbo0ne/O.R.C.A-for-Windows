@@ -22,7 +22,7 @@ import { asArray } from "./lib/array";
 import { syncWhaleCatalog } from "./lib/whaleCatalogSync";
 import { PathActions, type PathHandlers } from "./lib/pathActions";
 import { BackgroundJobsPanel } from "./components/OverviewDock";
-import { modelDisplayLabel } from "./lib/modelCatalog";
+import { modelDisplayLabel, modelSelectionLabel } from "./lib/modelCatalog";
 import type { ModelInfo } from "./lib/types";
 import { clearLegacyLangPref, normalizeLangPref, readLegacyLangPref, useI18n, useT } from "./lib/i18n";
 import type { BrowserState } from "./lib/bridge";
@@ -44,6 +44,7 @@ import { WorkspacePanel } from "./components/WorkspacePanel";
 import { Tooltip } from "./components/Tooltip";
 import { StartupSplash, shouldShowStartupSplash } from "./components/StartupSplash";
 import { OnboardingOverlay } from "./components/OnboardingOverlay";
+import { StudioJobs } from "./components/StudioJobs";
 import { AppChrome } from "./components/AppChrome";
 import { ProjectTree } from "./components/ProjectTree";
 import { NewSessionChooser } from "./components/NewSessionChooser";
@@ -565,7 +566,10 @@ export default function App() {
   const [startupSplashVisible, setStartupSplashVisible] = useState<boolean>(() => shouldShowStartupSplash());
   // null until the mount probe resolves; true shows the overlay. Probed once —
   // clearing the key mid-session is the Settings panel's job, not the gate's.
-  const [needsOnboarding, setNeedsOnboarding] = useState<boolean | null>(null);
+  const restoreSettings = useRef(false);
+  const [gatewayDialog, setGatewayDialog] = useState(false);
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const studioDialog = Boolean(gatewayDialog || jobsOpen);
   const [settingsTarget, setSettingsTarget] = useState<SettingsTab | null>(null);
 	const [desktopUIStyle, setDesktopUIStyle] = useState<UIStyle>(getUIStyle);
 	const startupStyleSyncedRef = useRef(false);
@@ -652,7 +656,7 @@ export default function App() {
   const queuedPromptDispatchingRef = useRef(new Map<string, QueueDispatch>());
   const tabMetasSignatureRef = useRef("");
   const promptModeSwitchingRef = useRef<Record<string, boolean>>({});
-  const pendingModelSwitchRef = useRef<Record<string, Promise<void>>>({});
+  const pendingModelSwitchRef = useRef<Partial<Record<string, Promise<void>>>>({});
   const pendingEffortSwitchRef = useRef<Partial<Record<string, Promise<void>>>>({});
   const pendingPromptModeSwitchRef = useRef<Partial<Record<string, Promise<void>>>>({});
   const pendingPromptModeOriginRef = useRef<Record<string, PromptMode>>({});
@@ -812,7 +816,7 @@ export default function App() {
         ? settings.processDisplayMode
         : settings.expandThinking ? "detailed" : "compact");
       setActivityIndicatorEnabled(Boolean(settings.activityIndicatorEnabled));
-      setCheckUpdatesEnabled(settings.checkUpdates !== false);
+      setCheckUpdatesEnabled(settings.checkUpdates === true);
     },
     [setLocalePref],
   );
@@ -1043,7 +1047,10 @@ export default function App() {
   const sessionContext = currentModel?.contextSource === "gateway" && currentModel.contextWindowConfirmed && currentModel.contextWindow
     ? { ...state.context, window: currentModel.contextWindow, windowConfirmed: true, windowSource: "gateway" }
     : state.context;
-  const currentModelLabel = currentModel?.displayName || modelDisplayLabel(state.context.modelRef || "", state.meta?.label, currentModel?.metadataSource === "deepseek_official");
+  const needsModel = state.meta?.needsModel === true;
+  const currentModelLabel = needsModel ? (locale === "zh" ? "选择模型" : "Choose model") :
+    modelSelectionLabel(state.context.modelRef || "", currentModel?.displayName || modelDisplayLabel(
+      state.context.modelRef || "", state.meta?.label, currentModel?.metadataSource === "deepseek_official"));
   const displayedModelLabel = activeTabId
     ? pendingModelLabelsByTab[activeTabId] ?? (currentModelLabel || t("status.connecting"))
     : currentModelLabel || t("status.connecting");
@@ -1054,7 +1061,7 @@ export default function App() {
     ? { ...(state.effort ?? { supported: true, levels: [pendingEffortsByTab[activeTabId]], current: pendingEffortsByTab[activeTabId], default: pendingEffortsByTab[activeTabId] }), current: pendingEffortsByTab[activeTabId] }
     : state.effort;
   const modelUnavailable = state.meta?.modelUnavailable === true;
-  const controllerReady = state.meta?.ready === true && !modelUnavailable;
+  const controllerReady = state.meta?.ready === true && !modelUnavailable && !needsModel;
   const setMode = useCallback(
     (next: Mode | ((prev: Mode) => Mode)) => {
       if (!activeTabId) return;
@@ -1411,36 +1418,47 @@ export default function App() {
     if (isCurrentTab() && goalRef.current.trim()) await setControllerGoal(goalRef.current);
   }, [isCurrentTab, setControllerAskWorkflow, setControllerCollaborationMode, setControllerGoal, setControllerStepThinking, setControllerToolApprovalMode]);
 
+  // Immediate picks and deferred picks must share the same transaction. Only
+  // the provider-qualified ref identifies a target; a translated label cannot.
+  const commitModelSwitch = useCallback((tabId: string, beforeSend: boolean) => {
+    const pending = pendingModelSwitchRef.current[tabId];
+    if (pending) return pending;
+    const ref = latestModelSwitchRef.current[tabId];
+    if (!ref) return Promise.resolve();
+    const task = Promise.resolve().then(async () => {
+      try {
+        if (!isCurrentTab() || !await setModel(ref)) {
+          throw new Error(locale === "zh" ? "未切换模型，消息未发送。" : "Model switch failed. Message not sent.");
+        }
+        await applyRuntimePrefs(beforeSend);
+        await refreshMeta();
+      } finally {
+        delete pendingModelSwitchRef.current[tabId];
+        if (latestModelSwitchRef.current[tabId] === ref) {
+          delete latestModelSwitchRef.current[tabId];
+          setPendingModelLabelsByTab(current => {
+            if (!current[tabId]) return current;
+            const next = { ...current };
+            delete next[tabId];
+            return next;
+          });
+        }
+      }
+    });
+    pendingModelSwitchRef.current[tabId] = task;
+    return task;
+  }, [applyRuntimePrefs, isCurrentTab, locale, refreshMeta, setModel]);
+
   const switchModel = useCallback(
     async (name: string, displayLabel?: string) => {
-      if (!activeTabId || !isCurrentTab()) return;
-      const pendingLabel = modelDisplayLabel(name, displayLabel);
+      if (!activeTabId || !isCurrentTab() || pendingModelSwitchRef.current[activeTabId]) return;
+      const label = modelSelectionLabel(name, modelDisplayLabel(name, displayLabel));
       latestModelSwitchRef.current[activeTabId] = name;
-      setPendingModelLabelsByTab((current) => (current[activeTabId] === pendingLabel ? current : { ...current, [activeTabId]: pendingLabel }));
-      if (runningRef.current) return;
-      const task = (async () => {
-        try {
-          if (await setModel(name)) {
-            await applyRuntimePrefs();
-          }
-          await refreshMeta();
-        } finally {
-          if (latestModelSwitchRef.current[activeTabId] === name) {
-            delete latestModelSwitchRef.current[activeTabId];
-            delete pendingModelSwitchRef.current[activeTabId];
-            setPendingModelLabelsByTab((current) => {
-              if (current[activeTabId] !== pendingLabel) return current;
-              const next = { ...current };
-              delete next[activeTabId];
-              return next;
-            });
-          }
-        }
-      })();
-      pendingModelSwitchRef.current[activeTabId] = task;
-      await task;
+      const prefix = runningRef.current ? (locale === "zh" ? "下轮：" : "Next: ") : "";
+      setPendingModelLabelsByTab(current => ({ ...current, [activeTabId]: prefix + label }));
+      if (!runningRef.current) await commitModelSwitch(activeTabId, false);
     },
-    [activeTabId, applyRuntimePrefs, isCurrentTab, refreshMeta, setModel],
+    [activeTabId, commitModelSwitch, isCurrentTab, locale],
   );
 
   const switchEffort = useCallback(
@@ -1475,30 +1493,7 @@ export default function App() {
 
   const applyPendingRuntimePrefs = useCallback(async (tabId: string) => {
     if (tabId !== activeTabId || !isCurrentTab()) return;
-    const pendingModel = latestModelSwitchRef.current[tabId];
-    if (pendingModel && !pendingModelSwitchRef.current[tabId]) {
-      latestModelSwitchRef.current[tabId] = pendingModel;
-      const task = (async () => {
-        try {
-          await app.SetModelForTab(tabId, pendingModel);
-          await applyRuntimePrefs(true);
-          await refreshMeta();
-        } finally {
-          if (latestModelSwitchRef.current[tabId] === pendingModel) {
-            delete latestModelSwitchRef.current[tabId];
-            delete pendingModelSwitchRef.current[tabId];
-            setPendingModelLabelsByTab((current) => {
-              if (current[tabId] !== pendingModel) return current;
-              const next = { ...current };
-              delete next[tabId];
-              return next;
-            });
-          }
-        }
-      })();
-      pendingModelSwitchRef.current[tabId] = task;
-    }
-    await pendingModelSwitchRef.current[tabId];
+    await commitModelSwitch(tabId, true);
     if (!isCurrentTab()) return;
     const pendingEffort = latestEffortSwitchRef.current[tabId] ?? pendingEffortsByTab[tabId];
     if (pendingEffort && !pendingEffortSwitchRef.current[tabId]) {
@@ -1561,7 +1556,7 @@ export default function App() {
       pendingPromptModeSwitchRef.current[tabId] = task;
     }
     await pendingPromptModeSwitchRef.current[tabId];
-  }, [activeTabId, applyRuntimePrefs, isCurrentTab, pendingEffortsByTab, pendingPromptModesByTab, refreshMeta, showToast]);
+  }, [activeTabId, commitModelSwitch, isCurrentTab, pendingEffortsByTab, pendingPromptModesByTab, refreshMeta, showToast]);
 
   useEffect(() => {
     if (!activeTabId || state.running) return;
@@ -1828,7 +1823,7 @@ export default function App() {
       }
       const model = /^\/model\s+(\S+)$/.exec(trimmed);
       if (model) {
-        void switchModel(model[1]);
+        void switchModel(model[1]).catch(() => {});
         return;
       }
       if (trimmed === "/memory") {
@@ -1969,22 +1964,6 @@ export default function App() {
     };
   }, [refreshTabMetas]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const needs = await app.NeedsOnboarding();
-        if (!cancelled) setNeedsOnboarding(needs);
-      } catch {
-        // Bridge unavailable (browser dev seam) — skip the gate; a real key
-        // failure still surfaces via the topbar startupError banner.
-        if (!cancelled) setNeedsOnboarding(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     const el = footerRef.current;
@@ -2267,8 +2246,20 @@ export default function App() {
       setSettingsTarget((tab as SettingsTab) || "general");
     };
     window.addEventListener("orca:open-settings", onOpenSettings);
-    return () => window.removeEventListener("orca:open-settings", onOpenSettings);
-  }, []);
+    const connect = () => {
+      restoreSettings.current = Boolean(settingsTarget);
+      setSettingsTarget(null);
+      setGatewayDialog(true);
+    };
+    const providers = () => setSettingsTarget("models");
+    window.addEventListener("orca:connect-gateway", connect);
+    window.addEventListener("orca:manage-models", providers);
+    return () => {
+      window.removeEventListener("orca:open-settings", onOpenSettings);
+      window.removeEventListener("orca:connect-gateway", connect);
+      window.removeEventListener("orca:manage-models", providers);
+    };
+  }, [settingsTarget]);
 
   // Signing in from the capsule adds a provider; every surface that lists models
   // has to see it without a restart.
@@ -3074,7 +3065,7 @@ export default function App() {
                 live={state.live}
                 running={state.running}
                 footerHeight={footerHeight}
-                onPrompt={modelUnavailable ? undefined : send}
+                onPrompt={modelUnavailable ? undefined : needsModel ? () => setSettingsTarget("models") : send}
                 onEditUserMessage={modelUnavailable ? undefined : replaceComposerText}
                 onRewind={modelUnavailable ? undefined : handleMessageAction}
                 checkpoints={state.checkpoints}
@@ -3179,6 +3170,7 @@ export default function App() {
             </div>
             <Composer
               key={activeTabId || "global-composer"}
+              completionContext={state}
 			  uiStyle={desktopUIStyle}
               running={state.running}
               collaborationMode={collaborationMode}
@@ -3201,6 +3193,7 @@ export default function App() {
               tabId={activeTabId}
               effort={displayedEffort}
               onSend={handleSend}
+              onNeedModel={needsModel ? () => setSettingsTarget("models") : undefined}
               onGuide={handleGuide}
               onCancel={cancel}
               onCycleMode={cycleMode}
@@ -3214,14 +3207,14 @@ export default function App() {
               onToggleYoloApprovalMode={toggleYoloApprovalMode}
               onSetGoal={startGoal}
               onClearGoal={() => applyGoal("")}
-              onSwitchModel={switchModel}
-              onSetEffort={(level) => void switchEffort(level)}
-              onRefreshEffort={() => {
+              onSwitchModel={(name, label) => void switchModel(name, label).catch(error => showToast(String(error.message || error)))}
+              onSetEffort={switchEffort}
+              onRefreshEffort={async () => {
                 if (!activeTabId) return;
                 if (currentModel?.provider === "鲸栈" || state.context.modelRef?.startsWith("鲸栈/")) {
-                  void syncWhaleCatalog().catch(() => undefined);
+                  await syncWhaleCatalog().catch(() => undefined);
                 } else {
-                  void app.RefreshEffortCatalog?.(activeTabId).then(() => refreshMeta()).catch(() => undefined);
+                  await app.RefreshEffortCatalog?.(activeTabId).then(() => refreshMeta()).catch(() => undefined);
                 }
               }}
               insertRequest={composerInsertRequest}
@@ -3286,7 +3279,7 @@ export default function App() {
           browserAvailable={browserAvailable}
           maximized={workspacePanelMaximized}
           narrow={needsFullDock}
-          obstructed={betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}
+          obstructed={studioDialog || betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}
           onBrowserState={handleBrowserSnapshot}
           onSelect={openRightDockMode}
           onCollapse={closeWorkspacePanel}
@@ -3308,7 +3301,12 @@ export default function App() {
               onOpenWorkspaceChangeFile={openRightDockChangeFile}
             />
           )}
-          {rightDockMode === "background" && <BackgroundJobsPanel jobs={state.jobs}/>}
+          {rightDockMode === "background" && <>
+            <button type="button" className="btn btn--ghost" onClick={() => window.dispatchEvent(new CustomEvent("orca:open-jobs"))}>
+              {t("process.timeline.openJobs")}
+            </button>
+            <BackgroundJobsPanel jobs={state.jobs}/>
+          </>}
           {(rightDockMode === "files" || rightDockMode === "changed") && (
             <WorkspacePanel
               open={workspacePanelRenderable}
@@ -3358,7 +3356,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {betaConnectionsAvailable && betaConnectionsOpen && <BetaConnectionsPanel capabilities={betaCapabilities} onClose={() => setBetaConnectionsOpen(false)} onAccountChanged={() => { closeTransientOverlays(); setAccountCatalogRevision(value => value + 1); void refreshMeta(); }} nativeObstructed={workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || workMonitorOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction || needsOnboarding)} />}
+      {betaConnectionsAvailable && betaConnectionsOpen && <BetaConnectionsPanel capabilities={betaCapabilities} onClose={() => setBetaConnectionsOpen(false)} onAccountChanged={() => { closeTransientOverlays(); setAccountCatalogRevision(value => value + 1); void refreshMeta(); }} nativeObstructed={workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || workMonitorOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction || studioDialog)} />}
 
       {settingsTarget !== null && (
         <Suspense fallback={null}>
@@ -3413,7 +3411,23 @@ export default function App() {
         <StartupSplash hold={startupSplashHold} onDone={() => setStartupSplashVisible(false)} />
       )}
 
-      {needsOnboarding && !startupSplashVisible && <OnboardingOverlay onComplete={() => setNeedsOnboarding(false)} />}
+      <StudioJobs tabs={tabMetas.map(tab => ({id: tab.id, title: topicTitle(tab)}))}
+        activeTabId={activeTabId || ""} onOpenChange={setJobsOpen} onActivateTab={id => void switchTab(id)} />
+      {gatewayDialog && !startupSplashVisible && <OnboardingOverlay
+        first={needsModel} tabId={activeTabId || ""}
+        onComplete={result => {
+          setGatewayDialog(false);
+          if (restoreSettings.current) setSettingsTarget("models");
+          restoreSettings.current = false;
+          if (!result) return;
+          void refreshMeta();
+          void refreshTabMetas();
+          setAccountCatalogRevision(value => value + 1);
+          showToast(result.applied
+            ? (locale === "zh" ? "中转站已连接" : "API connected")
+            : (locale === "zh" ? "已添加 API 来源，当前会话未切换" : "API added. Current chat unchanged."));
+        }}
+      />}
       <ContextMenu
         open={Boolean(textEditMenuPoint)}
         point={textEditMenuPoint}

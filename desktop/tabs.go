@@ -55,9 +55,10 @@ type WorkspaceTab struct {
 	ActivityStatus string // transient project-tree status for the in-flight turn
 
 	// Per-turn autosave per tab.
-	saveMu    sync.Mutex
-	saving    bool
-	saveAgain bool
+	saveMu     sync.Mutex
+	saving     bool
+	saveAgain  bool
+	saveTurnID string // latest TurnDone queued, even if coalesced with an in-flight save
 
 	// readTelemetry tracks files read during this tab's session.
 	readTelemetry          []readFileRecord
@@ -71,6 +72,7 @@ type WorkspaceTab struct {
 	currentTelemetryTurn   int
 	currentTelemetryTurnID string
 	telemMu                sync.Mutex
+	telemetryWriteMu       sync.Mutex
 	telemetrySessionID     string
 	retiredTelemetryTurns  map[string]bool
 
@@ -114,6 +116,7 @@ type pendingRuntimeSubmit struct {
 }
 
 type recentConversationPrefs struct {
+	UseDefault       bool    `json:"useDefault,omitempty"`
 	Model            string  `json:"model,omitempty"`
 	Effort           *string `json:"effort,omitempty"`
 	ToolApprovalMode string  `json:"toolApprovalMode,omitempty"`
@@ -708,7 +711,7 @@ func (t *WorkspaceTab) restoreSessionTelemetryLocked(ctrl *control.Controller, s
 	t.riskReviews = snapshot.RiskReviews
 	t.telemMu.Unlock()
 	if interrupted {
-		_ = saveTelemetry(ctrl.SessionPath()+".telemetry.json", t.telemetrySnapshot())
+		t.persistTelemetry(ctrl.SessionPath())
 	}
 }
 
@@ -886,7 +889,7 @@ func (s *tabEventSink) RecordRiskReviewAudit(audit event.RiskReviewAudit) {
 	tab.riskReviews = append(tab.riskReviews, audit)
 	tab.telemMu.Unlock()
 	if sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -989,7 +992,7 @@ func (s *tabEventSink) Emit(e event.Event) {
 	}
 	// Persist after each turn so a force-kill loses at most the in-flight prompt.
 	if e.Kind == event.TurnDone && s.app != nil {
-		s.app.scheduleTabSnapshot(s.tabID)
+		s.app.queueTabSnapshot(s.tabID, e.TurnID)
 	}
 }
 
@@ -1073,7 +1076,7 @@ func (s *tabEventSink) recordReadTelemetry(e event.Event) {
 		return
 	}
 	if sp := ctrl.SessionPath(); sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -1084,7 +1087,7 @@ func (s *tabEventSink) recordTurnStarted() {
 	}
 	tab.recordTurnStarted(s.currentCheckpointTurn(), time.Now().UnixMilli())
 	if sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -1116,7 +1119,7 @@ func (s *tabEventSink) recordTurnDone() {
 	}
 	tab.recordTurnDone(time.Now().UnixMilli())
 	if sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -1127,7 +1130,7 @@ func (s *tabEventSink) recordUsageTelemetry(e event.Event) {
 	}
 	tab.recordUsage(e)
 	if sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -1138,7 +1141,7 @@ func (s *tabEventSink) recordChildTelemetry(e event.Event) {
 	}
 	tab.recordChildState(e)
 	if sp != "" {
-		_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+		tab.persistTelemetry(sp)
 	}
 }
 
@@ -1419,6 +1422,13 @@ func (a *App) openTopicTab(scope, workspaceRoot, topicID string, activate bool) 
 			disabledMCP:      map[string]ServerView{},
 		}
 		a.applyRecentPrefsToNewTabLocked(tab)
+		key := closedTopicModelKey(scope, workspaceRoot, topicID)
+		if ref := a.closedTopicModels[key]; ref != "" {
+			// Resolve even a missing source as-is; only an explicit selection
+			// may transfer this history to another provider.
+			tab.model, tab.effort = ref, nil
+			delete(a.closedTopicModels, key)
+		}
 		tab.sink = &tabEventSink{tabID: tab.ID, app: a}
 		a.tabs[tab.ID] = tab
 		a.tabOrder = append(a.tabOrder, tab.ID)
@@ -1632,6 +1642,7 @@ func (a *App) installBlankTabLocked(scope, root string, replace *WorkspaceTab) (
 				break
 			}
 		}
+		a.rememberClosedTopicModelLocked(replace)
 		delete(a.tabs, replace.ID)
 	}
 	a.tabs[next.ID] = next
@@ -1647,6 +1658,7 @@ func (a *App) installBlankTabLocked(scope, root string, replace *WorkspaceTab) (
 	if err := a.saveTabsLocked(); err != nil {
 		delete(a.tabs, next.ID)
 		if replace != nil {
+			delete(a.closedTopicModels, closedTopicModelKey(replace.Scope, replace.WorkspaceRoot, replace.TopicID))
 			a.tabs[replace.ID] = replace
 		}
 		a.tabOrder, a.activeTabID, a.recentPrefs = previousOrder, previousActive, previousPrefs
@@ -1964,6 +1976,7 @@ func (a *App) CloseTab(tabID string) error {
 			break
 		}
 	}
+	a.rememberClosedTopicModelLocked(tab)
 	delete(a.tabs, tabID)
 	a.removeTabOrderLocked(tabID)
 	wasActive := a.activeTabID == tabID
@@ -2400,6 +2413,17 @@ func (a *App) tabBuildFailed(tab *WorkspaceTab, generation uint64, err error) er
 		a.mu.Unlock()
 		return nil
 	}
+	if errors.Is(err, errDesktopModelNotConnected) && tab.Ctrl == nil && tab.draft && tab.SessionPath == "" && tab.Scope != scopeAutomation {
+		tab.Ready = true
+		tab.StartupErr, tab.Label, tab.model = "", "", ""
+		tab.modelUnavailable = false
+		tab.pendingSubmitEpoch++
+		tab.pendingRuntimeSubmits = nil
+		tab.pendingSubmitCount = 0
+		a.mu.Unlock()
+		a.emitReady(a.ctx)
+		return nil
+	}
 	tab.StartupErr = err.Error()
 	tab.modelUnavailable = errors.Is(err, boot.ErrUnknownModel)
 	if tab.modelUnavailable && tab.Ctrl == nil {
@@ -2689,6 +2713,10 @@ func (a *App) activeMCPOrder() []string {
 // --- autosave per tab -------------------------------------------------------
 
 func (a *App) scheduleTabSnapshot(tabID string) {
+	a.queueTabSnapshot(tabID, "")
+}
+
+func (a *App) queueTabSnapshot(tabID, turnID string) {
 	a.mu.RLock()
 	tab, ok := a.tabs[tabID]
 	a.mu.RUnlock()
@@ -2696,6 +2724,9 @@ func (a *App) scheduleTabSnapshot(tabID string) {
 		return
 	}
 	tab.saveMu.Lock()
+	if turnID != "" {
+		tab.saveTurnID = turnID
+	}
 	if tab.saving {
 		tab.saveAgain = true
 		tab.saveMu.Unlock()
@@ -3099,6 +3130,7 @@ type desktopTabsFile struct {
 	Tabs                      []desktopTabEntry       `json:"tabs"`
 	ActiveTab                 string                  `json:"activeTab"`
 	RecentConversationPrefs   recentConversationPrefs `json:"recentConversationPrefs,omitempty"`
+	ClosedTopicModels         map[string]string       `json:"closedTopicModels,omitempty"`
 	modelMigrationProjects    map[string]string
 	modelMigrationSnapshot    *desktopModelSnapshot
 }
@@ -3113,6 +3145,12 @@ func desktopConfigDir() string {
 }
 
 func (a *App) saveTabsLocked() error {
+	return a.writeTabsLocked(false)
+}
+
+// A caller that rolls back its entire change can return the write error
+// directly. The next attempt still checks the same on-disk snapshot.
+func (a *App) writeTabsLocked(canRollback bool) error {
 	desktopModelStateMu.Lock()
 	defer desktopModelStateMu.Unlock()
 	if a.modelMigrationErr != "" {
@@ -3151,8 +3189,12 @@ func (a *App) saveTabsLocked() error {
 	if qaEnabled() {
 		return a.saveQATabsLocked(f)
 	}
+	f.ClosedTopicModels = a.closedTopicModels
 	if a.modelMigrationSnapshot != nil {
 		if err := a.saveMigratedDesktopTabs(filepath.Join(dir, tabsFileName), f); err != nil {
+			if canRollback {
+				return err
+			}
 			a.modelMigrationErr = desktopModelStateError(err)
 			if a.ctx != nil {
 				runtime.EventsEmit(a.ctx, "agent:ready")
@@ -3235,19 +3277,7 @@ func saveProjectsFile(f desktopProjectFile) error {
 	if qaEnabled() {
 		return saveQAProjects(f)
 	}
-	dir := desktopConfigDir()
-	os.MkdirAll(dir, 0o755)
-	f = normalizeProjectsFile(f)
-	b, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(dir, desktopProjectsFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return saveDesktopIndex(filepath.Join(desktopConfigDir(), desktopProjectsFile), normalizeProjectsFile(f))
 }
 
 // ensureAutomationMainTopic creates the one writable automation topic. Older
@@ -3805,69 +3835,15 @@ func loadTopicCreatedAts(workspaceRoot string) map[string]int64 {
 }
 
 func saveTopicTitles(workspaceRoot string, m map[string]string) error {
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := topicTitlesPath(workspaceRoot)
-	if err := config.ValidateProfileDataPath(path); err != nil {
-		return err
-	}
-	if err := config.ValidateProfileDataPath(path + ".tmp"); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return saveDesktopIndex(topicTitlesPath(workspaceRoot), m)
 }
 
 func saveTopicTitleSources(workspaceRoot string, m map[string]string) error {
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := topicTitleSourcesPath(workspaceRoot)
-	if err := config.ValidateProfileDataPath(path); err != nil {
-		return err
-	}
-	if err := config.ValidateProfileDataPath(path + ".tmp"); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return saveDesktopIndex(topicTitleSourcesPath(workspaceRoot), m)
 }
 
 func saveTopicCreatedAts(workspaceRoot string, m map[string]int64) error {
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return err
-	}
-	path := topicCreatedAtsPath(workspaceRoot)
-	if err := config.ValidateProfileDataPath(path); err != nil {
-		return err
-	}
-	if err := config.ValidateProfileDataPath(path + ".tmp"); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return saveDesktopIndex(topicCreatedAtsPath(workspaceRoot), m)
 }
 
 func loadTopicTitle(workspaceRoot, topicID string) string {
@@ -4042,6 +4018,17 @@ func (a *App) tabTelemetryPath(tabID string) string {
 	return sp + ".telemetry.json"
 }
 
+func (t *WorkspaceTab) persistTelemetry(sessionPath string) {
+	if sessionPath == "" {
+		return
+	}
+	// Capture only after gaining the writer lock so a slower event cannot
+	// publish an older snapshot over the final turn. Don't hold telemMu for I/O.
+	t.telemetryWriteMu.Lock()
+	defer t.telemetryWriteMu.Unlock()
+	_ = saveTelemetry(sessionPath+".telemetry.json", t.telemetrySnapshot())
+}
+
 func saveTelemetry(path string, snapshot tabTelemetrySnapshot) error {
 	if snapshot.Version == 0 {
 		snapshot.Version = 7
@@ -4053,11 +4040,11 @@ func saveTelemetry(path string, snapshot tabTelemetrySnapshot) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	validate := func() error { return config.ValidateProfileDataPath(path) }
+	if err := validate(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return publishDesktopStateFile(path, ".orca-telemetry-*.tmp", b, validate)
 }
 
 func loadTelemetry(path string) tabTelemetrySnapshot {

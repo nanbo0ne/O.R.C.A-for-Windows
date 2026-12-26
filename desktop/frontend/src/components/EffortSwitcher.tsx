@@ -29,7 +29,7 @@ export function EffortSwitcher({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | null>(null);
-  const levels = asArray(effort?.levels);
+  const levels = [...new Set(asArray(effort?.levels))];
   const current = effort?.current || "auto";
   const levelLabel = (level: string) => level === "auto" ? t("status.effortAutomatic") : level === "none" ? t("status.effortOff") : level;
   const effectiveDefault = current === "auto" && effort?.source === "catalog" && effort.default && effort.default !== "auto"

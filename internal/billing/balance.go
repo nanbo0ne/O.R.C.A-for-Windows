@@ -1,9 +1,8 @@
 // Package billing queries a provider's wallet balance for the status line. The
 // only documented shape today is DeepSeek's GET /user/balance, so Fetch speaks
-// that schema. Balance is strictly optional: a provider with no balance_url is
-// never queried — callers pass "" and get (nil, nil) back, and surfaces simply
-// omit the readout. Kept tiny and dependency-free (net/http + encoding/json) so
-// every frontend can share one fetch.
+// that schema. A provider missing its balance URL or key is never queried:
+// callers get (nil, nil) back and omit the readout. Kept tiny and dependency-free
+// (net/http + encoding/json) so every frontend can share one fetch.
 package billing
 
 import (
@@ -46,7 +45,7 @@ type deepseekResp struct {
 var httpClient = &http.Client{Timeout: 12 * time.Second}
 
 // Fetch queries url (a DeepSeek-style balance endpoint) with a Bearer apiKey and
-// returns the normalized balance. An empty url yields (nil, nil) — "not
+// returns the normalized balance. An empty url or key yields (nil, nil) — "not
 // configured", not an error — so callers can treat both the same and just omit
 // the readout.
 func Fetch(ctx context.Context, url, apiKey string) (*Balance, error) {
@@ -56,7 +55,8 @@ func Fetch(ctx context.Context, url, apiKey string) (*Balance, error) {
 // FetchWithClient queries the balance endpoint using the caller-provided client.
 // A nil client falls back to the package default.
 func FetchWithClient(ctx context.Context, client *http.Client, url, apiKey string) (*Balance, error) {
-	if strings.TrimSpace(url) == "" {
+	apiKey = strings.TrimSpace(apiKey)
+	if strings.TrimSpace(url) == "" || apiKey == "" {
 		return nil, nil
 	}
 	if client == nil {
@@ -67,9 +67,7 @@ func FetchWithClient(ctx context.Context, client *http.Client, url, apiKey strin
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

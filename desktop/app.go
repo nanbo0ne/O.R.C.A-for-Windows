@@ -79,6 +79,7 @@ type App struct {
 	tabOrder               []string
 	activeTabID            string
 	recentPrefs            recentConversationPrefs
+	closedTopicModels      map[string]string
 	deepSeekModelVersion   int
 	modelMigrationErr      string
 	modelMigrationProjects map[string]string
@@ -129,16 +130,20 @@ type App struct {
 	workAdmission                sync.RWMutex
 	admittedWork                 atomic.Int64
 	configWriteMu                sync.Mutex
-	visionProbeMu                sync.Mutex
-	visionProbeRunMu             sync.Mutex
-	visionProbing                map[string]bool
-	localAIMu                    sync.Mutex
-	localAI                      *localai.Manager
-	localServer                  *localai.RuntimeServer
-	computerUse                  *computeruse.Service
-	browser                      *browserService
-	account                      *accountDesktop
-	whaleSignIn                  whaleSignInState
+
+	backgroundCommandTimeoutSeconds atomic.Int64
+
+	gatewaySetup     studioSetup
+	visionProbeMu    sync.Mutex
+	visionProbeRunMu sync.Mutex
+	visionProbing    map[string]bool
+	localAIMu        sync.Mutex
+	localAI          *localai.Manager
+	localServer      *localai.RuntimeServer
+	computerUse      *computeruse.Service
+	browser          *browserService
+	account          *accountDesktop
+	whaleSignIn      whaleSignInState
 }
 
 type balanceCacheEntry struct {
@@ -360,7 +365,7 @@ func (a *App) startup(ctx context.Context) {
 	hosttools.SetAutomationWorkAdmission(a.beginAppWork)
 	installSystemQuitHook()
 	a.startTray()
-	if !qaEnabled() {
+	if !qaEnabled() && !studioPreviewEnabled() {
 		a.startInstallerShutdownListener()
 	}
 
@@ -434,6 +439,8 @@ func (a *App) RestartApp() error {
 	cmd.Dir = filepath.Dir(exe)
 	if qaEnabled() {
 		cmd.Env = qaRestartEnv
+	} else if studioPreviewEnabled() {
+		cmd.Env = studioPreviewRestartEnv
 	}
 	if err := cmd.Start(); err != nil {
 		return err
@@ -596,6 +603,7 @@ func (a *App) restoreOrBuildTabs() {
 	}
 	a.mu.Lock()
 	a.recentPrefs = f.RecentConversationPrefs
+	a.closedTopicModels = f.ClosedTopicModels
 	a.deepSeekModelVersion = f.DeepSeekModelVersion
 	if !a.recentPrefs.ModeInitialized {
 		a.recentPrefs.PromptMode = promptModeAssistant
@@ -774,6 +782,11 @@ func (a *App) applyRecentPrefsToNewTabLocked(tab *WorkspaceTab) {
 		tab.model = model
 	}
 	tab.effort = cloneStringPtr(prefs.Effort)
+	if prefs.UseDefault && tab.Scope != scopeAutomation {
+		// Resolve the actual workspace default at build time. A conversation
+		// pinned to another model must not change the next new conversation.
+		tab.model, tab.effort = "", nil
+	}
 	if approval := persistedToolApprovalMode(prefs.ToolApprovalMode); approval != "" {
 		tab.toolApprovalMode = approval
 	}
@@ -785,11 +798,37 @@ func (a *App) applyRecentPrefsToNewTabLocked(tab *WorkspaceTab) {
 	tab.stepThinking = false
 }
 
+// A model is a property of the conversation, not the last active window.
+// Only keep a qualified selector while the topic has no open tab.
+func closedTopicModelKey(scope, root, topicID string) string {
+	if scope == "project" {
+		root = normalizeProjectRoot(root)
+		if goruntime.GOOS == "windows" {
+			root = strings.ToLower(root)
+		}
+	}
+	return topicSummaryKey(scope, root, topicID)
+}
+
+func (a *App) rememberClosedTopicModelLocked(tab *WorkspaceTab) {
+	if tab == nil || tab.draft || tab.TopicID == "" || tab.Scope == scopeAutomation || qaEnabled() {
+		return
+	}
+	if source, model, ok := strings.Cut(tab.model, "/"); !ok || source == "" || model == "" {
+		return
+	}
+	if a.closedTopicModels == nil {
+		a.closedTopicModels = make(map[string]string)
+	}
+	a.closedTopicModels[closedTopicModelKey(tab.Scope, tab.WorkspaceRoot, tab.TopicID)] = tab.model
+}
+
 func (a *App) rememberConversationPrefsLocked(tab *WorkspaceTab) {
 	if tab == nil || tab.Scope == scopeAutomation {
 		return
 	}
 	a.recentPrefs = recentConversationPrefs{
+		UseDefault:       a.recentPrefs.UseDefault,
 		Model:            strings.TrimSpace(tab.model),
 		Effort:           cloneStringPtr(tab.effort),
 		ToolApprovalMode: persistedToolApprovalMode(currentTabToolApprovalMode(tab)),
@@ -1018,6 +1057,9 @@ func (a *App) SubmitToTab(tabID, input string) error {
 	if ctrl == nil {
 		return workspaceNotReadyErr(a.tabByID(tabID))
 	}
+	if err := a.checkModelAdmission(tab, input); err != nil {
+		return err
+	}
 	a.submitAdmittedController(tabID, ctrl, input, input)
 	return nil
 }
@@ -1097,6 +1139,9 @@ func (a *App) SubmitDisplayToTab(tabID, display, input string) error {
 	ctrl := a.ctrlByTabID(tabID)
 	if ctrl == nil {
 		return workspaceNotReadyErr(a.tabByID(tabID))
+	}
+	if err := a.checkModelAdmission(tab, input); err != nil {
+		return err
 	}
 	if strings.TrimSpace(input) != "/new" {
 		a.mu.Lock()
@@ -1504,6 +1549,9 @@ func workspaceNotReadyErr(tab *WorkspaceTab) error {
 	if tab != nil && strings.TrimSpace(tab.StartupErr) != "" {
 		return fmt.Errorf("workspace failed to start: %s", tab.StartupErr)
 	}
+	if tab != nil && tab.Ready && tab.Ctrl == nil && tab.draft {
+		return errDesktopModelNotConnected
+	}
 	return fmt.Errorf("workspace is still starting")
 }
 
@@ -1749,7 +1797,7 @@ func (a *App) Rewind(turn int, scope string) error {
 		tab.telemetrySessionID = ctrl.SessionIdentity()
 		tab.telemMu.Unlock()
 		if sp := ctrl.SessionPath(); sp != "" {
-			_ = saveTelemetry(sp+".telemetry.json", tab.telemetrySnapshot())
+			tab.persistTelemetry(sp)
 		}
 	}
 	return nil
@@ -2206,7 +2254,7 @@ func (tab *WorkspaceTab) replacementStateLocked(reservedFor uint64) (tabReplacem
 		if ctrl.Retired() {
 			return state, control.ErrControllerRetired
 		}
-		if status.Running || len(ctrl.Jobs()) != 0 {
+		if status.Running || ctrl.HasActiveExecutions() {
 			return state, fmt.Errorf("finish or cancel the current turn and background jobs before changing conversation settings or history")
 		}
 		state.turn, state.session, state.path = status.TurnID, ctrl.SessionIdentity(), ctrl.SessionPath()
@@ -3242,6 +3290,7 @@ type Meta struct {
 	Ready                        bool   `json:"ready"`
 	StartupErr                   string `json:"startupErr,omitempty"`
 	ModelUnavailable             bool   `json:"modelUnavailable,omitempty"`
+	NeedsModel                   bool   `json:"needsModel,omitempty"`
 	EventChannel                 string `json:"eventChannel"`
 	Cwd                          string `json:"cwd"`
 	AutoApproveTools             bool   `json:"autoApproveTools"`
@@ -3294,6 +3343,7 @@ func (a *App) MetaForTab(tabID string) Meta {
 		Ready:                        tab.Ready,
 		StartupErr:                   startupErr,
 		ModelUnavailable:             tab.modelUnavailable && tab.StartupErr != "" && migrationErr == "",
+		NeedsModel:                   !qaEnabled() && tab.Ready && (tab.Ctrl != nil && tab.Ctrl.ModelUnavailable() || tab.Ctrl == nil && tab.draft) && startupErr == "" && !tab.ReadOnly,
 		EventChannel:                 eventChannel,
 		Cwd:                          cwd,
 		AutoApproveTools:             autoApproveTools,
@@ -3514,7 +3564,7 @@ func (a *App) persistRuntimeSwitches(tab *WorkspaceTab) {
 	if path == "" {
 		return
 	}
-	_ = saveTelemetry(path+".telemetry.json", tab.telemetrySnapshot())
+	tab.persistTelemetry(path)
 }
 
 func messagesHaveVisibleConversationContent(messages []provider.Message) bool {
@@ -5064,6 +5114,28 @@ func unusedAccountTab(ctrl *control.Controller) bool {
 }
 
 func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
+	return a.applyTabModel(tabID, name, onlyEmpty, nil)
+}
+
+// Caller holds a.mu. Stage only the fields used by saveTabsLocked; leave the
+// installed controller and its runtime state untouched until the write commits.
+func (a *App) saveTabModelLocked(tab *WorkspaceTab, model string, effort *string, path string, remember bool) error {
+	oldModel, oldEffort, oldPath, oldPrefs := tab.model, tab.effort, tab.SessionPath, a.recentPrefs
+	tab.model, tab.effort = model, cloneStringPtr(effort)
+	if path != "" {
+		tab.SessionPath = path
+	}
+	if remember {
+		a.rememberConversationPrefsLocked(tab)
+	}
+	if err := a.writeTabsLocked(true); err != nil {
+		tab.model, tab.effort, tab.SessionPath, a.recentPrefs = oldModel, oldEffort, oldPath, oldPrefs
+		return fmt.Errorf("save conversation model: %w", err)
+	}
+	return nil
+}
+
+func (a *App) applyTabModel(tabID, name string, onlyEmpty bool, target *studioModelTarget) error {
 	releaseWork, admissionErr := a.beginAppWork()
 	if admissionErr != nil {
 		return admissionErr
@@ -5077,10 +5149,11 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		return nil
 	}
 	a.mu.RLock()
-	alreadyCurrent := name == tab.model && !tab.qaAwaitingModel && tab.StartupErr == ""
+	alreadyCurrent := name == tab.model && (tab.Ctrl != nil && !tab.Ctrl.ModelUnavailable() || !tab.Ready && target == nil) && !tab.qaAwaitingModel && tab.StartupErr == ""
 	reconfiguring := tab.runtimeReconfiguring
+	stale := target != nil && (target.tab != tab || tab.runtimeGeneration != target.generation || a.activeTabID != tab.ID || tab.Scope == scopeAutomation)
 	a.mu.RUnlock()
-	if alreadyCurrent && !reconfiguring {
+	if stale || alreadyCurrent && !reconfiguring {
 		return nil
 	}
 	if tab.Scope == scopeAutomation {
@@ -5108,7 +5181,11 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	if !a.tabRuntimeGenerationCurrent(tab, generation) {
 		return nil
 	}
-	if (onlyEmpty && !unusedAccountTab(tab.Ctrl)) || (name == tab.model && !tab.qaAwaitingModel && tab.StartupErr == "") {
+	a.mu.RLock()
+	freshDraft := target != nil && state.ctrl == nil && tab.draft && tab.SessionPath == ""
+	stale = target != nil && (generation != target.generation+1 || a.activeTabID != tab.ID)
+	a.mu.RUnlock()
+	if stale || onlyEmpty && !freshDraft && !unusedAccountTab(state.ctrl) || (name == tab.model && tab.Ctrl != nil && !tab.Ctrl.ModelUnavailable() && !tab.qaAwaitingModel && tab.StartupErr == "") {
 		success = true
 		return nil
 	}
@@ -5144,7 +5221,9 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 	oldCtrl := tab.Ctrl
 	if oldCtrl != nil {
 		prevPath = oldCtrl.SessionPath()
-		_ = oldCtrl.Snapshot()
+		if err := oldCtrl.Snapshot(); err != nil {
+			return fmt.Errorf("save conversation before changing model: %w", err)
+		}
 		carried = oldCtrl.History()
 	}
 
@@ -5174,15 +5253,22 @@ func (a *App) setModelForTab(tabID, name string, onlyEmpty bool) error {
 		newCtrl.Close()
 		return err
 	}
+	if target != nil && a.activeTabID != tab.ID {
+		a.mu.Unlock()
+		newCtrl.Close()
+		return nil
+	}
+	if err := a.saveTabModelLocked(tab, name, effortOverride, path, target == nil); err != nil {
+		a.mu.Unlock()
+		newCtrl.Close()
+		return err
+	}
 	built.installLocked(tab)
-	tab.model = name
-	tab.effort = cloneStringPtr(effortOverride)
+	tab.qaAwaitingModel = false
 	tab.Label = newCtrl.Label()
 	tab.StartupErr = ""
 	tab.Ready = true
-	a.rememberConversationPrefsLocked(tab)
 	tab.persistInstalledPathLocked(path)
-	a.saveTabsLocked()
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()

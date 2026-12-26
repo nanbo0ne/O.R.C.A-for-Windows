@@ -52,7 +52,7 @@ func (a *App) NeedsOnboarding() bool { return a.GetOnboardingState().Required }
 func (a *App) CompleteOnboarding() error {
 	return a.applyConfigOnly(func(c *config.Config) error {
 		c.Desktop.OnboardingCompleted = true
-		c.ConfigVersion = 11
+		c.ConfigVersion = max(c.ConfigVersion, config.Default().ConfigVersion)
 		return nil
 	})
 }

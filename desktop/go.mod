@@ -14,6 +14,7 @@ require github.com/nanbo0ne/O.R.C.A-for-Windows v0.0.0
 require (
 	aead.dev/minisign v0.3.0
 	fyne.io/systray v1.12.2
+	github.com/BurntSushi/toml v1.6.0
 	github.com/auuunya/go-element v1.0.1
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/kbinani/screenshot v0.0.0-20230812210009-b87d31814237
@@ -29,7 +30,6 @@ require (
 
 require (
 	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3 // indirect
-	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/bep/debounce v1.2.1 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/gen2brain/shm v0.0.0-20230802011745-f2460f5984f7 // indirect

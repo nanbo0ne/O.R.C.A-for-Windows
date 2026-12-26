@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	"github.com/BurntSushi/toml"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/config"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil"
 )
@@ -15,8 +15,6 @@ const (
 	mimoAPIKeyEnv       = "MIMO_API_KEY"
 	mimoTokenPlanKeyEnv = "MIMO_TOKEN_PLAN_API_KEY"
 )
-
-var configVersionLineRE = regexp.MustCompile(`(?m)^\s*config_version\s*=\s*([0-9]+)\s*(?:#.*)?$`)
 
 // migrateMimoCredentialsV10 performs the one-time split of the credential slot
 // that V9 accidentally shared between the two official MiMo endpoints.
@@ -63,11 +61,11 @@ func userConfigPredatesV10() bool {
 	if err != nil {
 		return false
 	}
-	m := configVersionLineRE.FindSubmatch(b)
-	if len(m) != 2 {
-		return true
+	// Never move a credential on a missing, malformed or newer version.
+	var header struct {
+		Version int `toml:"config_version"`
 	}
-	return string(m[1]) != "10"
+	return toml.Unmarshal(b, &header) == nil && header.Version > 0 && header.Version < 10
 }
 
 func mimoCurrentSource(cfg *config.Config, tabs desktopTabsFile) string {
@@ -210,6 +208,14 @@ func writeMimoMigrationMarker(path string) error {
 // Never a project .env: keys stay out of the user's project tree. Falls back to
 // ~/.env only when the user config dir can't be resolved.
 func credentialsPath() string {
+	if studioPreviewEnabled() {
+		// Never fall back to the user's or project's .env before isolation.
+		root, err := config.ProfileConfigDir()
+		if err != nil || studioPreviewRoot == "" || !config.IsolatedProfileEnabled() || !strings.EqualFold(root, studioPreviewRoot) {
+			return ""
+		}
+		return config.UserCredentialsPath()
+	}
 	if p := config.UserCredentialsPath(); p != "" {
 		return p
 	}
@@ -219,9 +225,29 @@ func credentialsPath() string {
 	return ".env"
 }
 
-// upsertDotEnv sets KEY=value in the global credentials file (replacing an
-// existing KEY line, else appending), and applies it to the running process so a
-// rebuild picks it up without a restart.
+// Identifies slots owned by the gateway setup flow, not manual entries.
+func studioGatewayCredential(key string) bool {
+	return studioPreviewEnabled() && config.IsGatewayProviderKey(key)
+}
+
+func validateCredentialEdit(path, key, value string) error {
+	if err := config.ValidateProfileDataPath(path); err != nil {
+		return err
+	}
+	if !studioPreviewEnabled() {
+		return nil
+	}
+	if path == "" || path != credentialsPath() || config.ProfileEnvironmentKey(key) ||
+		strings.HasPrefix(key, "#") || strings.ContainsAny(key, "= \t\r\n\x00") || strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("invalid Studio credential target or value")
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) && (err != nil || !qaPlainFile(path)) {
+		return fmt.Errorf("unsafe Studio credentials file")
+	}
+	return nil
+}
+
+// upsertDotEnv sets KEY=value in the current profile's credentials file.
 func upsertDotEnv(key, value string) error {
 	return upsertEnvFile(credentialsPath(), key, value)
 }
@@ -233,29 +259,38 @@ func removeDotEnv(key string) error {
 // upsertEnvFile merges KEY=value into a KEY=value file at path, preserving
 // comments and unrelated lines, writing atomically via a sibling temp + rename.
 func upsertEnvFile(path, key, value string) error {
-	if err := config.ValidateProfileDataPath(path); err != nil {
+	key = strings.TrimSpace(key)
+	if err := validateCredentialEdit(path, key, value); err != nil {
 		return err
 	}
-	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil
 	}
 	var lines []string
 	if b, err := os.ReadFile(path); err == nil {
 		lines = strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-	} else if qaEnabled() && !os.IsNotExist(err) {
+	} else if !os.IsNotExist(err) {
 		return err
 	}
+	private := config.IsManualProviderKey(key)
+	foldKeys := qaEnabled() || studioPreviewEnabled() || private
 	replaced := false
 	for i, ln := range lines {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
-		if k, _, ok := strings.Cut(t, "="); ok && (strings.TrimSpace(k) == key || qaEnabled() && strings.EqualFold(strings.TrimSpace(k), key)) {
+		if studioPreviewEnabled() || private {
+			t = strings.TrimSpace(strings.TrimPrefix(t, "export "))
+		}
+		if k, _, ok := strings.Cut(t, "="); ok && (strings.TrimSpace(k) == key || foldKeys && strings.EqualFold(strings.TrimSpace(k), key)) {
+			if private {
+				// A manual provider key may only be rotated to a fresh slot.
+				return errStudioReauthorize
+			}
 			lines[i] = key + "=" + value
 			replaced = true
-			if !qaEnabled() {
+			if !foldKeys {
 				break
 			}
 		}
@@ -289,25 +324,26 @@ func upsertEnvFile(path, key, value string) error {
 		os.Remove(tmpPath)
 		return err
 	}
-	if qaEnabled() {
-		// QA credentials are resolved by the isolated config, not os.Environ.
+	// Studio resolves all slots (including legacy names) through the isolated
+	// config. Publishing one via Setenv would also pass it to child processes.
+	if qaEnabled() || studioPreviewEnabled() || private {
 		return nil
 	}
 	return os.Setenv(key, value)
 }
 
 func removeEnvFile(path, key string) error {
-	if err := config.ValidateProfileDataPath(path); err != nil {
+	key = strings.TrimSpace(key)
+	if err := validateCredentialEdit(path, key, ""); err != nil {
 		return err
 	}
-	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if qaEnabled() {
+			if qaEnabled() || studioPreviewEnabled() || config.IsManualProviderKey(key) {
 				return nil
 			}
 			return os.Unsetenv(key)
@@ -322,7 +358,7 @@ func removeEnvFile(path, key string) error {
 			outLines = append(outLines, ln)
 			continue
 		}
-		if k, _, ok := strings.Cut(t, "="); ok && strings.TrimSpace(k) == key {
+		if k, _, ok := strings.Cut(t, "="); ok && (strings.TrimSpace(k) == key || studioPreviewEnabled() && strings.EqualFold(strings.TrimSpace(k), key)) {
 			continue
 		}
 		outLines = append(outLines, ln)
@@ -356,7 +392,7 @@ func removeEnvFile(path, key string) error {
 		os.Remove(tmpPath)
 		return err
 	}
-	if qaEnabled() {
+	if qaEnabled() || studioPreviewEnabled() || config.IsManualProviderKey(key) {
 		return nil
 	}
 	return os.Unsetenv(key)
@@ -392,14 +428,14 @@ func envFileKeys(path string) map[string]bool {
 // credentials file is the single source of truth; a project's own .env is
 // user-owned and left untouched.
 func promoteProviderKeysToCredentials(cfg *config.Config) {
-	if betaEnabled() || config.IsolatedProfileEnabled() {
+	if cfg == nil || studioPreviewEnabled() || qaEnabled() || betaEnabled() || config.IsolatedProfileEnabled() {
 		return
 	}
 	credPath := credentialsPath()
 	have := envFileKeys(credPath)
 	for _, p := range cfg.Providers {
 		env := strings.TrimSpace(p.APIKeyEnv)
-		if env == "" || have[env] {
+		if p.Keyless || env == "" || have[env] || config.IsManualProviderKey(env) {
 			continue
 		}
 		val := os.Getenv(env)

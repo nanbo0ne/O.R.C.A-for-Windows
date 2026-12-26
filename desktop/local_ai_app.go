@@ -330,11 +330,14 @@ func localRuntimeProviderEntry(modelID string, status localai.RuntimeStatus) con
 }
 
 func (a *App) buildController(ctx context.Context, opts boot.Options, ownerTabID ...string) (*control.Controller, error) {
-	// A custom OpenAI-compatible endpoint often reports its context length only
-	// through its own catalog (llama.cpp: meta.n_ctx). Probe once when the
-	// stored metadata has none, so the context gauge has a denominator without
-	// requiring a manual model-list refresh.
-	opts.ProbeMissingContext = !qaEnabled()
+	return a.buildControllerWith(ctx, opts, boot.Build, ownerTabID...)
+}
+
+func (a *App) buildControllerWith(ctx context.Context, opts boot.Options, build func(context.Context, boot.Options) (*control.Controller, error), ownerTabID ...string) (*control.Controller, error) {
+	// Startup, restored tabs and background rebuilds are not consent to probe
+	// even a configured LAN server. Use cached metadata here; explicit model
+	// inspection and catalog refresh remain separate user actions.
+	opts.ProbeMissingContext = false
 	trustedComputerUse := false
 	prepare := opts.PrepareRuntimeProviders
 	opts.PrepareRuntimeProviders = func(ctx context.Context, cfg *config.Config, model string) ([]config.ProviderEntry, error) {
@@ -359,7 +362,7 @@ func (a *App) buildController(ctx context.Context, opts boot.Options, ownerTabID
 		opts.ExtraTools = append(opts.ExtraTools, a.computerTools(ownerTabID[0])...)
 		opts.ExtraTools = append(opts.ExtraTools, a.browserTools(ownerTabID[0])...)
 	}
-	ctrl, err := boot.Build(ctx, opts)
+	ctrl, err := build(ctx, opts)
 	if err != nil {
 		return nil, err
 	}

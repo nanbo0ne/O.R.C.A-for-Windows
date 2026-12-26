@@ -15,11 +15,13 @@ import (
 )
 
 type commandSession struct {
-	id     string
-	owner  commandOwner
-	cancel context.CancelFunc
-	done   chan struct{}
-	input  chan commandInput
+	detached bool
+	stream   io.Writer // background decoder target; never exposed to write_stdin
+	id       string
+	owner    commandOwner
+	cancel   context.CancelFunc
+	done     chan struct{}
+	input    chan commandInput
 
 	mu              sync.Mutex
 	change          chan struct{}
@@ -62,14 +64,22 @@ type commandResult struct {
 	Archive      *archivedCommandOutput `json:"archive,omitempty"`
 }
 
-func (m *CommandSessions) start(parent context.Context, owner commandOwner, p commandSessionArgs) (*commandSession, error) {
-	timeout := m.workspace.BashTimeout
+func (m *CommandSessions) commandTimeout(p commandSessionArgs) time.Duration {
+	return capCommandTimeout(m.workspace.BashTimeout, p)
+}
+
+func capCommandTimeout(timeout time.Duration, p commandSessionArgs) time.Duration {
 	if p.TimeoutMS != nil {
 		requested := time.Duration(*p.TimeoutMS) * time.Millisecond
 		if timeout <= 0 || requested < timeout {
 			timeout = requested
 		}
 	}
+	return timeout
+}
+
+func (m *CommandSessions) start(parent context.Context, owner commandOwner, p commandSessionArgs) (*commandSession, error) {
+	timeout := m.commandTimeout(p)
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -94,14 +104,9 @@ func WithCommandLaunchCheck(ctx context.Context, check func(shell, dir string, a
 }
 
 func (m *CommandSessions) launch(ctx context.Context, cancel context.CancelFunc, owner commandOwner, p commandSessionArgs) (*commandSession, error) {
-	cmd, shell, wrapped, err := m.prepare(ctx, p)
+	cmd, shell, wrapped, err := m.checkedCommand(ctx, p)
 	if err != nil {
 		return nil, err
-	}
-	if check, _ := ctx.Value(commandLaunchKey{}).(commandLaunchCheck); check != nil {
-		if err := check(shell, cmd.Dir, cmd.Dir == m.project); err != nil {
-			return nil, err
-		}
 	}
 	// Own both pipes explicitly. Wait must observe leader exit even when a
 	// grandchild still holds the handles; only then can we reap and drain it.
@@ -146,9 +151,6 @@ func (m *CommandSessions) launch(ctx context.Context, cancel context.CancelFunc,
 
 func (s *commandSession) run(ctx context.Context, cmd *exec.Cmd, job uintptr, writer, reader *os.File) {
 	defer s.cancel()
-	var kill sync.Once
-	terminate := func() { kill.Do(func() { proc.KillTracked(cmd, job) }) }
-	unwatch := context.AfterFunc(ctx, terminate)
 	written := make(chan struct{})
 	go func() {
 		defer close(written)
@@ -162,15 +164,7 @@ func (s *commandSession) run(ctx context.Context, cmd *exec.Cmd, job uintptr, wr
 		read <- err
 	}()
 
-	err := cmd.Wait()
-	unwatch()
-	// On Windows a zero handle means no Job Object. Never taskkill a PID
-	// after normal exit; it could already have been reused.
-	if runtime.GOOS != "windows" || job != 0 {
-		terminate()
-	} else {
-		kill.Do(func() {}) // join an in-flight fallback kill, or prevent it
-	}
+	err := waitTracked(ctx, cmd, job)
 	ctxErr := ctx.Err()
 	s.mu.Lock()
 	s.result.StdinClosed = true
@@ -207,6 +201,21 @@ func (s *commandSession) run(ctx context.Context, cmd *exec.Cmd, job uintptr, wr
 		s.result.Status = "completed"
 	}
 	close(s.done)
+}
+
+func waitTracked(ctx context.Context, cmd *exec.Cmd, job uintptr) error {
+	var kill sync.Once
+	terminate := func() { kill.Do(func() { proc.KillTracked(cmd, job) }) }
+	unwatch := context.AfterFunc(ctx, terminate)
+	err := cmd.Wait()
+	unwatch()
+	// Never taskkill an already exited PID when job assignment failed.
+	if runtime.GOOS != "windows" || job != 0 {
+		terminate()
+	} else {
+		kill.Do(func() {})
+	}
+	return err
 }
 
 func (s *commandSession) stop() {

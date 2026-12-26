@@ -108,10 +108,13 @@ func RenderTOMLForScope(c *Config, scope RenderScope) string {
 		fmt.Fprintf(&b, "activity_indicator_enabled = %v   # desktop: optional animated process activity mark\n", c.Desktop.ActivityIndicator)
 		fmt.Fprintf(&b, "vision_mode = %q   # desktop: off|auto|on image routing\n", c.DesktopVisionMode())
 		fmt.Fprintf(&b, "vision_enabled = %v   # legacy compatibility; true maps to on\n", c.DesktopVisionMode() == VisionModeOn)
-		fmt.Fprintf(&b, "assistant_auto_memory_enabled = %v   # desktop: assistant mode silently updates profile memories when leaving a conversation\n", c.DesktopAssistantAutoMemoryEnabled())
+		fmt.Fprintf(&b, "assistant_auto_memory_enabled = %v   # opt in to sending new messages to the selected model for background memory updates\n", c.DesktopAssistantAutoMemoryEnabled())
 		fmt.Fprintf(&b, "assistant_memory_recall_enabled = %v   # desktop: assistant mode injects assistant memories before each turn\n", c.DesktopAssistantMemoryRecallEnabled())
 		fmt.Fprintf(&b, "automation_full_access_approved = %v   # desktop: one-time consent for trusted Orca tool execution\n", c.Desktop.AutomationFullAccess)
-		fmt.Fprintf(&b, "onboarding_completed = %v   # desktop: generic cloud/local setup has been acknowledged\n", c.Desktop.OnboardingCompleted)
+		fmt.Fprintf(&b, "onboarding_completed = %v   # desktop: gateway setup has been acknowledged\n", c.Desktop.OnboardingCompleted)
+		if c.Desktop.BackgroundCommandTimeoutSeconds > 0 {
+			fmt.Fprintf(&b, "background_command_timeout_seconds = %d   # desktop: new background commands only\n", c.Desktop.BackgroundCommandTimeoutSeconds)
+		}
 		if c.Desktop.ComputerControlModel != "" {
 			fmt.Fprintf(&b, "computer_control_model = %q   # fully-qualified model used for Computer Use\n", c.Desktop.ComputerControlModel)
 		}
@@ -326,8 +329,12 @@ func RenderTOMLForScope(c *Config, scope RenderScope) string {
 	fmt.Fprintf(&b, "proactive_tool_use_enabled = %v   # stronger evidence-first tool-use steering\n\n", c.ToolLibrary.ProactiveToolUseEnabled)
 
 	b.WriteString("[codegraph]\n")
-	fmt.Fprintf(&b, "enabled      = %v   # built-in MCP server; off by default for first-run sessions\n", c.Codegraph.Enabled)
-	fmt.Fprintf(&b, "auto_install = %v   # fetch the runtime when CodeGraph is enabled but missing\n", c.Codegraph.AutoInstall)
+	fmt.Fprintf(&b, "enabled      = %v   # allow local code indexing with an installed runtime\n", c.Codegraph.Enabled)
+	if scope != RenderScopeProject {
+		fmt.Fprintf(&b, "auto_install = %v   # opt in via user config to download a missing runtime\n", c.Codegraph.AutoInstall)
+	} else if c.projectAutoInstall != nil {
+		fmt.Fprintf(&b, "auto_install = %v   # project may disable downloads, never grant permission\n", *c.projectAutoInstall)
+	}
 	if c.Codegraph.Path != "" {
 		fmt.Fprintf(&b, "path         = %q   # optional launcher override\n", c.Codegraph.Path)
 	} else {

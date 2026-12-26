@@ -11,7 +11,12 @@ import { Tooltip } from "./Tooltip";
 
 // ModelSwitcher opens an upward popover listing configured providers. Selecting
 // one switches the active model while the current conversation continues.
-export function ModelSwitcher({ label, tabId, onPick, showTooltip = false }: { label: string; tabId?: string; onPick: (name: string, displayLabel?: string) => void; showTooltip?: boolean }) {
+type ModelSwitcherProps = { label: string; tabId?: string; onPick: (name: string, displayLabel?: string) => void; showTooltip?: boolean };
+export function ModelSwitcher(props: ModelSwitcherProps) {
+  return <SessionModelSwitcher key={props.tabId} {...props} />;
+}
+
+function SessionModelSwitcher({ label, tabId, onPick, showTooltip = false }: ModelSwitcherProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -50,7 +55,7 @@ export function ModelSwitcher({ label, tabId, onPick, showTooltip = false }: { l
     let epoch=0;
     const read=()=>{const id=++epoch;(tabId ? app.ModelsForTab(tabId) : app.Models()).then((next) => {if(id===epoch)setModels(selectableModels(asArray(next)));}).catch(()=>{});};
     read();
-    if(open) void syncWhaleCatalog().catch(()=>{});
+    if (open && models.some(model => model.provider === "鲸栈")) void syncWhaleCatalog().catch(() => {});
     window.addEventListener("orca:whalestack-models",read);
     return ()=>{++epoch;window.removeEventListener("orca:whalestack-models",read);};
   }, [open, tabId]);
@@ -72,7 +77,7 @@ export function ModelSwitcher({ label, tabId, onPick, showTooltip = false }: { l
     closeMenu();
   };
 
-  const activeLabel=models.find(m=>m.current)?.displayName || label;
+  const activeLabel = label;
   const trigger = (
       <button
         ref={triggerRef}
@@ -116,6 +121,7 @@ export function ModelSwitcher({ label, tabId, onPick, showTooltip = false }: { l
           {models.map((m) => (
             <button
               key={m.ref}
+              title={m.ref}
               type="button"
               role="option"
               aria-selected={m.current}

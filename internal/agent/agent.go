@@ -364,6 +364,7 @@ func (a *Agent) SetSession(s *Session) {
 	a.sessMu.Lock()
 	defer a.sessMu.Unlock()
 	a.session = s
+	a.resetCompactionState()
 	if sink, ok := a.sink.(*sessionUsageSink); ok {
 		a.sink = &sessionUsageSink{next: sink.next, session: s}
 	}
@@ -637,6 +638,10 @@ func (a *Agent) RunRich(ctx context.Context, input RichInput) error {
 
 // Only the coordinator can initiate a handoff, never quoted user text.
 func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bool) (runErr error) {
+	return a.runLoop(ctx, input, executorHandoff, nil)
+}
+
+func (a *Agent) runLoop(ctx context.Context, input RichInput, executorHandoff bool, resume *BackgroundWait) (runErr error) {
 	ctx = context.WithValue(ctx, usageSessionKey{}, rootUsageSession(a.sink))
 	ctx, endTurn := WithParentTurn(ctx)
 	defer endTurn()
@@ -651,20 +656,24 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 	a.steerClosed = false
 	a.steerConsumed = false
 	a.steerMu.Unlock()
-	if a.evidence != nil {
-		a.evidence.Reset()
-	}
-	a.repeatSuccessCounts = nil
-	for key, job := range a.backgroundExtractions {
-		if job.ExecutionStatus() != jobs.Running {
-			delete(a.backgroundExtractions, key)
+	if resume == nil {
+		if a.evidence != nil {
+			a.evidence.Reset()
 		}
+		a.repeatSuccessCounts = nil
+		for key, job := range a.backgroundExtractions {
+			if job.ExecutionStatus() != jobs.Running {
+				delete(a.backgroundExtractions, key)
+			}
+		}
+		a.stormSig, a.stormCount = "", 0
 	}
-	a.stormSig, a.stormCount = "", 0
 	ctx = withCommandRefusals(ctx)
 	turnID, _ := ParentTurn(ctx)
 	a.sink.Emit(event.Event{Kind: event.TurnStarted, TurnID: turnID})
-	ctx = a.appendTurnInput(ctx, provider.Message{Role: provider.RoleUser, Content: input.Text, Images: append([]provider.ImageContent(nil), input.Images...), Files: cloneFileSnapshots(input.Files)})
+	if resume == nil {
+		ctx = a.appendTurnInput(ctx, provider.Message{Role: provider.RoleUser, Content: input.Text, Images: append([]provider.ImageContent(nil), input.Images...), Files: cloneFileSnapshots(input.Files)})
+	}
 
 	// Admission can wait or fail; preserve accepted input and initialize guidance
 	// first, while keeping every model/tool iteration inside the acquired scope.
@@ -681,6 +690,9 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 	}
 	defer func() {
 		if runErr != nil && ctx.Err() != nil {
+			if wait, ok := runErr.(*BackgroundWait); ok {
+				wait.Cancel()
+			}
 			runErr = completionFailure(ctx, runErr)
 		}
 	}()
@@ -697,7 +709,16 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 	var failures unchangedFailures
 	var polls idlePolls
 	var reminder string
-	for step := 0; a.maxSteps <= 0 || step < a.maxSteps; step++ {
+	startStep := 0
+	if resume != nil {
+		startStep = resume.nextStep
+		usedAnyTool = true
+		if !resume.Authorized(a) {
+			return ErrStaleBackground
+		}
+		failures = resume.timeouts
+	}
+	for step := startStep; a.maxSteps <= 0 || step < a.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -834,7 +855,15 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 			readiness := a.finalReadinessCheck()
 			if readiness.reason != "" {
 				lastStep := a.maxSteps > 0 && step+1 >= a.maxSteps
-				if !wrapping && finalReadinessBlocks == 0 && !(readiness.pendingOnly() && lastStep) {
+				// The first request after a failed background command already
+				// received its terminal error. Do not invent another user turn
+				// just to report it twice. Independent checks still apply.
+				reported := resume != nil && step == startStep && readiness.failedAction &&
+					!readiness.pendingCommand && readiness.incompleteTodos == 0 && readiness.missingProjectChecks == 0
+				if reported {
+					readinessFailureCount = a.evidence.FailureCount()
+				}
+				if !reported && !wrapping && finalReadinessBlocks == 0 && !(readiness.pendingOnly() && lastStep) {
 					finalReadinessBlocks = 1
 					readinessFailureCount = a.evidence.FailureCount()
 					event.RecordReadinessAudit(a.sink, readiness.audit(evidence.ReadinessBlocked, false))
@@ -902,10 +931,6 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 		if hint := series.observe(calls, outcomes); reminder == "" {
 			reminder = hint
 		}
-		failures.observe(calls, outcomes)
-		if failures.denied == denialHintAt {
-			reminder = denialHint
-		}
 		for i, call := range calls {
 			if img := outcomes[i].image; img.Data != "" && outcomes[i].errMsg == "" {
 				pendingImages = append(pendingImages, img)
@@ -924,6 +949,16 @@ func (a *Agent) runRich(ctx context.Context, input RichInput, executorHandoff bo
 				ToolCallID:     call.ID,
 				Name:           call.Name,
 			}, status, outcomes[i].errMsg)
+		}
+		if wait := a.backgroundWait(ctx, calls, outcomes, step+1); wait != nil {
+			// Yield only after the entire assistant/tool batch has committed.
+			// No polling, wrap-up call or compaction while waiting.
+			wait.trackTimeouts(calls, failures)
+			return wait
+		}
+		failures.observe(calls, outcomes)
+		if failures.denied == denialHintAt {
+			reminder = denialHint
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1191,6 +1226,7 @@ func (a *Agent) stream(ctx context.Context, turn int, requestID string, frame re
 	var text, reasoning strings.Builder
 	var signature string // provider-issued proof for the reasoning (Anthropic thinking)
 	var calls []provider.ToolCall
+	ids := dispatchIDs{}
 	var usage *provider.Usage
 	var partialToolStarted bool
 	var reasoningReceived bool
@@ -1264,14 +1300,16 @@ streamLoop:
 			// (possibly large) arguments finish streaming — so the user sees it
 			// working instead of a stall. executeBatch emits the full dispatch
 			// (with args) once the call completes; the frontend merges by ID.
-			if tc := chunk.ToolCall; tc != nil {
+			if tc := chunk.ToolCall; tc != nil && ids.announce(tc.ID) {
 				a.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: event.Tool{
 					ID: tc.ID, Name: tc.Name, ReadOnly: a.toolReadOnly(tc.Name), Partial: true,
 				}})
 			}
 		case provider.ChunkToolCall:
 			partialToolStarted = true
-			calls = append(calls, *chunk.ToolCall)
+			if tc := chunk.ToolCall; tc != nil {
+				calls = append(calls, ids.complete(*tc))
+			}
 		case provider.ChunkUsage:
 			// The stream contract returns the provider's original receipt. The
 			// independent measurement merges snapshots for accounting, not control flow.
@@ -1439,9 +1477,11 @@ func (a *Agent) executeBatchOutcomes(ctx context.Context, calls []provider.ToolC
 		a.sink.Emit(event.Event{Kind: event.ToolDispatch, Tool: ev})
 	}
 
+	batchGuard := dispatchBatch{}
 	results := make([]string, len(calls))
 	outcomes := make([]toolOutcome, len(calls))
 	durations := make([]int64, len(calls))
+	var detached atomic.Bool
 	run := func(i int) {
 		// Check inside the worker too: a parallel call may have waited for a
 		// slot while an earlier call cancelled the turn. Keep a result for each
@@ -1451,8 +1491,18 @@ func (a *Agent) executeBatchOutcomes(ctx context.Context, calls []provider.ToolC
 			results[i] = outcomes[i].output
 			return
 		}
+		// A legacy wait-all batched after a real launch would keep the
+		// provider task and foreground lease until the child exits.
+		if detached.Load() && waitAll(calls[i]) {
+			results[i] = "Wait skipped: the host will deliver the background completion."
+			outcomes[i] = toolOutcome{output: results[i]}
+			return
+		}
 		start := time.Now()
-		outcomes[i] = a.executeOneWithDiff(ctx, calls[i], true)
+		outcomes[i] = a.executeOneWithDiff(ctx, calls[i], batchGuard)
+		if outcomes[i].background != nil {
+			detached.Store(true)
+		}
 		durations[i] = time.Since(start).Milliseconds()
 		results[i] = outcomes[i].output
 	}
@@ -1532,8 +1582,7 @@ func partitionToolCalls(r *tool.Registry, calls []provider.ToolCall) []toolCallB
 func parallelisable(r *tool.Registry, name string) bool {
 	// Polling consumes data, discovery changes the schema window, and prompts
 	// and status updates must arrive in the order requested by the model.
-	switch name {
-	case "complete_step", "todo_write", "job_output", "bash_output", "tool_search", "ask", "request_user_input_async", "send_message_to_user_async":
+	if dispatchBarrier(name) {
 		return false
 	}
 	t, ok := r.Get(name)
@@ -1642,6 +1691,7 @@ func batchStormSignature(calls []provider.ToolCall, outcomes []toolOutcome) (str
 // blocked narrows that to a refusal (plan mode / permission). truncMsg is set
 // (without the "· " prefix) when the output was head+tailed.
 type toolOutcome struct {
+	background  *backgroundLaunch
 	readDigest  progressDigest
 	fileDiff    event.FileDiff
 	drained     bool // consumed a new command page, even if the process failed
@@ -1660,11 +1710,12 @@ type toolOutcome struct {
 // — the caller emits ToolDispatch/ToolResult — so it is safe to invoke from
 // parallel goroutines.
 func (a *Agent) executeOne(ctx context.Context, call provider.ToolCall) toolOutcome {
-	return a.executeOneWithDiff(ctx, call, false)
+	return a.executeOneWithDiff(ctx, call, nil)
 }
 
 // Only batch results render diffs. Internal calls still checkpoint when enabled.
-func (a *Agent) executeOneWithDiff(ctx context.Context, call provider.ToolCall, wantDiff bool) toolOutcome {
+func (a *Agent) executeOneWithDiff(ctx context.Context, call provider.ToolCall, batch dispatchBatch) toolOutcome {
+	wantDiff := batch != nil
 	if scope := a.turnFileTools(ctx); scope != nil && !scope[call.Name] {
 		const message = "blocked: outside the user's explicit file tool list for this turn. Use only the listed tools, including for verification."
 		return toolOutcome{output: message, blocked: true, errMsg: message}
@@ -1693,6 +1744,10 @@ func (a *Agent) executeOneWithDiff(ctx context.Context, call provider.ToolCall, 
 			blocked: true,
 			errMsg:  "blocked: plan mode is read-only",
 		}
+	}
+	launchKey, invalid := batch.preflight(t, call)
+	if invalid.errMsg != "" {
+		return invalid
 	}
 	// Bind the entire patch to the version present before consent. Keep this
 	// preview private; in particular, a denied call must not expose file data.
@@ -1875,13 +1930,29 @@ func (a *Agent) executeOneWithDiff(ctx context.Context, call provider.ToolCall, 
 	} else if call.Name == "bash" && isBackgroundTaskCall(call.Arguments) {
 		cctx = a.observeExtraction(cctx, call, t)
 	}
+	var background *backgroundLaunch
+	if a.backgroundEnabled(ctx) && isBackgroundTool(call) {
+		cctx = jobs.WithAdmission(cctx, func(j *jobs.Job) {
+			background = &backgroundLaunch{job: j, permit: permit, key: launch.key}
+		})
+	}
+	if launchKey == (progressDigest{}) {
+		batch.startingForeground(t, call)
+	} else {
+		batch.starting(launchKey)
+	}
 	result, err := t.Execute(cctx, json.RawMessage(call.Arguments))
+	if background != nil && err == nil {
+		// Legacy tools can include a command description and advice to wait.
+		// Neither belongs in an event-driven start receipt.
+		result = background.started()
+	}
 	if launch.blocked != "" {
 		return toolOutcome{output: launch.blocked, blocked: true, errMsg: "blocked by loop guard"}
 	}
 	workflowDenied := call.Name == "workflow" && err == errWorkflowDenied
 	var command evidence.CommandUpdate
-	if a.evidence != nil && !workflowDenied && (call.Name != "complete_step" || err == nil) {
+	if a.evidence != nil && background == nil && !workflowDenied && (call.Name != "complete_step" || err == nil) {
 		switch call.Name {
 		case "exec_command", "job_output", "write_stdin", "job_kill":
 			command = a.recordCommandEvidence(permit, call, result, err, launch.key, launch.atRoot)
@@ -1925,6 +1996,7 @@ func (a *Agent) executeOneWithDiff(ctx context.Context, call provider.ToolCall, 
 		a.hooks.SubagentStop(ctx, result)
 	}
 	out := preview(result, "")
+	out.background = background
 	out.fileDiff = fileDiff
 	if out.truncated || len(out.refs) != 0 {
 		out.readDigest = fullReadDigest(call.Name, result)

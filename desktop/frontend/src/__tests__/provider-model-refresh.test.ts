@@ -140,6 +140,22 @@ for (const name of ["deepseek-flash", "deepseek-pro"]) {
 }
 
 const initialSettings = await app.Settings();
+const draft = {
+  ...initialSettings.providers[0], name: "draft-fixture", builtIn: false, baseUrl: "http://127.0.0.1:12345/v1",
+  balanceUrl: "", models: ["manual-model"], default: "manual-model", apiKeyEnv: "", keyless: false, keySet: false,
+  studioDraft: { create: true, key: "synthetic-editor-secret" },
+};
+eq((await app.FetchProviderModels(draft)).length > 0, true, "draft probes without an environment slot");
+eq((await app.Settings()).providers.some(p => p.name === draft.name), false, "probe did not add a provider");
+await app.SaveProvider(draft);
+const savedDraft = (await app.Settings()).providers.find(p => p.name === draft.name)!;
+eq([savedDraft.keySet, !!savedDraft.apiKeyEnv, "studioDraft" in savedDraft], [true, true, false], "mock persists a slot, never the submitted key");
+eq(JSON.stringify(await app.Settings()).includes(draft.studioDraft.key), false, "settings wire omits the draft");
+await app.SaveProvider({ ...savedDraft, keyless: true, studioDraft: { create: false, key: "" } });
+const anonymous = (await app.Settings()).providers.find(p => p.name === draft.name)!;
+eq([anonymous.keySet, anonymous.apiKeyEnv], [false, ""], "keyless save detaches credentials");
+eq((await app.FetchProviderModels(anonymous)).length > 0, true, "anonymous refresh requires no slot");
+await app.DeleteProvider(draft.name);
 const tabs = await app.ListTabs();
 const activeTab = tabs.find((tab) => tab.active)!;
 eq((await app.ModelsForTab(activeTab.id)).map((model) => model.ref), [DEEPSEEK_FLASH_REF, DEEPSEEK_PRO_REF], "mock picker exposes exactly the two official models");

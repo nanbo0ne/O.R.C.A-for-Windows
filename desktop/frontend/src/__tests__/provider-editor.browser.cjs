@@ -21,6 +21,14 @@ async function openAccess(page) {
   await settle(page);
   return dialog;
 }
+function providerCalls(page, method, name) {
+  return page.evaluate(({ method, name }) => window.__browserRegression.calls[method]
+    .filter(call => call.name === name)
+    .map(({ studioDraft, qaDraft, ...view }) => ({
+      ...view, create: studioDraft?.create, hasDraftKey: Boolean(studioDraft?.key),
+    })), { method, name });
+}
+
 async function createProvider(page, report, dialog, name, expectedKind) {
   await dialog.getByRole('button', { name: '+ Add provider', exact: true }).click();
   await dialog.getByRole('tab', { name: 'Custom provider', exact: true }).click();
@@ -33,14 +41,16 @@ async function createProvider(page, report, dialog, name, expectedKind) {
   check(report, await editor.locator('.prov-card__actions .btn--primary').isDisabled(), 'New provider cannot save until it has models');
   await editor.getByRole('button', { name: 'Test and fetch models', exact: true }).click();
   await editor.locator('.provider-fetch-status--ok').waitFor();
-  const fetched = await page.evaluate(name => window.__browserRegression.calls.fetch.filter(call => call.name === name), name);
+  const fetched = await providerCalls(page, 'fetch', name);
   check(report, fetched.length === 1 && fetched[0].kind === expectedKind, 'FetchProviderModels receives the actual intended protocol', { name, expectedKind, fetched });
-  check(report, fetched[0]?.baseUrl === 'https://provider-fixture.invalid/v1' && fetched[0]?.apiKeyEnv === `${name.toUpperCase().replaceAll('-', '_')}_API_KEY`, 'Fetch receives the entered URL and derived key environment', { fetched });
+  check(report, fetched[0]?.baseUrl === 'https://provider-fixture.invalid/v1' && fetched[0]?.apiKeyEnv === '' && fetched[0].create && fetched[0].hasDraftKey, 'Fetch uses a draft without claiming an environment slot', { fetched });
+  check(report, await page.evaluate(() => window.__browserRegression.calls.keys.length === 0), 'Discovery never writes a credential');
   check(report, await editor.locator('.provider-model-chip').count() === 2, 'Fetched models are rendered in the real provider wizard');
   if (expectedKind === 'openai') await screenshot(page, report, configuration().output, 'provider-new-openai.png');
   await editor.locator('.prov-card__actions .btn--primary').click();
   await editor.waitFor({ state: 'detached' });
-  const saved = await page.evaluate(name => window.__browserRegression.calls.save.filter(call => call.name === name), name);
+  const saved = await providerCalls(page, 'save', name);
+  check(report, saved[0]?.hasDraftKey && !saved[0].keyless, 'Saving retains the tested credential');
   check(report, saved.length === 1 && saved[0].kind === expectedKind, 'SaveProvider receives the actual intended protocol', { name, expectedKind, saved });
   check(report, saved[0]?.models.length === 2 && saved[0]?.default === saved[0]?.models[0], 'Save preserves fetched models and selected default', { saved });
   const card = dialog.locator('.provider-access-card').filter({ hasText: name });
@@ -71,15 +81,19 @@ async function run() {
         const editor = card.locator('.provider-editor');
         const protocol = editor.locator(':scope > select');
         check(report, await protocol.inputValue() === 'anthropic', 'Existing Anthropic edit retains its stored protocol');
+        const key = editor.locator('input[type="password"]');
+        await key.fill('synthetic-old-draft');
         await editor.locator(':scope > input').nth(1).fill('https://edited-provider.invalid/v1');
-        const count = await page.evaluate(() => window.__browserRegression.calls.fetch.length);
+        check(report, await key.inputValue() === '' && await editor.locator('.prov-card__actions .btn--primary').isDisabled()
+          && await editor.getByRole('button', { name: 'Test and fetch models', exact: true }).isDisabled(), 'Changed endpoint needs fresh authorization');
+        await key.fill('synthetic-new-draft');
         await editor.getByRole('button', { name: 'Test and fetch models', exact: true }).click();
         await editor.locator('.provider-fetch-status--ok').waitFor();
-        const fetched = await page.evaluate(count => window.__browserRegression.calls.fetch.slice(count), count);
+        const fetched = await providerCalls(page, 'fetch', existing.name);
         check(report, fetched.length === 1 && fetched[0].kind === 'anthropic' && fetched[0].baseUrl === 'https://edited-provider.invalid/v1', 'Existing Anthropic fetch retains kind and sends edited URL', { fetched });
         await editor.locator('.prov-card__actions .btn--primary').click();
         await editor.waitFor({ state: 'detached' });
-        const saved = await page.evaluate(name => window.__browserRegression.calls.save.filter(call => call.name === name), existing.name);
+        const saved = await providerCalls(page, 'save', existing.name);
         check(report, saved.length === 1 && saved[0].kind === 'anthropic' && saved[0].baseUrl === 'https://edited-provider.invalid/v1', 'Existing Anthropic save never silently converts to OpenAI', { saved });
         report.cases.push({ case: 'existing-anthropic-edit', fetched, saved });
         await card.getByRole('button', { name: 'Configure', exact: true }).click();

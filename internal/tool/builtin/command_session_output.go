@@ -117,6 +117,9 @@ func (b *commandBuffer) page(start, end int64) string {
 }
 
 func (s *commandSession) Write(p []byte) (int, error) {
+	if s.stream != nil {
+		return s.stream.Write(p)
+	}
 	s.mu.Lock()
 	s.output.appendText(p)
 	s.notifyLocked()

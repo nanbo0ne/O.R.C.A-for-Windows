@@ -21,6 +21,7 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/permission"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/product"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/hosttools"
 )
 
@@ -34,7 +35,8 @@ import (
 // --- read ---
 
 type ProviderView struct {
-	QADraft *QAProviderDraft `json:"qaDraft,omitempty"` // input only; never populated by Settings
+	QADraft     *QAProviderDraft     `json:"qaDraft,omitempty"` // input only; never populated by Settings
+	StudioDraft *StudioProviderDraft `json:"studioDraft,omitempty"`
 
 	Name                string         `json:"name"`
 	PresetID            string         `json:"presetId,omitempty"`
@@ -307,11 +309,17 @@ func removeProviderAccess(c *config.Config, names ...string) {
 }
 
 func providerViewFromEntry(p config.ProviderEntry, builtIn, added bool) ProviderView {
+	var keySet bool
+	if studioPreviewEnabled() {
+		keySet = !config.ProfileEnvironmentKey(p.APIKeyEnv) && p.APIKey() != ""
+	} else {
+		keySet = p.APIKey() != ""
+	}
 	v := ProviderView{
 		Name: p.Name, BuiltIn: builtIn, Added: added, Kind: p.Kind, BaseURL: p.BaseURL,
 		Models: nonNil(p.ChatModelList()), ModelsURL: p.ModelsURL, Default: p.DefaultModel(),
 		APIKeyEnv:           p.APIKeyEnv,
-		KeySet:              p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "",
+		KeySet:              keySet,
 		Keyless:             p.Keyless,
 		BalanceURL:          p.BalanceURL,
 		ContextWindow:       p.ContextWindow,
@@ -361,6 +369,9 @@ func officialProviderAddedSet(cfg *config.Config) map[string]bool {
 // Settings returns the current configuration for the Settings panel.
 func (a *App) Settings() SettingsView {
 	v := a.settingsView()
+	if studioPreviewEnabled() {
+		v.CheckUpdates = false
+	}
 	if qaEnabled() {
 		v.PortableQA = true
 		v.CheckUpdates = false
@@ -396,7 +407,7 @@ func (a *App) settingsView() SettingsView {
 			DesktopThemeStyle:    "slate",
 			DesktopUIStyle:       config.DesktopUIStyleModern,
 			CloseBehavior:        "background",
-			CheckUpdates:         true,
+			CheckUpdates:         false,
 			ExpandThinking:       false,
 			ProcessDisplayMode:   config.ProcessDisplayCompact,
 			ActivityIndicator:    true,
@@ -813,6 +824,13 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 		}
 		return nil
 	}
+	if requestedModel != "" {
+		if err := a.saveTabModelLocked(tab, model, effortOverride, path, true); err != nil {
+			a.mu.Unlock()
+			ctrl.Close()
+			return err
+		}
+	}
 	built.installLocked(tab)
 	if restored != nil && !qaEnabled() && path != "" {
 		tab.restoreSessionTelemetryLocked(ctrl, telemetry)
@@ -823,44 +841,50 @@ func (a *App) rebuildSettingsTabLocked(tab *WorkspaceTab, generation uint64, req
 	tab.Label = ctrl.Label()
 	tab.StartupErr = ""
 	tab.Ready = true
-	if requestedModel != "" {
-		a.rememberConversationPrefsLocked(tab)
-	}
-	if qaEnabled() {
+	if qaEnabled() || requestedModel != "" {
 		tab.persistInstalledPathLocked(path)
 	}
-	a.saveTabsLocked()
+	if requestedModel == "" {
+		a.saveTabsLocked()
+	}
 	a.mu.Unlock()
 	if oldCtrl != nil {
 		oldCtrl.Close()
 	}
 	a.emitReady(a.ctx)
-	if !qaEnabled() {
+	if !qaEnabled() && requestedModel == "" {
 		a.persistTabSessionPath(tab, path)
 	}
 	success = true
 	return nil
 }
 
-// SetDefaultModel sets the config default and switches the live model to it.
+// A default applies to future drafts. Never switch a conversation with
+// history, an active task or a different selection made while we saved.
 func (a *App) SetDefaultModel(ref string) error {
-	tab := a.activeTab()
-	if tab == nil {
-		return fmt.Errorf("no active tab")
+	target := a.studioActiveTarget()
+	a.configWriteMu.Lock()
+	cfg, path, err := a.loadDesktopUserConfigForEdit()
+	var resolved string
+	if err == nil {
+		resolved, err = a.selectableDesktopModelRef(cfg, ref)
 	}
-	prev := tab.model
-	tab.model = ref
-	if err := a.applyConfigChange(func(c *config.Config) error {
-		resolved, err := a.selectableDesktopModelRef(c, ref)
-		if err != nil {
-			return err
-		}
-		c.DefaultModel = resolved
-		tab.model = resolved
-		return nil
-	}); err != nil {
-		tab.model = prev
+	if err == nil {
+		cfg.DefaultModel = resolved
+		err = cfg.SaveTo(path)
+	}
+	if err == nil {
+		a.rememberStudioDefault(resolved)
+	}
+	a.configWriteMu.Unlock()
+	if err != nil || target == nil {
 		return err
+	}
+	a.mu.RLock()
+	draft := target.tab.draft
+	a.mu.RUnlock()
+	if draft {
+		return a.applyTabModel(target.tab.ID, resolved, true, target)
 	}
 	return nil
 }
@@ -1007,23 +1031,31 @@ func (a *App) SaveProvider(p ProviderView) error {
 	if reservedAccountProvider(p) {
 		return fmt.Errorf("account providers are managed through account sign-in")
 	}
-	err := a.applyConfigChange(func(c *config.Config) error { return applyProviderView(c, p) })
-	if err == nil {
-		refs := make([]string, 0, len(p.Models))
-		for _, model := range p.Models {
-			refs = append(refs, p.Name+"/"+model)
-		}
+	if studioPreviewEnabled() || p.StudioDraft != nil {
+		return a.saveStudioProvider(p)
 	}
-	return err
+	return a.applyConfigChange(func(c *config.Config) error { return applyProviderView(c, p) })
 }
 
 func applyProviderView(c *config.Config, p ProviderView) error {
-	e := config.ProviderEntry{Name: p.Name}
-	for i := range c.Providers {
-		if c.Providers[i].Name == p.Name {
-			e = c.Providers[i]
-			break
+	if p.Keyless {
+		p.APIKeyEnv = ""
+	}
+	if studioPreviewEnabled() && !p.Keyless {
+		old, exists := c.Provider(p.Name)
+		// Legacy imports can declare an empty, unassigned slot, never bind
+		// an existing credential. The public editor always allocates its own.
+		if exists && !studioProviderMatches(old, p) || !exists && studioSlotTaken(c, p.APIKeyEnv) {
+			return errStudioReauthorize
 		}
+	}
+	return upsertProviderView(c, p)
+}
+
+func upsertProviderView(c *config.Config, p ProviderView) error {
+	var e config.ProviderEntry
+	if old, exists := c.Provider(p.Name); exists {
+		e = *old
 	}
 	previousKind := e.Kind
 	e.Name = p.Name
@@ -1126,6 +1158,9 @@ func (a *App) AddOfficialProviderAccess(kind, key string) error {
 	if err != nil {
 		return err
 	}
+	if studioPreviewEnabled() {
+		return a.addStudioOfficialProvider(entries[0], key)
+	}
 	if strings.TrimSpace(key) != "" && keyEnv != "" {
 		if err := upsertDotEnv(keyEnv, key); err != nil {
 			return err
@@ -1152,6 +1187,22 @@ func (a *App) AddOfficialProviderAccess(kind, key string) error {
 		}
 	}
 	return nil
+}
+
+// A settings draft may point at a different host. Only the saved owner and
+// its exact discovery endpoint may reuse a key from the Studio profile.
+func studioProviderMatches(saved *config.ProviderEntry, p ProviderView) bool {
+	return saved != nil && !saved.Keyless && !p.Keyless && saved.Name == p.Name && saved.Kind == p.Kind &&
+		saved.APIKeyEnv == p.APIKeyEnv && saved.BaseURL == p.BaseURL &&
+		saved.ModelsURL == p.ModelsURL && saved.BalanceURL == p.BalanceURL
+}
+
+func studioProviderProbeKey(p ProviderView) string {
+	if !studioPreviewEnabled() || !studioProfileReady() {
+		return ""
+	}
+	key, _ := studioFormKey(config.LoadForEdit(config.UserConfigPath()), p)
+	return key
 }
 
 // FetchProviderModels probes the provider's OpenAI-compatible model-list
@@ -1182,7 +1233,13 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 	}
 	ctx, cancel := context.WithTimeout(a.reqCtx(), 15*time.Second)
 	defer cancel()
-	metadata, err := e.FetchModelMetadata(ctx)
+	var metadata []openai.ModelMetadata
+	var err error
+	if !qaEnabled() && (studioPreviewEnabled() || p.StudioDraft != nil || config.IsManualProviderKey(p.APIKeyEnv)) {
+		metadata, err = a.fetchStudioProviderModels(ctx, p)
+	} else {
+		metadata, err = e.FetchModelMetadata(ctx)
+	}
 	if err != nil {
 		if qaEnabled() && e.APIKey() != "" {
 			// An untrusted model server may echo the Authorization header.
@@ -1191,9 +1248,14 @@ func (a *App) FetchProviderModels(p ProviderView) ([]string, error) {
 		return []string{}, err
 	}
 	models := make([]string, 0, len(metadata))
-	metadataStore := modelmeta.Load("")
 	for _, item := range metadata {
 		models = append(models, item.ID)
+	}
+	if p.StudioDraft != nil {
+		return nonNil(chatProviderModels(models)), nil
+	}
+	metadataStore := modelmeta.Load("")
+	for _, item := range metadata {
 		entry := e
 		entry.Model = item.ID
 		_ = metadataStore.Put(modelmeta.MetadataFromDiscovery(
@@ -1455,6 +1517,9 @@ func (a *App) deleteProviderAndRetargetTabs(name string) error {
 // env-var name (the one a provider's api_key_env points at) and rebuilds so it
 // resolves immediately.
 func (a *App) SetProviderKey(apiKeyEnv, value string) error {
+	if studioPreviewEnabled() || !qaEnabled() && config.IsManualProviderKey(apiKeyEnv) {
+		return errStudioReauthorize
+	}
 	if qaEnabled() {
 		if !qaCredentialAllowed(apiKeyEnv) || strings.ContainsAny(value, "\r\n\x00") {
 			return errQARestricted
@@ -1479,6 +1544,9 @@ func (a *App) SetProviderKey(apiKeyEnv, value string) error {
 // ClearProviderKey removes a provider secret from the global credentials file
 // and rebuilds so the provider immediately becomes unauthenticated.
 func (a *App) ClearProviderKey(apiKeyEnv string) error {
+	if studioPreviewEnabled() || !qaEnabled() && config.IsManualProviderKey(apiKeyEnv) {
+		return a.clearStudioProviderKey(apiKeyEnv)
+	}
 	if qaEnabled() {
 		if !qaCredentialAllowed(apiKeyEnv) {
 			return errQARestricted
@@ -1828,6 +1896,12 @@ func (a *App) SetDesktopUIStyle(style string) error {
 // SetDesktopCheckUpdates updates only the desktop startup update-check
 // preference. Manual checks in Settings are unaffected.
 func (a *App) SetDesktopCheckUpdates(enabled bool) error {
+	if studioPreviewEnabled() {
+		if enabled {
+			return fmt.Errorf("%s", disabledDesktopUpdateReason())
+		}
+		return nil
+	}
 	if qaEnabled() {
 		return errQARestricted
 	}

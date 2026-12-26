@@ -90,9 +90,19 @@ func FetchModelMetadataURL(ctx context.Context, endpoint, apiKey string) ([]Mode
 	return FetchModelMetadataWithClient(ctx, &http.Client{Timeout: 10 * time.Second}, endpoint, apiKey)
 }
 
-// FetchModelMetadataWithClient allows callers to restrict redirects and network
-// transports without changing the metadata decoder or the process-wide defaults.
+// FetchModelMetadataWithClient uses the caller's transport without following
+// redirects or changing the caller's client.
 func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoint, apiKey string) ([]ModelMetadata, error) {
+	return fetchModelMetadata(ctx, cli, endpoint, apiKey, false)
+}
+
+// InspectModelCatalog requires a catalog data array when checking a gateway.
+// Existing configurations can still use the more permissive metadata decoder.
+func InspectModelCatalog(ctx context.Context, cli *http.Client, endpoint, apiKey string) ([]ModelMetadata, error) {
+	return fetchModelMetadata(ctx, cli, endpoint, apiKey, true)
+}
+
+func fetchModelMetadata(ctx context.Context, cli *http.Client, endpoint, apiKey string, strict bool) ([]ModelMetadata, error) {
 	if cli == nil {
 		return nil, fmt.Errorf("fetch models: missing HTTP client")
 	}
@@ -104,12 +114,12 @@ func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoin
 	if err != nil {
 		return nil, fmt.Errorf("fetch models: build request: %w", err)
 	}
-	if apiKey != "" {
+	if strings.TrimSpace(apiKey) != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	req.Header.Set("Accept", "application/json")
 
-	client, err := netclient.NewModelHTTPClient(netclient.ProxySpec{}, netclient.TransportOptions{}, cli)
+	client, err := netclient.NewModelEndpointClient(netclient.ProxySpec{}, netclient.TransportOptions{}, cli)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +131,9 @@ func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoin
 		return nil, fmt.Errorf("fetch models: request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, modelFetchStatusError{status: resp.StatusCode, body: "redirect blocked"}
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
@@ -136,6 +149,9 @@ func FetchModelMetadataWithClient(ctx context.Context, cli *http.Client, endpoin
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, fmt.Errorf("fetch models: decode response: %w", err)
+	}
+	if strict && result.Data == nil {
+		return nil, errors.New("fetch models: expected a data array")
 	}
 
 	items := make([]ModelMetadata, 0, len(result.Data))

@@ -111,6 +111,7 @@ enabled = false
 [[providers]]
 name = "fake"
 kind = "desktop-library-test"
+keyless = true
 model = "synthetic"
 context_window = 65536
 `

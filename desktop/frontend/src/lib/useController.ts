@@ -76,6 +76,7 @@ export type Item = ItemLifecycle & (
       tokens?: number;
       success: boolean;
       outcome?: TurnOutcome;
+      liveHandoff?: boolean;
       cost?: number;
       currency?: string;
       costAvailable?: boolean;
@@ -453,7 +454,7 @@ function ensureAssistant(s: State, e?: WireEvent): { items: Item[]; id: string; 
     if (exists) return { items: s.items, id: s.currentAssistant, seq: s.seq };
   }
   const id = `a${s.seq}`;
-  const item: Item = { kind: "assistant", id, text: "", reasoning: "", streaming: true };
+  const item: Item = { kind: "assistant", id, text: "", reasoning: "", streaming: true, turnId: e?.turnId || s.currentTurnId };
   return { items: [...s.items, item], id, seq: s.seq + 1 };
 }
 
@@ -486,6 +487,17 @@ function hasCurrentTurnActivity(items: Item[]): boolean {
   return false;
 }
 
+function lastTurnBoundary(items: Item[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "turn_stats" || item.kind === "user") return item;
+  }
+}
+
+function wasHandedOff(items: Item[], turnId: string) {
+  return items.some(item => item.kind === "turn_stats" && item.turnId === turnId && item.outcome === "background");
+}
+
 function appendTurnStats(
   s: State,
   items: Item[],
@@ -494,8 +506,11 @@ function appendTurnStats(
   done?: WireEvent,
   now = Date.now(),
 ): { items: Item[]; seq: number } {
-  if (!s.turnStartAt || (!s.currentTurnId && !hasCurrentTurnActivity(items))) return { items, seq: s.seq };
-  const elapsedMs = Math.max(0, now - s.turnStartAt);
+  const handoff = outcome === "background";
+  if (!(handoff && done?.turnId) && (!s.turnStartAt || (!s.currentTurnId && !hasCurrentTurnActivity(items)))) {
+    return { items, seq: s.seq };
+  }
+  const elapsedMs = s.turnStartAt ? Math.max(0, now - s.turnStartAt) : undefined;
   const tokens = typeof done?.turnTokens === "number"
     ? done.turnTokens
     : s.turnUsageTokens > 0 ? s.turnUsageTokens : undefined;
@@ -507,11 +522,12 @@ function appendTurnStats(
     tokens: tokens !== undefined && tokens > 0 ? tokens : undefined,
     success: outcome === "success",
     outcome,
-    turnId: s.currentTurnId,
+    ...(handoff && { liveHandoff: true }),
+    turnId: done?.turnId || s.currentTurnId,
     cost: costAvailable ? done?.turnCost : undefined,
     currency: costAvailable ? done?.turnCurrency : undefined,
     costAvailable,
-    finalMessageId,
+    finalMessageId: handoff ? undefined : finalMessageId,
   };
   return { items: [...items, stats], seq: s.seq + 1 };
 }
@@ -532,7 +548,7 @@ function refreshMatchingTurnStats(s: State, done: WireEvent): State | undefined 
     cost: costAvailable ? done.turnCost : undefined,
     currency: costAvailable ? done.turnCurrency : undefined,
     costAvailable,
-    finalMessageId: done.finalMessageId || previous.finalMessageId,
+    finalMessageId: outcome === "background" ? undefined : done.finalMessageId || previous.finalMessageId,
   };
   if (JSON.stringify(previous) === JSON.stringify(next)) return s;
   const items = [...s.items];
@@ -548,6 +564,9 @@ function applyEvent(s: State, e: WireEvent): State {
     if (e.kind === "turn_done") return { ...s, discardTurn: false, running: false, cancelRequested: false, turnActive: false, currentAssistant: undefined, live: undefined };
     return s;
   }
+  if (e.turnId && e.turnId !== s.currentTurnId &&
+      (e.kind === "turn_started" || e.kind === "text" || e.kind === "reasoning" || e.kind === "message" || e.kind === "answer_committed") &&
+      wasHandedOff(s.items, e.turnId)) return s;
   if (s.pendingUser !== undefined && e.kind !== "turn_done") {
     s = flushPendingUser(s);
   }
@@ -577,34 +596,30 @@ function applyEvent(s: State, e: WireEvent): State {
     case "session_updated":
       return s;
     case "turn_started": {
-      // Flush the user message and pre-create an empty assistant bubble
-      // immediately so the user sees their message + a blinking cursor the
-      // instant the backend acknowledges the turn — no dead gap waiting for
-      // the first text/reasoning token.
-      let cur: State = s;
-      if (cur.pendingUser !== undefined) cur = flushPendingUser(cur);
+      const cur = flushPendingUser(s);
       const now = Date.now();
       const turnId = e.turnId || cur.currentTurnId || `turn-${cur.seq}`;
-      let claimedUser = false;
-      const items = [...cur.items].reverse().map((item) => {
-        if (!claimedUser && item.kind === "user" && !item.turnId) {
-          claimedUser = true;
-          return { ...item, turnId };
-        }
-        return item;
-      }).reverse();
+      // ResumeBackground emits a new TurnStarted but never submits another
+      // user message. Fence old history loads and cancellation receipts too.
+      const boundary = lastTurnBoundary(cur.items);
+      const resumed = boundary?.kind === "turn_stats" && boundary.outcome === "background" &&
+        (!cur.turnActive || cur.currentTurnId !== turnId);
+      const items = boundary?.kind === "user" && !boundary.turnId
+        ? cur.items.map(item => item === boundary ? { ...item, turnId } : item)
+        : cur.items;
       return {
         ...cur,
         items,
         currentTurnId: turnId,
+        turnEpoch: resumed ? cur.turnEpoch + 1 : cur.turnEpoch,
         committedFinalMessageId: undefined,
         running: true,
-        cancelRequested: cur.cancelRequested,
+        cancelRequested: resumed ? false : cur.cancelRequested,
         turnActive: true,
-        turnStartAt: cur.turnActive && cur.turnStartAt ? cur.turnStartAt : now,
-        turnProcessStartAt: cur.turnActive ? cur.turnProcessStartAt : 0,
-        turnTokens: cur.turnActive ? cur.turnTokens : 0,
-        turnUsageTokens: cur.turnActive ? cur.turnUsageTokens : 0,
+        turnStartAt: !resumed && cur.turnActive && cur.turnStartAt ? cur.turnStartAt : now,
+        turnProcessStartAt: !resumed && cur.turnActive ? cur.turnProcessStartAt : 0,
+        turnTokens: !resumed && cur.turnActive ? cur.turnTokens : 0,
+        turnUsageTokens: !resumed && cur.turnActive ? cur.turnUsageTokens : 0,
       };
     }
     case "text":
@@ -630,7 +645,7 @@ function applyEvent(s: State, e: WireEvent): State {
       let fallbackID = "";
       if (!finalMessageId && !finalItemId) {
         for (let index = s.items.length - 1; index >= 0; index -= 1) {
-          if (s.items[index].kind === "assistant") {
+          if (s.items[index].kind === "assistant" && (!e.turnId || s.items[index].turnId === e.turnId)) {
             fallbackID = s.items[index].id;
             break;
           }
@@ -732,9 +747,12 @@ function applyEvent(s: State, e: WireEvent): State {
     case "approval_request": return e.approval?.id ? { ...s, approval: e.approval } : s;
     case "ask_request": return { ...s, ask: e.ask };
     case "turn_done": {
-      if (s.pendingUser !== undefined && !s.currentTurnId) {
+      if (!s.currentTurnId && e.turnId) {
         const refreshed = refreshMatchingTurnStats(s, e);
-        if (refreshed || !e.turnId || s.items.some((item) => item.turnId === e.turnId)) return refreshed ?? s;
+        if (refreshed) return refreshed;
+      }
+      if (s.pendingUser !== undefined && !s.currentTurnId) {
+        if (!e.turnId || s.items.some((item) => item.turnId === e.turnId)) return s;
         // A controller failure can precede Agent.TurnStarted. Retain the full
         // event until an epoch-scoped status read confirms its identity.
         return { ...s, pendingTerminals: [...(s.pendingTerminals ?? []).filter((event) => event.turnId !== e.turnId), e] };
@@ -754,9 +772,10 @@ function applyEvent(s: State, e: WireEvent): State {
       });
       let outcome: TurnOutcome = e.outcome ?? (e.err ? "failed" : "success");
       const finalMessageId = e.finalMessageId || s.committedFinalMessageId;
-      const hasCommittedFinal = finalized.some((it) => it.kind === "assistant" && it.final && it.text.trim() !== "");
+      const hasCommittedFinal = finalized.some((it) => it.kind === "assistant" && it.final &&
+        (!e.turnId || it.turnId === e.turnId) && it.text.trim() !== "");
       if (outcome === "success" && e.turnId && !finalMessageId && !hasCommittedFinal) outcome = "interrupted";
-      const showError = Boolean(e.err) && outcome !== "cancelled";
+      const showError = Boolean(e.err) && outcome !== "cancelled" && outcome !== "background";
       const withError: Item[] = showError ? [...finalized, { kind: "notice", id: `e${s.seq}`, level: "warn", text: e.err!, turnId: e.turnId || s.currentTurnId }] : finalized;
       const stats = appendTurnStats(s, withError, outcome, finalMessageId, e);
       return { ...s, items: stats.items, pendingTerminals: undefined, live: undefined, running: false, cancelRequested: false, cancelSlow: false, meta: s.meta ? { ...s.meta, paused: false } : undefined, turnActive: false, currentAssistant: undefined, currentTurnId: undefined, committedFinalMessageId: undefined, approval: undefined, ask: undefined, seq: stats.seq, turnStartAt: 0, turnProcessStartAt: 0, turnTokens: 0, turnUsageTokens: 0 };
@@ -799,6 +818,7 @@ export function reducer(s: State, a: Action): State {
       if (a.turnEpoch !== undefined && a.turnEpoch !== s.turnEpoch) return s;
       if (a.status.turnId && s.currentTurnId && a.status.turnId !== s.currentTurnId && a.replacedTurnId !== s.currentTurnId) return s;
       if (s.pendingUser !== undefined && !s.currentTurnId && a.turnEpoch === undefined) return s;
+      if (a.status.running && !s.currentTurnId && a.status.turnId && wasHandedOff(s.items, a.status.turnId)) return s;
       if (!s.currentTurnId && s.pendingUser !== undefined && a.status.turnId && s.items.some((item) => item.turnId === a.status.turnId)) return s;
       if (a.status.running) return { ...s, currentTurnId: a.status.turnId || s.currentTurnId, running: true, cancelRequested: Boolean(a.status.cancelRequested) || s.cancelRequested };
       if (!s.running) return { ...s, cancelRequested: false, cancelSlow: false };
@@ -1265,9 +1285,12 @@ export function useController() {
     if (local?.turnEpoch !== epoch || pendingSends.current.has(tabId)) return;
     const needsInitialLoad = !local?.meta?.ready || local.meta.startupErr !== tab.startupErr;
     const missedTurnDone = Boolean(local?.running && !tab.running);
-    dispatchTo(tabId, { type: "backend_status", running: Boolean(tab.running) });
-    if (needsInitialLoad || missedTurnDone) {
-      await loadSessionDataForTab(tabId, missedTurnDone, needsInitialLoad && tab.ready);
+    const handoff = missedTurnDone && tab.outcome === "background" && !!tab.turnId;
+    const staleRunning = tab.running && tab.turnId && local && wasHandedOff(local.items, tab.turnId);
+    if (handoff) dispatchTo(tabId, { type: "turn_status", status: tab, turnEpoch: epoch });
+    else if (!staleRunning) dispatchTo(tabId, { type: "backend_status", running: Boolean(tab.running) });
+    if (needsInitialLoad || (missedTurnDone && !handoff)) {
+      await loadSessionDataForTab(tabId, missedTurnDone && !handoff, needsInitialLoad && tab.ready);
       return;
     }
     const [jobs] = await Promise.all([

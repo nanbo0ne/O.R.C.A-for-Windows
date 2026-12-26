@@ -1,0 +1,43 @@
+/* Global reduced-motion rules still set a transition duration. Measure the new height immediately. */
+:root[data-studio-style] .chat-pane .composer__input {
+  transition-property: none;
+}
+
+/* Keep the title bar usable while the drawer covers the chat or full-size dock. */
+.layout--sidebar-drawer > .studio-sidebar-scrim {
+  position: absolute;
+  inset: var(--app-chrome-height) 0 0;
+  z-index: calc(var(--z-app-chrome) - 2);
+  background: rgb(20 26 34 / 24%);
+  --wails-draggable: no-drag;
+}
+
+:root[data-studio-style] .app .layout--sidebar-drawer > .sidebar {
+  position: absolute;
+  grid-area: auto;
+  inset: var(--app-chrome-height) auto 0 0;
+  z-index: calc(var(--z-app-chrome) - 1);
+  width: min(var(--sidebar-expanded-width), 100vw - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-shadow: 4px 0 20px rgb(20 26 34 / 12%);
+  --wails-draggable: no-drag;
+}
+
+:root[data-studio-style] .app .layout--sidebar-drawer .sidebar__section--projects {
+  min-height: 176px;
+}
+
+@media (max-height: 600px) {
+  :root[data-studio-style] .app .layout.layout--sidebar-drawer > .sidebar {
+    padding-block: 6px;
+  }
+  :root[data-studio-style] .app .layout.layout--sidebar-drawer .sidebar :is(.studio-nav-item, .sidebar__new, .sidebar__navitem) {
+    height: 30px;
+    min-height: 30px;
+  }
+  :root[data-studio-style] .app .layout.layout--sidebar-drawer .sidebar__nav {
+    padding-top: 4px;
+    gap: 1px;
+  }
+}

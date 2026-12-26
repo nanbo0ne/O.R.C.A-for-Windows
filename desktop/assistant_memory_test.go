@@ -78,17 +78,14 @@ func TestFinishAssistantMemoryPendingPreservesNewerPendingAndAdvancesCursor(t *t
 }
 
 func TestAssistantMemoryFailedRetryBackoffAndLimit(t *testing.T) {
-	isolateDesktopUserDirs(t)
-	app := NewApp()
-	key := "session.jsonl"
+	app, cfg, _ := auxiliaryFixture(t)
+	key := queueSyntheticMemory(t, app, cfg).SessionPath
 	now := time.Now()
-	item := assistantMemoryPendingItem{
-		SessionPath:   key,
-		Status:        "failed",
-		RetryCount:    1,
-		LastErrorAt:   now.UnixMilli(),
-		LastAttemptAt: now.Add(-time.Minute).UnixMilli(),
-	}
+	item := loadAssistantMemoryPendingFile().Items[key]
+	item.Status = "failed"
+	item.RetryCount = 1
+	item.LastErrorAt = now.UnixMilli()
+	item.LastAttemptAt = now.Add(-time.Minute).UnixMilli()
 	if err := saveAssistantMemoryPendingFile(assistantMemoryPendingFile{Items: map[string]assistantMemoryPendingItem{key: item}}); err != nil {
 		t.Fatal(err)
 	}

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -70,10 +72,10 @@ func TestModelHTTPBuildChannel(t *testing.T) {
 		_, err = collectAuxiliaryText(t.Context(), ch)
 		return err
 	}
-	status.Store(http.StatusTemporaryRedirect)
+	redirects := []int32{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect}
 	if !qaEnabled() {
-		// httpproxy bypasses loopback even for custom proxies. Resolve a
-		// synthetic private IP without dialing it, then check loopback redirects.
+		// The generic client still honors the configured proxy. Local model
+		// requests apply a narrower policy once the destination is known.
 		c, err := netclient.NewModelHTTPClient(spec, netclient.TransportOptions{}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -85,11 +87,29 @@ func TestModelHTTPBuildChannel(t *testing.T) {
 		if u, err := tr.Proxy(httptest.NewRequest("GET", "http://10.1.2.3/v1", nil)); err != nil || u == nil || u.String() != proxy.URL {
 			t.Fatalf("ordinary proxy changed: %v, %v", u, err)
 		}
-		if err := stream(); err == nil || proxied.Load() != 0 || chats.Load() != 1 || redirected.Load() != 1 {
-			t.Fatalf("ordinary chat redirect changed: %v, proxy=%d chat=%d redirects=%d", err, proxied.Load(), chats.Load(), redirected.Load())
+		for i, code := range redirects {
+			status.Store(code)
+			var api *provider.APIError
+			if err := stream(); !provider.ReplayForbidden(err) || !errors.As(err, &api) || api.Status != int(code) {
+				t.Fatalf("%d: expected terminal local chat redirect, got %v", code, err)
+			}
+			if _, err := entry.FetchModelMetadata(t.Context()); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("status %d:", code)) {
+				t.Fatalf("%d: expected local discovery redirect error, got %v", code, err)
+			}
+			n := int32(i + 1)
+			if chats.Load() != n || catalogs.Load() != n || redirected.Load() != 0 || proxied.Load() != 0 {
+				t.Fatalf("%d: chat=%d catalog=%d redirects=%d proxy=%d", code, chats.Load(), catalogs.Load(), redirected.Load(), proxied.Load())
+			}
 		}
-		if _, err := entry.FetchModelMetadata(t.Context()); err != nil || redirected.Load() != 2 || catalogs.Load() != 1 {
-			t.Fatalf("ordinary discovery redirects changed: %v, redirects=%d", err, redirected.Load())
+		status.Store(0)
+		if err := stream(); err != nil {
+			t.Fatal(err)
+		}
+		if models, err := entry.FetchModelMetadata(t.Context()); err != nil || len(models) != 1 || models[0].ID != "synthetic" {
+			t.Fatalf("models=%v, err=%v", models, err)
+		}
+		if n := int32(len(redirects) + 1); chats.Load() != n || catalogs.Load() != n || redirected.Load() != 0 || proxied.Load() != 0 {
+			t.Fatalf("after recovery: chat=%d catalog=%d redirects=%d proxy=%d", chats.Load(), catalogs.Load(), redirected.Load(), proxied.Load())
 		}
 		return
 	}
@@ -102,7 +122,7 @@ func TestModelHTTPBuildChannel(t *testing.T) {
 	title := func() (string, error) {
 		return a.generateTopicTitleWithProvider(tab.WorkspaceRoot, "fixture", "reply", entry.Name+"/"+entry.Model)
 	}
-	for i, code := range []int32{302, 307, 308} {
+	for i, code := range redirects {
 		status.Store(code)
 		if err := stream(); err == nil {
 			t.Fatalf("%d: primary accepted redirect", code)

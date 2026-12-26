@@ -72,6 +72,13 @@ import type {
   WorkspaceView,
 } from "./types";
 
+// Only form requests carry a draft. Settings, model lists and cached views
+// must stay safe to serialize.
+export type ProviderFormInput = ProviderView & {
+  studioDraft?: { create: boolean; key: string };
+  qaDraft?: { create: boolean; key: string };
+};
+
 export interface BrowserTab { id: string; title: string; url: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; error?: string }
 export interface BrowserDownload { id: string; tabId: string; url: string; filename: string; path: string; status: string; phase?: string; error?: string; bytesReceived: number; totalBytes: number; requiresApproval: boolean }
 export interface BrowserUpload { id: string; tabId: string; url: string; origin: string; documentId: string; generation: number; frameId: string; backendNodeId: number; multiple: boolean; accept: string; status: string; error?: string; requiresApproval: boolean }
@@ -182,7 +189,9 @@ export interface WhaleStackSessionCostView {
   wallet?: WhaleStackWalletView;
 }
 
-export interface AppBindings {
+import { validBackgroundTimeout, type StudioJobsBridge } from "./studioJobs";
+
+export interface AppBindings extends StudioJobsBridge {
   BrowserAvailable(): Promise<boolean>;
   GetBrowserState(ownerTabID: string): Promise<BrowserState>;
   BrowserCommand(ownerTabID: string, command: BrowserCommand): Promise<BrowserState>;
@@ -326,10 +335,10 @@ export interface AppBindings {
   SetSubagentModel(ref: string): Promise<void>;
   SetSubagentEffort(level: string): Promise<void>;
   SetAutoPlan(mode: string): Promise<void>;
-  SaveProvider(p: ProviderView): Promise<void>;
+  SaveProvider(p: ProviderFormInput): Promise<void>;
   UpdateProviderModels(name: string, models: string[], defaultModel: string): Promise<void>;
   AddOfficialProviderAccess(kind: string, key: string): Promise<void>;
-  FetchProviderModels(p: ProviderView): Promise<string[]>;
+  FetchProviderModels(p: ProviderFormInput): Promise<string[]>;
   DeleteProvider(name: string): Promise<void>;
   RemoveProviderAccess(name: string): Promise<void>;
   SetProviderKey(apiKeyEnv: string, value: string): Promise<void>;
@@ -390,6 +399,9 @@ export interface AppBindings {
   ApplyUpdate(): Promise<void>;
   OpenDownloadedUpdate(): Promise<void>;
   OpenDownloadPage(): Promise<void>;
+  InspectGatewayModels(address: string, key: string): Promise<import("./onboarding").GatewayCatalog>;
+  ConnectGateway(input: import("./onboarding").GatewayRequest): Promise<import("./onboarding").GatewayConnection>;
+  CancelGatewayCheck(id: string): Promise<boolean>;
   NeedsOnboarding(): Promise<boolean>;
 	GetOnboardingState(): Promise<{ required: boolean; completed: boolean; hasCloudModel: boolean; hasLocalRuntime: boolean; platform: string; providers: ProviderView[] }>;
 	CompleteOnboarding(): Promise<void>;
@@ -735,6 +747,7 @@ function makeMockApp(): AppBindings {
   const scenario = mockScenario();
   const freshMock = scenario === "fresh";
   const runningMock = scenario === "running";
+  let backgroundTimeout = 7200;
   let cancelled = false;
   let pendingAskPreview = false;
   let pendingApprovalPreview = false;
@@ -767,7 +780,7 @@ function makeMockApp(): AppBindings {
     proactiveToolUseEnabled: true,
   };
   let mockAssistantMemorySettings: AssistantMemorySettings = {
-    assistantAutoMemoryEnabled: true,
+    assistantAutoMemoryEnabled: false,
     assistantMemoryRecallEnabled: true,
   };
   const mockSideChats: Record<string, SideChatMessage[]> = {};
@@ -924,6 +937,7 @@ function makeMockApp(): AppBindings {
     trashedSessions.splice(0);
   }
   // Mutable settings so the Settings panel's edits are observable in browser dev.
+  let nextMockProviderSlot = 0;
   const settings: SettingsView = {
     defaultModel: "deepseek",
     automationModel: DEEPSEEK_FLASH_REF,
@@ -992,7 +1006,7 @@ function makeMockApp(): AppBindings {
     desktopThemeStyle: "slate",
 	desktopUIStyle: browserMockUIStyle(),
     closeBehavior: "background",
-    checkUpdates: true,
+    checkUpdates: false,
     expandThinking: false,
     processDisplayMode: "compact",
     activityIndicatorEnabled: true,
@@ -1886,6 +1900,15 @@ function makeMockApp(): AppBindings {
         async BalanceForTab() {
           return this.Balance();
         },
+        async StudioBackgroundTimeout() { return backgroundTimeout; },
+        async SetStudioBackgroundTimeout(seconds) {
+          if (!validBackgroundTimeout(seconds)) throw new Error("Invalid background command time limit");
+          backgroundTimeout = seconds;
+        },
+        async StudioJobsForTab() { return []; },
+        async StudioJobOutput() { throw new Error("background job conversation unavailable"); },
+        async StopStudioJob() { throw new Error("background job conversation unavailable"); },
+        async DisableStudioJobResume() { throw new Error("background job conversation unavailable"); },
         async Jobs() {
           return []; // browser dev mock has no background jobs
         },
@@ -2362,13 +2385,18 @@ function makeMockApp(): AppBindings {
     async SetAutoPlan(mode: string) {
       settings.autoPlan = mode;
     },
-    async SaveProvider(p: ProviderView & { qaDraft?: unknown }) {
-      if (p.qaDraft) {
-        p = { ...p };
-        delete p.qaDraft;
-      }
+    async SaveProvider({ studioDraft, qaDraft, ...p }: ProviderFormInput) {
       p.added = true;
       const i = settings.providers.findIndex((x) => x.name === p.name);
+      if (studioDraft || qaDraft) {
+        if (p.keyless) {
+          p.apiKeyEnv = "";
+          p.keySet = false;
+        } else if (studioDraft?.key || qaDraft?.key) {
+          p.apiKeyEnv = studioDraft ? "ORCA_STUDIO_MANUAL_MOCK_" + ++nextMockProviderSlot : p.apiKeyEnv || "QA_MOCK_" + ++nextMockProviderSlot;
+          p.keySet = true;
+        }
+      }
       if (i >= 0) settings.providers[i] = p;
       else settings.providers.push(p);
     },
@@ -2383,9 +2411,9 @@ function makeMockApp(): AppBindings {
       if (i >= 0) settings.providers[i] = { ...settings.providers[i], ...next, keySet: next.keySet || settings.providers[i].keySet };
       else settings.providers.push(next);
     },
-    async FetchProviderModels(p: ProviderView) {
+    async FetchProviderModels(p: ProviderFormInput) {
       if (!p.baseUrl.trim()) throw new Error(t("settings.fetchModelsMissingBaseUrl"));
-      if (!p.apiKeyEnv.trim()) throw new Error(t("settings.fetchModelsMissingKeyEnv"));
+      if (!p.keyless && !p.apiKeyEnv.trim() && !p.studioDraft?.key && !p.qaDraft?.key) throw new Error(t("settings.fetchModelsMissingKeyEnv"));
       await delay(350);
       if (isOfficialDeepSeekProvider(p)) return mockModelCatalog.map((model) => model.model);
       if (p.baseUrl.includes("mimo") || p.baseUrl.includes("xiaomimimo")) return ["mimo-v2.5", "mimo-v2.5-pro"];
@@ -2688,8 +2716,11 @@ function makeMockApp(): AppBindings {
     },
     // Dev seam: drives the overlay flow in the browser until ConnectKey sets the
     // key. Matches ConnectKey on apiKeyEnv so the two stay in sync.
+    async InspectGatewayModels() { return { code: "disabled", models: [], baseUrl: "" }; },
+    async ConnectGateway() { return { code: "disabled", reference: "", baseUrl: "", elapsedMs: 0, applied: false }; },
+    async CancelGatewayCheck() { return false; },
     async NeedsOnboarding() {
-      return !settings.providers.find((p) => p.apiKeyEnv === "DEEPSEEK_API_KEY")?.keySet;
+      return (await this.GetOnboardingState()).required;
     },
     async GetOnboardingState() {
       return { required: false, completed: true, hasCloudModel: true, hasLocalRuntime: false, platform: "browser", providers: settings.providers };

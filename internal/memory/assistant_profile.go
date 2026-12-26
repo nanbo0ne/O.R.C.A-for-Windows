@@ -43,7 +43,9 @@ func EnsureCanonicalAssistantStore(userDir string) (Store, error) {
 		return dest, err
 	}
 	for _, project := range projects {
-		if !project.IsDir() {
+		// Only migrate old stores. A new workspace-scoped profile is not
+		// consent to merge its notes into the shared assistant identity.
+		if !project.IsDir() || strings.HasPrefix(project.Name(), workspacePrefix) {
 			continue
 		}
 		legacy := Store{Dir: filepath.Join(legacyRoot, project.Name(), "assistant-memory")}

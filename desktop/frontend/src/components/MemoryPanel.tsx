@@ -625,10 +625,9 @@ export function MemoryPanel({
 export function MemorySettingsPage({ assistantMemoryEnabled = false }: { assistantMemoryEnabled?: boolean }) {
 	const t = useT();
 	const [view, setView] = useState<MemoryView | null>(null);
-	const [assistantSettings, setAssistantSettings] = useState<AssistantMemorySettings>({
-		assistantAutoMemoryEnabled: true,
-		assistantMemoryRecallEnabled: true,
-	});
+	const [assistantSettings, setAssistantSettings] = useState<AssistantMemorySettings | null>(null);
+	const [assistantLoadError, setAssistantLoadError] = useState("");
+	const [retrySettings, setRetrySettings] = useState(0);
 	const [note, setNote] = useState("");
 	const [scope, setScope] = useState("");
 	const [editingPath, setEditingPath] = useState<string | null>(null);
@@ -652,19 +651,31 @@ export function MemorySettingsPage({ assistantMemoryEnabled = false }: { assista
 	useEffect(() => { void reload(); }, [reload]);
 	useEffect(() => {
 		if (!assistantMemoryEnabled) return;
-		void app.GetAssistantMemorySettings().then(setAssistantSettings).catch(() => undefined);
-	}, [assistantMemoryEnabled]);
+		let current = true;
+		setAssistantSettings(null);
+		setAssistantLoadError("");
+		void app.GetAssistantMemorySettings().then(settings => {
+			if (current) setAssistantSettings(settings);
+		}).catch(err => {
+			if (current) setAssistantLoadError(errorMessage(err));
+		});
+		return () => { current = false; };
+	}, [assistantMemoryEnabled, retrySettings]);
 
 	const updateAssistantSettings = useCallback(async (patch: Partial<AssistantMemorySettings>) => {
+		if (!assistantSettings || busy) return;
 		const next = { ...assistantSettings, ...patch };
-		setAssistantSettings(next);
+		setBusy(true);
+		setAssistantLoadError("");
 		try {
 			await app.SetAssistantMemorySettings(next);
+			setAssistantSettings(next);
 		} catch (err) {
-			setError(errorMessage(err));
-			void app.GetAssistantMemorySettings().then(setAssistantSettings).catch(() => undefined);
+			setAssistantLoadError(errorMessage(err));
+		} finally {
+			setBusy(false);
 		}
-	}, [assistantSettings]);
+	}, [assistantSettings, busy]);
 
 	const clearAssistantMemories = useCallback(async () => {
 		if (busy) return;
@@ -842,7 +853,8 @@ export function MemorySettingsPage({ assistantMemoryEnabled = false }: { assista
 					</span>
 					<input
 						type="checkbox"
-						checked={assistantSettings.assistantAutoMemoryEnabled}
+						disabled={busy || !assistantSettings}
+						checked={assistantSettings?.assistantAutoMemoryEnabled ?? false}
 						onChange={(e) => void updateAssistantSettings({ assistantAutoMemoryEnabled: e.target.checked })}
 					/>
 				</label>
@@ -853,10 +865,17 @@ export function MemorySettingsPage({ assistantMemoryEnabled = false }: { assista
 					</span>
 					<input
 						type="checkbox"
-						checked={assistantSettings.assistantMemoryRecallEnabled}
+						disabled={busy || !assistantSettings}
+						checked={assistantSettings?.assistantMemoryRecallEnabled ?? false}
 						onChange={(e) => void updateAssistantSettings({ assistantMemoryRecallEnabled: e.target.checked })}
 					/>
 				</label>
+				{assistantLoadError && <div className="mem-error" role="alert">
+					{assistantLoadError}
+					<button className="btn btn--small" type="button" disabled={busy} onClick={() => setRetrySettings(n => n + 1)}>
+						{t("settings.retryLoad")}
+					</button>
+				</div>}
 			</section>}
 
 			<div className="settings-subtabs" role="tablist" aria-label={t("settings.tab.memory")}>

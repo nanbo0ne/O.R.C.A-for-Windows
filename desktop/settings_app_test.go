@@ -277,8 +277,11 @@ func TestSetDesktopCheckUpdatesPersistsToUserConfig(t *testing.T) {
 	isolateDesktopUserDirs(t)
 
 	app := NewApp()
-	if !app.Settings().CheckUpdates {
-		t.Fatal("Settings().CheckUpdates default = false, want true")
+	if app.Settings().CheckUpdates {
+		t.Fatal("updates must be opt-in on a clean profile")
+	}
+	if err := app.SetDesktopCheckUpdates(true); err != nil || !app.Settings().CheckUpdates {
+		t.Fatalf("explicit update opt-in not saved: %v", err)
 	}
 	if err := app.SetDesktopCheckUpdates(false); err != nil {
 		t.Fatalf("SetDesktopCheckUpdates: %v", err)

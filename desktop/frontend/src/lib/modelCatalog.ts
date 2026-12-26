@@ -38,6 +38,15 @@ export function modelDisplayLabel(ref: string, fallback?: string, officialIdenti
   return fallback?.trim() || ref.slice(ref.indexOf("/") + 1);
 }
 
+// Keep the credential source visible even when two providers use one model ID.
+export function modelSelectionLabel(ref: string, label: string): string {
+  const separator = ref.indexOf("/");
+  if (separator < 1 || !label) return label;
+  const source = ref.slice(0, separator);
+  if (label.startsWith(source + "/") || label.startsWith(source + " · ")) return label;
+  return source + " · " + label;
+}
+
 type ProviderIdentity = Pick<ProviderView, "name" | "kind" | "baseUrl" | "builtIn">;
 
 export function isOfficialDeepSeekProvider(provider?: ProviderIdentity): boolean {

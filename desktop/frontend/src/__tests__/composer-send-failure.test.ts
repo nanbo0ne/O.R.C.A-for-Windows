@@ -121,6 +121,20 @@ for (const nextText of ["", "original request", "new draft"]) {
 }
 check(composerSource.includes("submittingRef.current = true;\n    cancelledSubmissionRef.current = false;"), "each new submission resets its cancellation marker");
 
+{
+  const snapshot = { ...baseDraft, attachments: [{ path: "fixture.png" }] };
+  const submittingRef = { current: false };
+  let connections = 0;
+  const submit = callback(submitCallback, {
+    disabled: false, running: false, promptModeSwitching: false, submittingRef,
+    onNeedModel: () => { connections++; },
+    text: snapshot.text, attachments: snapshot.attachments, draftSnapshotRef: { current: snapshot },
+  });
+  await submit();
+  check(connections === 1 && !submittingRef.current, "unconfigured send opens connections without taking the send lock");
+  check(snapshot.text === baseDraft.text && snapshot.attachments.length === 1, "connection setup preserves text and attachments");
+}
+
 for (const failure of [new Error("synthetic preparation failure"), "网页接入尚未打开"]) {
   const submittingRef = { current: false };
   const cancelledSubmissionRef = { current: true };
@@ -129,7 +143,7 @@ for (const failure of [new Error("synthetic preparation failure"), "网页接入
   const submittingStates: boolean[] = [];
   let rejected = false;
   const submit = callback(submitCallback, {
-    disabled: false, running: false, promptModeSwitching: false,
+    disabled: false, running: false, promptModeSwitching: false, onNeedModel: undefined,
     submittingRef, cancelledSubmissionRef, text: snapshot.text,
     pendingPaste: 0, attachments: [], workspaceRefs: [], sessionRefs: snapshot.sessionRefs,
     goalModeOn: false, activeGoal: "", draftSnapshotRef: { current: snapshot },

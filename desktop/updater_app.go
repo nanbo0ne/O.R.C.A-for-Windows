@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/desktop/computeruse"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/desktop/internal/update"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/control"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool/hosttools"
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -24,11 +27,24 @@ type pendingDesktopUpdate struct {
 
 func (a *App) Version() string { return version }
 
+// The frontend schedules startup and periodic checks from this wire flag.
+// Both the timer and the manual button use CheckUpdate(), so gating the
+// request itself would also disable the user's explicit one-shot action.
+func (v SettingsView) MarshalJSON() ([]byte, error) {
+	type wireSettings SettingsView
+	v.CheckUpdates = v.CheckUpdates && disabledDesktopUpdateReason() == "" && desktopBackgroundChoices().CheckUpdates
+	return json.Marshal(wireSettings(v))
+}
+
 func (a *App) CheckUpdate() (*UpdateInfo, error) {
+	return a.checkUpdateWithClient(httpClient)
+}
+
+func (a *App) checkUpdateWithClient(newClient func() (*http.Client, error)) (*UpdateInfo, error) {
 	if reason := disabledDesktopUpdateReason(); reason != "" {
 		return &UpdateInfo{Current: version, Err: reason}, nil
 	}
-	client, err := httpClient()
+	client, err := newClient()
 	if err != nil {
 		return nil, err
 	}
@@ -302,17 +318,20 @@ func (a *App) updateIdleCheck() error {
 		return errors.New("请等待已准入工作完成后再安装")
 	}
 	a.mu.RLock()
-	tabs := make([]*WorkspaceTab, 0, len(a.tabs))
+	controllers := make([]*control.Controller, 0, len(a.tabs))
 	for _, tab := range a.tabs {
 		if tab.runtimeReconfiguring || len(tab.pendingRuntimeSubmits) > 0 {
 			a.mu.RUnlock()
 			return errors.New("请等待排队任务和运行时切换完成后再安装")
 		}
-		tabs = append(tabs, tab)
+		if tab.Ctrl != nil {
+			controllers = append(controllers, tab.Ctrl)
+		}
 	}
 	a.mu.RUnlock()
-	for _, tab := range tabs {
-		if tab.Ctrl != nil && (tab.Ctrl.Running() || len(tab.Ctrl.Jobs()) > 0) {
+	for _, ctrl := range controllers {
+		// Cancellation removes a job from the status bar before its worker exits.
+		if ctrl.Running() || ctrl.HasActiveExecutions() {
 			return errors.New("请等待当前回合和后台任务结束后再安装")
 		}
 	}

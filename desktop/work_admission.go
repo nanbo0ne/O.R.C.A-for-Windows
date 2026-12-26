@@ -65,6 +65,19 @@ func (a *App) acquireUpdateWorkBarrier() (func(bool), error) {
 	}, nil
 }
 
+func (a *App) checkModelAdmission(tab *WorkspaceTab, input string) error {
+	switch strings.TrimSpace(input) {
+	case "/new", "/clear":
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if tab.Ctrl != nil && tab.Ctrl.ModelUnavailable() {
+		return errDesktopModelNotConnected
+	}
+	return nil
+}
+
 // Resolve an implicit /new target before identity admission can block.
 func (a *App) pinNewSessionTab(tabID, input string) string {
 	if strings.TrimSpace(tabID) == "" && strings.TrimSpace(input) == "/new" {
@@ -130,7 +143,7 @@ func (r *slashNewSession) validateLocked(tab *WorkspaceTab, ctrl *control.Contro
 		ctrl.TurnStatus().TurnID != r.turnID {
 		return errors.New("conversation changed before /new could run; try again")
 	}
-	if len(ctrl.Jobs()) != 0 {
+	if ctrl.HasActiveExecutions() {
 		return errors.New("finish or stop background jobs before starting a new session")
 	}
 	return nil

@@ -12,8 +12,8 @@ func TestDesktopUpdatePreferenceMigration(t *testing.T) {
 	disabled := false
 	legacy.Desktop.CheckUpdates = &disabled
 	normalizeDesktopUpdatePreference(legacy)
-	if legacy.ConfigVersion != 3 || !legacy.DesktopCheckUpdates() {
-		t.Fatalf("V2 update migration = version %d, enabled %v; want 3,true before the V4 vision migration", legacy.ConfigVersion, legacy.DesktopCheckUpdates())
+	if legacy.ConfigVersion != 3 || legacy.DesktopCheckUpdates() {
+		t.Fatalf("V2 update migration = version %d, enabled %v; want 3,false before the V4 vision migration", legacy.ConfigVersion, legacy.DesktopCheckUpdates())
 	}
 
 	v3 := Default()
@@ -25,8 +25,8 @@ func TestDesktopUpdatePreferenceMigration(t *testing.T) {
 	}
 
 	fresh := Default()
-	if fresh.ConfigVersion != 12 || !fresh.DesktopCheckUpdates() || fresh.DesktopUIScale() != 0 || !fresh.Desktop.ActivityIndicator {
-		t.Fatalf("fresh default = version %d, updates %v, scale %d, activity %v; want 12,true,0,true", fresh.ConfigVersion, fresh.DesktopCheckUpdates(), fresh.DesktopUIScale(), fresh.Desktop.ActivityIndicator)
+	if fresh.ConfigVersion != 12 || fresh.DesktopCheckUpdates() || fresh.DesktopUIScale() != 0 || !fresh.Desktop.ActivityIndicator {
+		t.Fatalf("fresh default = version %d, updates %v, scale %d, activity %v; want 12,false,0,true", fresh.ConfigVersion, fresh.DesktopCheckUpdates(), fresh.DesktopUIScale(), fresh.Desktop.ActivityIndicator)
 	}
 	if err := fresh.SetDesktopUIScale(85); err != nil || fresh.DesktopUIScale() != 0 || fresh.Desktop.UIScale != 0 {
 		t.Fatalf("legacy manual scale was not ignored: err=%v scale=%d stored=%d", err, fresh.DesktopUIScale(), fresh.Desktop.UIScale)
@@ -39,8 +39,18 @@ func TestDesktopUpdatePreferenceMigrationPersistsOptOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := LoadForEdit(path)
-	if cfg.ConfigVersion != 12 || !cfg.DesktopCheckUpdates() || !cfg.Desktop.ActivityIndicator {
+	if cfg.ConfigVersion != 12 || cfg.DesktopCheckUpdates() || !cfg.Desktop.ActivityIndicator {
 		t.Fatalf("loaded V2 config = version %d, enabled %v", cfg.ConfigVersion, cfg.DesktopCheckUpdates())
+	}
+	if err := cfg.SetDesktopCheckUpdates(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SaveToScope(path, RenderScopeUser); err != nil {
+		t.Fatal(err)
+	}
+	cfg = LoadForEdit(path)
+	if !cfg.DesktopCheckUpdates() {
+		t.Fatal("explicit opt-in was lost after reload")
 	}
 	if err := cfg.SetDesktopCheckUpdates(false); err != nil {
 		t.Fatal(err)

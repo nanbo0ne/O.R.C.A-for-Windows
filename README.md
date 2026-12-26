@@ -1,19 +1,19 @@
 [English](README.en.md) | **简体中文**
 
-# O.R.C.A. 3.0.26
+# O.R.C.A. 4.0.0
 
 **O.R.C.A.**（**Open Reasoning & Computing Agent**）是面向真实工作的开源 AI 工作区：把模型对话、助手、编程、研究、文件与图片、工程工具、记忆和自动化放在同一个可暂停、可检查、可恢复的应用里。
 
-> 桌面版 3.0.26 在发送首条消息后才把新对话列入侧栏，并修复了同时使用账号和自定义 API 时的模型恢复问题。
+> O.R.C.A. Studio 4.0.0 支持后台任务完成后自动继续、搜索并批量接入模型，以及离线输入补全。
 >
-> [双语发布说明](docs/releases/desktop-v3.0.26.md) · [构建清单](docs/build/desktop-v3.0.26.md) · [发布验收记录](docs/audits/desktop-v3.0.26-verification.md)
+> [双语发布说明](docs/releases/desktop-v4.0.0.md) · [构建清单](docs/build/desktop-v4.0.0.md) · [发布验收记录](docs/audits/desktop-v4.0.0-verification.md)
 
-## 这次更新：草稿与对话恢复
+## 这次更新：O.R.C.A. Studio
 
-新建会话后，如果还没发送就切走，侧栏不会多出一条“新的会话”。写了一半的内容可以从“新建会话”中的“继续草稿”找回。在独立工作区和项目里，第一条消息被接受后，对话才进入列表。
-
-- **按原来源恢复模型。** 账号和自定义 API 可以同时使用。即使两边有同名模型，已有对话也不会被悄悄切到另一个来源。原模型暂时不可用时，仍可查看已保存的对话，选定可用模型后再继续。
-- **修正显示和切换。** 账号菜单不再被分隔线盖住，长邮箱限制在菜单内。侧边聊天支持 Markdown，切换对话时后台网页不再抢占当前面板。
+- **后台任务。** 指定耗时命令在后台执行后，等待这批命令时无需模型反复查询。命令完成、失败或超时后，仍有效的原会话可自动继续。可查看输出、取消自动继续或停止进程。运行期间请保持应用与电脑开启。
+- **模型接入。** 在「设置 → 模型 → 接入」登录鲸栈，或添加自己的 API。搜索并勾选模型，手填未列出的 ID，调整顺序后保存。快速接入仅验证指定模型的工具调用和结果回传，可能产生少量费用。手动保存不代表验证通过。
+- **工具和长对话。** 按实际可用工具组织指引，改进批处理、命令回执、长输出回读、上下文整理和记忆隔离。主控对话保留独立权限边界。
+- **离线输入补全。** Tab 采纳灰字，Esc 忽略。未发送的草稿不会为了补全而上传。可从输入框加号菜单关闭。
 
 工具权限仍按当前会话执行。可用工具及识图能力取决于所选模型、配置和授权。
 
@@ -23,11 +23,11 @@
 
 | 平台 | 包 | 说明 |
 | --- | --- | --- |
-| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
-| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-macos-universal.dmg) | Intel 与 Apple Silicon；托管本地 AI 与电脑操控暂时禁用 |
-| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu；需要匹配的 WebKitGTK 运行库，托管本地 AI 与电脑操控暂时禁用 |
+| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
+| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel 与 Apple Silicon；托管本地 AI 与电脑操控暂时禁用 |
+| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu；需要匹配的 WebKitGTK 运行库，托管本地 AI 与电脑操控暂时禁用 |
 
-- [3.0.26 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v3.0.26)
+- [4.0.0 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.0)
 - 下载时核对版本、平台与文件名。
 - Windows 发布者签名与 macOS 公证限制延续：Windows 包未作 Authenticode 发布者签名，macOS 包未公证。Minisign 用于更新完整性校验，不等于操作系统发布者认证。
 - 不要在文档提交 API key；正式包不内置任何供应商密钥。
@@ -199,7 +199,7 @@ wails build
 | 白屏或窗口异常 | WebView2/WebKitGTK/GTK 版本、GPU 驱动、Modern/Classic 选择；先重启并收集日志，再判断是否为原生问题 |
 | 更新器无响应 | 先访问主 manifest，再检查 GitHub 回退、签名/版本字段和系统代理；Windows 手动下载并退出安装，不要期待后台安装 |
 
-构建方式见[构建清单](docs/build/desktop-v3.0.26.md)；验收记录见[详细验收记录](docs/audits/desktop-v3.0.26-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
+构建方式见[构建清单](docs/build/desktop-v4.0.0.md)；验收记录见[详细验收记录](docs/audits/desktop-v4.0.0-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
 
 ## 许可
 

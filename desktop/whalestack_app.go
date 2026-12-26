@@ -129,14 +129,18 @@ func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http
 			view.ModelContextWindows[model.ID] = model.Context
 		}
 	}
-	tab := a.activeTab()
+	var tab *WorkspaceTab
+	if attempt.target != nil {
+		tab = attempt.target.tab
+	}
 	var chooseForEmptyTab bool
 	if tab != nil {
 		a.mu.RLock()
 		tabRef, ctrl := tab.model, tab.Ctrl
+		fresh := ctrl == nil && tab.draft && tab.SessionPath == ""
 		a.mu.RUnlock()
 		// A login must not transfer an existing transcript or interrupt a turn.
-		if unusedAccountTab(ctrl) {
+		if fresh || unusedAccountTab(ctrl) {
 			if prior, loadErr := config.LoadForRoot(tab.WorkspaceRoot); loadErr == nil {
 				entry, available := prior.ResolveModel(tabRef)
 				chooseForEmptyTab = !available || !whaleSelectableProvider(entry)
@@ -147,7 +151,7 @@ func (a *App) completeWhaleStackSignIn(attempt *whaleSignInAttempt, client *http
 		return ProviderView{}, err
 	}
 	if chooseForEmptyTab && tab != nil {
-		if err := a.setModelForTab(tab.ID, whaleStackProvider+"/"+models[0], true); err != nil {
+		if err := a.applyTabModel(tab.ID, whaleStackProvider+"/"+models[0], true, attempt.target); err != nil {
 			a.noticeForTab(tab.ID, "鲸栈已登录，请在模型菜单选择账号下的模型")
 		}
 	}
@@ -194,7 +198,9 @@ func (a *App) persistWhaleSignIn(attempt *whaleSignInAttempt, session whaleStack
 			}
 		}
 	}
-	if err := applyProviderView(cfg, view); err != nil {
+	// The verified account owns this reserved slot. The manual editor's
+	// applyProviderView deliberately rejects it, even on first sign-in.
+	if err := upsertProviderView(cfg, view); err != nil {
 		return err
 	}
 	if preserveDefault {

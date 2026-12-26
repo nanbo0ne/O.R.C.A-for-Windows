@@ -19,6 +19,7 @@ import (
 
 	fileenc "github.com/nanbo0ne/O.R.C.A-for-Windows/internal/fileutil/encoding"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/jobs"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/proc"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/sandbox"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/tool"
 )
@@ -141,7 +142,7 @@ func (b bash) resolved() sandbox.Shell {
 }
 
 func (bash) Schema() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"run_in_background":{"type":"boolean","description":"Run detached: returns a job id immediately and keeps running across turns (no foreground timeout). Use for servers, watchers, or work independent of the current answer. Read new output with bash_output, wait for it with wait, stop it with kill_shell. If the current answer depends on this command, do not finalize after starting it; call wait first."}},"required":["command"]}`)
+	return json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"run_in_background":{"type":"boolean","description":"Run detached, returning a job id. For finite noninteractive work. The host may suspend this turn until completion. Read captured output with bash_output, stop with kill_shell."}},"required":["command"]}`)
 }
 
 // ReadOnly is false: bash's effect cannot be inferred from args (rm, curl,
@@ -178,21 +179,12 @@ func (b bash) Execute(ctx context.Context, args json.RawMessage) (string, error)
 		if !ok {
 			return "", fmt.Errorf("background execution is not available in this context")
 		}
-		workDir := b.workDir
-		// The job runs under the manager's session context (no foreground timeout), so it
-		// survives this turn; its combined output streams to the job buffer.
-		job, err := jm.Start("bash", commandPreview(command), func(jobCtx context.Context, out io.Writer) (string, error) {
-			cmd := exec.CommandContext(jobCtx, argv[0], argv[1:]...)
-			cmd.Dir = workDir
-			cmd.Env = cmdEnv
-			setKillTree(cmd)
-			cmd.WaitDelay = bashWaitDelay
-			stream := &bashStream{dst: out, left: bashOutputBytes}
-			cmd.Stdout = stream
-			cmd.Stderr = stream
-			runErr := cmd.Run()
-			reapTree(cmd) // reap process-group stragglers the job left running (#3702)
-			return "", runErr
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir, cmd.Env = b.workDir, cmdEnv
+		proc.HideWindow(cmd)
+		timeout := jm.CommandTimeout(b.timeout)
+		job, err := jm.StartIfActive(ctx, "bash", sh.Kind.String(), func(jobCtx context.Context, out io.Writer) (string, error) {
+			return "", runDetached(jobCtx, cmd, timeout, out)
 		})
 		if err != nil {
 			return "", err
@@ -485,18 +477,6 @@ func hasUnquotedSeq(s, seq string) bool {
 		}
 	}
 	return false
-}
-
-// commandPreview is a short single-line label for a background bash job, surfaced
-// in the status bar and completion notices.
-func commandPreview(cmd string) string {
-	cmd = strings.TrimSpace(strings.ReplaceAll(cmd, "\n", " "))
-	const max = 48
-	r := []rune(cmd)
-	if len(r) > max {
-		return string(r[:max]) + "…"
-	}
-	return cmd
 }
 
 func bashCommandEnv(ctx context.Context) []string {

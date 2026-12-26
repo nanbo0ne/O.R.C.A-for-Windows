@@ -11,7 +11,6 @@
 package openai
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -20,7 +19,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -139,7 +137,7 @@ func New(cfg provider.Config) (provider.Provider, error) {
 
 func newHTTPClient(cfg provider.Config) (*http.Client, error) {
 	spec, _ := cfg.Extra["proxy_spec"].(netclient.ProxySpec)
-	return netclient.NewModelHTTPClient(spec, netclient.TransportOptions{
+	return netclient.NewModelEndpointClient(spec, netclient.TransportOptions{
 		DialTimeout:           30 * time.Second,
 		KeepAlive:             30 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
@@ -221,7 +219,9 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+		if strings.TrimSpace(c.apiKey) != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
 		httpReq.Header.Set("Accept", "text/event-stream")
 		return httpReq, nil
 	}
@@ -236,10 +236,13 @@ func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provi
 }
 
 func (c *client) requestError(err error) error {
+	var apiErr *provider.APIError
+	if errors.As(err, &apiErr) && apiErr.Status >= 300 && apiErr.Status < 400 {
+		return provider.NoRequestReplay(err)
+	}
 	if endpointErr := provider.ClassifyEndpointError(err, "openai", c.baseURL+"/chat/completions"); endpointErr != nil {
 		return endpointErr
 	}
-	var apiErr *provider.APIError
 	if c.deepseek && errors.As(err, &apiErr) &&
 		(apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity) &&
 		strings.Contains(strings.ToLower(apiErr.Body), "reasoning_content") {
@@ -444,11 +447,8 @@ func (c *client) buildRequest(req provider.Request) chatRequest {
 	return out
 }
 
-// readStream parses one SSE response into chunks: text deltas stream live,
-// tool-call fragments accumulate by index and emit complete on [DONE], and a
-// ChunkToolCallStart fires the moment a call's name is known. It returns whether
-// any model output was forwarded (so the caller can decide a replay is safe) and
-// the first fatal error - a nil error means the stream reached [DONE].
+// readStream handles SSE and servers that return a whole chat completion.
+// Observed model output, including buffered tool fragments, precludes replay.
 func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<- provider.Chunk) (emitted bool, _ error) {
 	defer resp.Body.Close()
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -518,40 +518,50 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		}
 	}
 
-	acc := map[int]*provider.ToolCall{}
-	started := map[int]bool{}
-	var order []int
+	tools := pendingTools{}
 	var lastFinishReason string
 	var sawDone bool
 	var think thinkSplitter
 
-	scanner := bufio.NewScanner(streamActivityReader{Reader: resp.Body, activity: activity})
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || !strings.HasPrefix(line, "data:") {
-			continue
+	frames := newCompletionFrames(streamActivityReader{Reader: resp.Body, activity: activity})
+	for {
+		data, err := frames.next()
+		if ctx.Err() != nil {
+			return emitted, context.Cause(ctx)
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
+		if err != nil {
+			return emitted, fmt.Errorf("%s: read stream: %w", c.name, err)
+		}
+		if data == nil {
+			break
+		}
+		if !frames.errorEvent && bytes.Equal(data, []byte("[DONE]")) {
 			sawDone = true
 			break
 		}
 
 		var sr streamResponse
-		if err := json.Unmarshal([]byte(data), &sr); err != nil {
+		if err := json.Unmarshal(data, &sr); err != nil {
 			return emitted, fmt.Errorf("%s: decode stream: %w", c.name, err)
 		}
-		if sr.Error != nil {
-			err := fmt.Errorf("%s: %s", c.name, sr.Error.Message)
-			if c.deepseek && strings.Contains(strings.ToLower(sr.Error.Message), "reasoning_content") {
+		if message := sr.errorMessage(frames.errorEvent); message != "" {
+			err := fmt.Errorf("%s: %s", c.name, message)
+			if c.deepseek && strings.Contains(strings.ToLower(message), "reasoning_content") {
 				return emitted, &provider.ReasoningHistoryError{Provider: c.name, MessageIndex: -1, Err: err}
 			}
 			return emitted, err
 		}
+		if frames.whole {
+			if len(sr.Choices) == 0 || sr.Choices[0].Message == nil {
+				return emitted, fmt.Errorf("%s: missing chat completion message", c.name)
+			}
+			sawDone = true
+		}
 		if len(sr.Choices) > 0 && sr.Choices[0].FinishReason != nil && *sr.Choices[0].FinishReason != "" {
 			lastFinishReason = *sr.Choices[0].FinishReason
+			if lastFinishReason == "error" {
+				return emitted, fmt.Errorf("%s: completion ended with error", c.name)
+			}
 		}
 		if sr.Usage != nil {
 			u := normaliseUsage(sr.Usage)
@@ -565,60 +575,56 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 			continue
 		}
 
-		delta := sr.Choices[0].Delta
-		if delta.ReasoningContent != nil {
+		choice := sr.Choices[0]
+		delta := choice.Delta
+		if choice.Message != nil {
+			if delta != nil {
+				return emitted, fmt.Errorf("%s: invalid chat completion message", c.name)
+			}
+			delta = choice.Message
+		}
+		if delta == nil {
+			continue
+		}
+		if delta.Role != "" && delta.Role != "assistant" {
+			return emitted, fmt.Errorf("%s: unexpected chat completion role", c.name)
+		}
+		reasoning := delta.reasoning()
+		if reasoning != nil {
 			emitted = true
-			if !emit(provider.Chunk{Type: provider.ChunkReasoning, Text: *delta.ReasoningContent}) {
+			if !emit(provider.Chunk{Type: provider.ChunkReasoning, Text: *reasoning}) {
 				return emitted, context.Cause(ctx)
 			}
 		}
 		if delta.Content != "" {
+			emitted = true // a partial think tag can still be buffered
 			r, txt := think.push(delta.Content)
-			if r != "" {
-				emitted = true
+			// llama.cpp deepseek-legacy can return the same block in both fields.
+			if r != "" && (reasoning == nil || r != *reasoning) {
 				if !emit(provider.Chunk{Type: provider.ChunkReasoning, Text: r}) {
 					return emitted, context.Cause(ctx)
 				}
 			}
 			if txt != "" {
-				emitted = true
 				if !emit(provider.Chunk{Type: provider.ChunkText, Text: txt}) {
 					return emitted, context.Cause(ctx)
 				}
 			}
 		}
-		for _, tc := range delta.ToolCalls {
-			cur, ok := acc[tc.Index]
-			if !ok {
-				cur = &provider.ToolCall{}
-				acc[tc.Index] = cur
-				order = append(order, tc.Index)
+		for pos, tc := range delta.ToolCalls {
+			emitted = true
+			start, err := tools.add(tc, pos, choice.Message != nil)
+			if err != nil {
+				return emitted, fmt.Errorf("%s: %w", c.name, err)
 			}
-			if tc.ID != "" {
-				cur.ID = tc.ID
-			}
-			if tc.Function.Name != "" {
-				cur.Name = tc.Function.Name
-			}
-			cur.Arguments += tc.Function.Arguments
-			// Signal the call's start the moment its name is known, so a frontend
-			// can show the tool card immediately rather than only after its
-			// (possibly large) arguments finish streaming.
-			if !started[tc.Index] && cur.Name != "" {
-				started[tc.Index] = true
-				emitted = true
-				if !emit(provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: cur.ID, Name: cur.Name}}) {
-					return emitted, context.Cause(ctx)
-				}
+			if start != nil && !emit(provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: start}) {
+				return emitted, context.Cause(ctx)
 			}
 		}
 	}
 
 	if ctx.Err() != nil {
 		return emitted, context.Cause(ctx)
-	}
-	if err := scanner.Err(); err != nil {
-		return emitted, fmt.Errorf("%s: read stream: %w", c.name, err)
 	}
 	// A proxy that idle-closes with a clean FIN ends the scan with no error. Without
 	// this check the turn would be committed as complete - including half-streamed
@@ -640,15 +646,16 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		}
 	}
 
-	sort.Ints(order)
+	order, err := tools.complete(lastFinishReason)
+	if err != nil {
+		return emitted, fmt.Errorf("%s: %w", c.name, err)
+	}
 	for _, idx := range order {
-		tc := acc[idx]
-		if tc.ID == "" {
-			// Some OpenAI-compatible gateways stream tool calls by index with no id.
-			// Synthesize a stable one so the result can be paired back to its call -
-			// an empty tool_call_id collapses multi-tool turns downstream.
-			tc.ID = fmt.Sprintf("call_%d", idx)
+		cur := tools[idx]
+		if !cur.started && !emit(provider.Chunk{Type: provider.ChunkToolCallStart, ToolCall: &provider.ToolCall{ID: cur.id, Name: cur.name}}) {
+			return emitted, context.Cause(ctx)
 		}
+		tc := &provider.ToolCall{ID: cur.id, Name: cur.name, Arguments: cur.args.String()}
 		if !emit(provider.Chunk{Type: provider.ChunkToolCall, ToolCall: tc}) {
 			return emitted, context.Cause(ctx)
 		}
@@ -791,28 +798,12 @@ type chatFunction struct {
 }
 
 type chatToolCall struct {
-	Index    int    `json:"index"`
 	ID       string `json:"id,omitempty"`
 	Type     string `json:"type,omitempty"`
 	Function struct {
 		Name      string `json:"name,omitempty"`
 		Arguments string `json:"arguments,omitempty"`
 	} `json:"function"`
-}
-
-type streamResponse struct {
-	Choices []struct {
-		Delta struct {
-			Content          string         `json:"content"`
-			ReasoningContent *string        `json:"reasoning_content"`
-			ToolCalls        []chatToolCall `json:"tool_calls"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *wireUsage `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-	} `json:"error"`
 }
 
 // wireUsage covers both DeepSeek's top-level cache fields and the

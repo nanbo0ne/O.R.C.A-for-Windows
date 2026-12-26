@@ -1,19 +1,19 @@
 **English** | [简体中文](README.md)
 
-# O.R.C.A. 3.0.26
+# O.R.C.A. 4.0.0
 
 **O.R.C.A.** (**Open Reasoning & Computing Agent**) is an open-source workspace for real work. It brings model conversations, Assistant, Coding, research, files and images, engineering tools, memory, and automation into one pausable, inspectable, recoverable application.
 
-> Desktop 3.0.26 lists a new conversation after its first message and fixes model selection when using both an account and a custom API.
+> O.R.C.A. Studio 4.0.0 adds background commands with automatic follow-up, a searchable model catalog and offline input completion.
 >
-> [Release notes](docs/releases/desktop-v3.0.26.md) · [Build checklist](docs/build/desktop-v3.0.26.md) · [Release verification](docs/audits/desktop-v3.0.26-verification.md)
+> [Release notes](docs/releases/desktop-v4.0.0.md) · [Build checklist](docs/build/desktop-v4.0.0.md) · [Release verification](docs/audits/desktop-v4.0.0-verification.md)
 
-## What's new: drafts and conversation recovery
+## What's new in O.R.C.A. Studio
 
-Opening a new conversation and switching away without sending no longer adds an empty row. Resume unfinished work from the new conversation menu. In both independent and project workspaces, the first accepted message adds the conversation to the list.
-
-- **Restore the original model source.** Sign in and use a custom API alongside your account. A matching name at another provider does not redirect a conversation. If the saved model is unavailable, read the saved conversation and choose a model to continue.
-- **Keep panels readable.** The account menu stays above dividers and contains long addresses. Side chat renders Markdown, and background browser tabs no longer take over the current panel.
+- **Background commands.** Explicitly background long commands to wait without polling the model. Completion, failure or timeout can resume the original conversation if it is still eligible. Inspect output, cancel follow-up or stop the process. Keep the app and computer running.
+- **Model setup.** In Settings → Models, sign in or add an API. Search and select models, add missing IDs and reorder before saving. Quick setup checks tool calling and result handling for the chosen test model only; a small charge may apply. Manual saving does not test availability.
+- **Tools and long conversations.** Instructions reflect available tools. Improved batching, command receipts, long output retrieval, context management and memory isolation. The control conversation retains its own permissions.
+- **Offline completion.** Tab accepts a suggestion and Esc dismisses it. Drafts are not uploaded for completion. Disable it from the composer's plus menu.
 
 Conversation permissions still apply. Available tools and image support depend on the selected model, configuration and approvals.
 
@@ -23,11 +23,11 @@ Choose the package for your platform from the Release download links and check i
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
-| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
-| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v3.0.26/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
+| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
+| macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
+| Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
 
-- [3.0.26 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v3.0.26)
+- [4.0.0 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.0)
 - Check the version, platform, and filename when downloading.
 - Never commit an API key to documentation; official packages ship with no provider key.
 
@@ -200,7 +200,7 @@ Run `wails dev` in `desktop` for development. Running `npm run dev` alone uses a
 | Blank window or frame issue | WebView2/WebKitGTK/GTK versions, GPU driver, and Modern/Classic selection; restart and collect logs before classifying it as a native defect |
 | Updater does nothing | Primary manifest, GitHub fallback, signature/version fields, and system proxy; on Windows manually download and exit to install rather than expecting a background install |
 
-See the [build checklist](docs/build/desktop-v3.0.26.md) for build instructions and the [verification record](docs/audits/desktop-v3.0.26-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
+See the [build checklist](docs/build/desktop-v4.0.0.md) for build instructions and the [verification record](docs/audits/desktop-v4.0.0-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
 
 ## License
 
