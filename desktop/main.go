@@ -130,6 +130,7 @@ func main() {
 	}
 	if !qaEnabled() {
 		addExecutableDirToPATH()
+		addDesktopToolPaths(browserPreviewEnabled() || config.IsolatedProfileEnabled())
 	}
 
 	app := NewApp()

@@ -619,7 +619,8 @@ export default function App() {
   const [rightDockTreeWidth, setRightDockTreeWidth] = useState(loadRightDockTreeWidth);
   const [rightDockPreviewWidth, setRightDockPreviewWidth] = useState(loadRightDockPreviewWidth);
   const [workspacePanelResizing, setWorkspacePanelResizing] = useState(false);
-  const [browserAvailable, setBrowserAvailable] = useState(false);
+  const [nativeBrowserAvailable, setBrowserAvailable] = useState<boolean>();
+  const browserAvailable = nativeBrowserAvailable === true;
   const [betaCapabilities, setBetaCapabilities] = useState<BetaCapabilities>(NO_BETA);
   const [betaConnectionsOpen, setBetaConnectionsOpen] = useState(false);
   const [accountCatalogRevision, setAccountCatalogRevision] = useState(0);
@@ -634,6 +635,7 @@ export default function App() {
   const [composerPasteRequest, setComposerPasteRequest] = useState(0);
   const [transientOverlayDismissSignal, setTransientOverlayDismissSignal] = useState(0);
   const [desktopPlatform, setDesktopPlatform] = useState<DesktopPlatform>(detectBrowserPlatform);
+  const externalBrowser = nativeBrowserAvailable === false && (desktopPlatform === "darwin" || desktopPlatform === "linux");
   const [processDisplayMode, setProcessDisplayMode] = useState<ProcessDisplayMode>("compact");
   const [activityIndicatorEnabled, setActivityIndicatorEnabled] = useState(true);
   const [renamingTopicId, setRenamingTopicId] = useState<string | null>(null);
@@ -2578,7 +2580,9 @@ export default function App() {
   const browserPreviewChrome = typeof window !== "undefined" && !window.runtime;
   useEffect(() => {
     let current = true;
-    void app.BrowserAvailable().then((supported) => { if (current) setBrowserAvailable(supported); }).catch(() => { if (current) setBrowserAvailable(false); });
+    void Promise.resolve().then(() => app.BrowserAvailable()).then((supported) => {
+      if (current) setBrowserAvailable(supported);
+    }).catch(() => { if (current) setBrowserAvailable(false); });
     void readBetaCapabilities().then((value) => { if (current) setBetaCapabilities(value); });
     return () => { current = false; };
   }, []);
@@ -2797,6 +2801,8 @@ export default function App() {
 		  onOpenSettings={(tab) => setSettingsTarget(tab)}
 		  onViewChanges={() => openRightDockMode("changed")}
           onOpenBrowser={() => openRightDockMode("browser")}
+          onOpenExternalBrowser={externalBrowser && !(workspacePanelRenderable && rightDockMode === "new")
+            ? () => openRightDockMode("new") : undefined}
         />
 
         <aside className={`sidebar${responsiveSidebarCollapsed ? " sidebar--collapsed" : ""}${workMonitorOpen && !responsiveSidebarCollapsed && !settingsTarget && !histView ? " sidebar--monitor-open" : ""}`} aria-label={t("sidebar.navigation")}>
@@ -3277,6 +3283,7 @@ export default function App() {
           onTabsChange={tabs => updateDock(current => ({ ...current, tabs }))}
           visible={workspacePanelRenderable}
           browserAvailable={browserAvailable}
+          externalBrowser={externalBrowser}
           maximized={workspacePanelMaximized}
           narrow={needsFullDock}
           obstructed={studioDialog || betaConnectionsOpen || workspacePanelResizing || sidebarResizing || startupSplashHold || clearContextPending || Boolean(settingsTarget || histView || paletteOpen || newSessionChooserOpen || automationPanelOpen || toolLibraryPanelOpen || topicExportOpen || topicOverflowOpen || textEditMenuPoint || selectionMenuPoint || state.approval || state.ask || state.messageAction)}

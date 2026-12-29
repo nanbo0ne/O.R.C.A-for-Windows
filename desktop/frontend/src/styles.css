@@ -23576,7 +23576,8 @@ a[href] {
   background: var(--bg);
 }
 .app-chrome__browser-toggle { right: calc(var(--chrome-right-toggle-offset) + var(--chrome-toggle-size)); }
-/* Windows chrome already reserves the panel toggle and any preview controls in its padding. */
+/* Classic reserves the right panel toggle in its padding. Keep the adjacent action in flow. */
+:root[data-ui-style="classic"] .app .app-chrome__external-browser,
 :root[data-ui-style="classic"] .app--windows .app-chrome__browser-toggle {
   position: relative;
   inset: auto;

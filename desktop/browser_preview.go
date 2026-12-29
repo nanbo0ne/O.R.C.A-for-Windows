@@ -84,6 +84,9 @@ func isolateBrowserPreview() error {
 }
 
 func desktopTitle(goos string) string {
+	if channel == "platform-preview" {
+		return "O.R.C.A. Studio · Platform Preview"
+	}
 	if studioPreviewEnabled() {
 		return studioPreviewTitle
 	}

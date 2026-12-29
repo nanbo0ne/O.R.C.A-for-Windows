@@ -118,6 +118,9 @@ func validateBetaDirectory(dir string) error {
 }
 
 func disabledDesktopUpdateReason() string {
+	if channel == "platform-preview" {
+		return "Platform previews use manual downloads, not the stable update channel."
+	}
 	if studioPreviewEnabled() {
 		return "updates are disabled in O.R.C.A. Studio preview"
 	}

@@ -30,16 +30,16 @@ contents:
     file_info:
       mode: 0644
   - src: ./build/bin/Orca
-    dst: /usr/bin/orca
+    dst: /usr/bin/orca-studio
     file_info:
       mode: 0755
   - src: ./build/linux/orca.desktop
-    dst: /usr/share/applications/orca.desktop
+    dst: /usr/share/applications/orca-studio.desktop
     file_info:
       mode: 0644
   # appicon.png is 1024x1024 — not a standard hicolor size dir, so install it under
   # the size-agnostic pixmaps path that the .desktop's `Icon=orca` finds.
   - src: ./build/appicon.png
-    dst: /usr/share/pixmaps/orca.png
+    dst: /usr/share/pixmaps/orca-studio.png
     file_info:
       mode: 0644

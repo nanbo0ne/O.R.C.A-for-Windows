@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=O.R.C.A
+Name=O.R.C.A. Studio
 Comment=O.R.C.A desktop - Open Reasoning & Computing Agent
-Exec=orca
-Icon=orca
+Exec=orca-studio
+Icon=orca-studio
 Categories=Development;Utility;
 Terminal=false
 StartupWMClass=orca

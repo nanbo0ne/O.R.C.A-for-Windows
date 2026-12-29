@@ -292,6 +292,8 @@ export const zh: Record<DictKey, string> = {
   "browser.zoomIn": "放大",
   "browser.zoomOut": "缩小",
   "browser.openExternal": "在系统浏览器中打开",
+  "browser.externalInvalid": "请输入使用公网域名且不含登录信息的 HTTP 或 HTTPS 网址。",
+  "browser.externalFailed": "无法打开系统浏览器。",
   "browser.openExternalConfirm": "要在系统浏览器中打开此网址吗？\n{url}",
   "delivery.actions": "文件操作",
   "delivery.open": "打开文件",

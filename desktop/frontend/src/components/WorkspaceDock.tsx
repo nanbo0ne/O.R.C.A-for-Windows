@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Activity, Clock, Files, GitBranch, Globe, Maximize2, MessageSquareText, Minimize2, PanelRightClose, PanelsTopLeft, Plus, Search, X } from "lucide-react";
-import type { BrowserState } from "../lib/bridge";
+import { Activity, Clock, ExternalLink, Files, GitBranch, Globe, Maximize2, MessageSquareText, Minimize2, PanelRightClose, PanelsTopLeft, Plus, Search, X } from "lucide-react";
+import { openExternal, type BrowserState } from "../lib/bridge";
+import { externalBrowserUrl } from "../lib/externalBrowser";
 import { useT } from "../lib/i18n";
 import { BrowserPanel, normalizeAddress, type BrowserPanelHandle } from "./BrowserPanel";
 import { SideChatPanel } from "./SideChatPanel";
@@ -19,6 +20,7 @@ type Props = {
   maximized: boolean;
   narrow: boolean;
   browserAvailable: boolean;
+  externalBrowser?: boolean;
   obstructed: boolean;
   onBrowserState: (state: BrowserState) => void;
   onSelect: (mode: RightDockMode) => void;
@@ -27,7 +29,7 @@ type Props = {
   children: ReactNode;
 };
 
-export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange, visible, maximized, narrow, browserAvailable, obstructed, onBrowserState, onSelect, onCollapse, onMaximize, children }: Props) {
+export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange, visible, maximized, narrow, browserAvailable, externalBrowser, obstructed, onBrowserState, onSelect, onCollapse, onMaximize, children }: Props) {
   const t = useT();
   const { tools, previous } = tabs;
   const [browser, setBrowser] = useState<BrowserState>();
@@ -170,6 +172,7 @@ export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange
           {browserAvailable && <form onSubmit={e => {e.preventDefault(); if (address.trim()) newPage();}}>
             <Search size={17}/><input ref={jumpRef} aria-label={t("dock.jump")} value={address} placeholder={t("dock.jump")} onChange={e => setAddress(e.target.value)}/>
           </form>}
+          {visible && !browserAvailable && externalBrowser && <ExternalBrowserForm inputRef={jumpRef} obstructed={obstructed} />}
           <h3>{t("dock.open")}</h3>
           <div className="dock-start__choices">
             {(["browser", "sideChat", "files", "changed", "background"] as const).map(kind => {
@@ -192,4 +195,38 @@ export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange
       {visible && children}
     </div>
   </aside>;
+}
+
+function ExternalBrowserForm({ inputRef, obstructed }: { inputRef: React.RefObject<HTMLInputElement | null>; obstructed: boolean }) {
+  const t = useT();
+  const [error, setError] = useState<"browser.externalInvalid" | "browser.externalFailed" | null>(null);
+  const open = () => {
+    const input = inputRef.current;
+    if (obstructed || !input) return;
+    const url = externalBrowserUrl(input.value);
+    if (!url) {
+      setError("browser.externalInvalid");
+      input.focus();
+      return;
+    }
+    try {
+      openExternal(url, { noReferrer: true });
+      input.value = "";
+      setError(null);
+    } catch {
+      setError("browser.externalFailed");
+    }
+  };
+  return <>
+    <h3><label htmlFor="external-browser-url">{t("browser.openExternal")}</label></h3>
+    <form onSubmit={event => event.preventDefault()}>
+      <Globe size={17} />
+      <input id="external-browser-url" ref={inputRef} inputMode="url" placeholder="https://example.com"
+        autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={() => setError(null)}
+        aria-invalid={error === "browser.externalInvalid"} />
+      <button className="dock-icon" type="button" title={t("browser.openExternal")} aria-label={t("browser.openExternal")}
+        disabled={obstructed} onClick={open}><ExternalLink size={17}/></button>
+    </form>
+    {error && <div className="dock-error" role="alert">{t(error)}</div>}
+  </>;
 }

@@ -291,6 +291,8 @@ export const en = {
   "browser.zoomIn": "Zoom in",
   "browser.zoomOut": "Zoom out",
   "browser.openExternal": "Open in system browser",
+  "browser.externalInvalid": "Enter an HTTP or HTTPS URL with a public domain name and no login details.",
+  "browser.externalFailed": "Could not open the system browser.",
   "browser.openExternalConfirm": "Open this address in your system browser?\n{url}",
   "delivery.actions": "File actions",
   "delivery.open": "Open file",

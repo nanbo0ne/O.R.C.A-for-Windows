@@ -296,7 +296,13 @@ function update(path, edit) {
   edit(config);
   fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
 }
-update('wails.json', config => { config.info.productVersion = version; });
+update('wails.json', config => {
+    config.info.productVersion = version;
+    if (platform !== 'windows') {
+        config.info.productName = 'O.R.C.A. Studio';
+        config.info.comments = 'O.R.C.A. Studio';
+    }
+});
 if (platform === 'windows') {
   update('build/windows/info.json', config => {
     const resourceVersion = `${version}.0`;
@@ -438,6 +444,9 @@ linux)
 	# see desktop/build/linux/nfpm.yaml). The tar.gz remains an auxiliary bare-binary
 	# archive. nfpm reads
 	# $DEB_VERSION/$DEB_ARCH — dpkg wants a strict numeric version, so reuse numver.
+	if [ "$CHANNEL" = platform-preview ]; then
+		numver="$numver~preview.1"
+	fi
 	DEB_VERSION="$numver" DEB_ARCH="$arch" \
 		nfpm package --config build/linux/nfpm.yaml --packager deb \
 		--target "$ROOT/dist/${ARTIFACT_BASE}-linux-${arch}.deb"

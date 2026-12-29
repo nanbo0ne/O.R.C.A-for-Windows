@@ -2,6 +2,20 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { browserTaskRunning, nextZoomFactor, normalizeAddress, normalizeBrowserState, uploadOrigin } from "../components/BrowserPanel";
 import { setBrowserViewport, type BrowserUpload, type BrowserViewport } from "../lib/bridge";
+import { externalBrowserUrl } from "../lib/externalBrowser";
+
+assert.equal(externalBrowserUrl(" HTTP://Example.COM "), "http://example.com/");
+assert.equal(externalBrowserUrl("https://example.com:8443/path?a=1#b"), "https://example.com:8443/path?a=1#b");
+assert.equal(externalBrowserUrl("https://例子.测试/"), "https://xn--fsqu00a.xn--0zwm56d/");
+for (const value of [
+  "", "example.com", "a search", "//example.com", "http:///example.com", "https://example.com\\@localhost",
+  "javascript:alert(1)", "file:///tmp/demo", "data:text/plain,test", "wails://wails.localhost",
+  "https://user:pass@example.com/", "https://example.com:99999", "https://foo..com", "https://bad host.com",
+  "http://localhost:8080", "https://example.localhost.", "http://intranet", "https://printer.local",
+  "http://127.0.0.1", "http://0x7f000001", "http://127.1", "http://192.168.0.1", "http://[::1]",
+  "http://[::ffff:127.0.0.1]", "http://169.254.169.254/", "http://test.internal", "http://host.lan",
+]) assert.equal(externalBrowserUrl(value), null, value);
+console.log("external browser: explicit domain URLs only; local addresses, credentials and other schemes rejected");
 
 const cases: Array<[string, string]> = [
   ["localhost:3000", "http://localhost:3000"],
