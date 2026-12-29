@@ -19,6 +19,25 @@ interface Query {
   start?: number;
   term?: string;
 }
+interface Property {
+  type: string;
+  description: string;
+  minimum?: number;
+}
+interface Parameters {
+  type: string;
+  properties: Record<string, Property>;
+  additionalProperties: boolean;
+}
+interface Definition {
+  name: string;
+  description: string;
+  parameters: Parameters;
+}
+interface Tool {
+  type: string;
+  function: Definition;
+}
 
 export function endpoint(input: string): string {
   let base = input.trim().replace(/\/+$/, '');
@@ -57,7 +76,7 @@ export function requestBody(model: string, messages: Message[], documentLength: 
     (documentLength > 0 ? ' One text document is available (' + documentLength + ' UTF-16 units). Read the relevant passages before answering about it. Cite excerpt offsets. Report incomplete coverage.' : '') };
   const context = [intro].concat(messages);
   if (!allowTools || documentLength === 0) return JSON.stringify({ model: model, messages: context, stream: false });
-  return JSON.stringify({ model: model, messages: context, stream: false, tools: [
+  const tools: Tool[] = [
     { type: 'function', function: {
       name: 'read_document', description: 'Read up to 3500 characters from the selected document. Optional literal term searches from start.',
       parameters: { type: 'object', properties: {
@@ -65,5 +84,6 @@ export function requestBody(model: string, messages: Message[], documentLength: 
         term: { type: 'string', description: 'Literal text to locate' }
       }, additionalProperties: false }
     } }
-  ] });
+  ];
+  return JSON.stringify({ model: model, messages: context, stream: false, tools: tools });
 }

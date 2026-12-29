@@ -35,9 +35,18 @@ struct Index {
   private scroller: Scroller = new Scroller();
   private current?: http.HttpRequest;
   private generation: number = 0;
+  private pending: string = '';
+
+  restoreQuestion(): void {
+    if (!this.pending) return;
+    this.rows = this.rows.slice(0, -1);
+    this.draft = this.pending;
+    this.pending = '';
+  }
 
   stop(): void {
     this.generation++;
+    this.restoreQuestion();
     const req = this.current;
     this.current = undefined;
     this.busy = false;
@@ -148,7 +157,7 @@ struct Index {
   }
 
   scrollEnd(): void {
-    setTimeout(() => this.scroller.scrollEdge(Edge.Bottom), 40);
+    setTimeout((): void => { this.scroller.scrollEdge(Edge.Bottom); }, 40);
   }
 
   async send(): Promise<void> {
@@ -160,6 +169,7 @@ struct Index {
     }
     const id = ++this.generation;
     const question: Message = { role: 'user', content: this.draft.trim() };
+    this.pending = this.draft;
     const prior = this.rows;
     const messages: Message[] = prior.slice(-12).concat([question]);
     this.rows = prior.concat([question]);
@@ -180,6 +190,7 @@ struct Index {
           if (typeof answer.content !== 'string' || !answer.content.trim()) throw new Error('未收到回复，请检查模型设置。');
           const row: Message = { role: 'assistant', content: answer.content };
           this.rows = this.rows.concat([row]);
+          this.pending = '';
           this.notice = step ? '本轮读取文档 ' + step + ' 次' : '';
           this.scrollEnd();
           return;
@@ -197,11 +208,10 @@ struct Index {
     } catch (e) {
       if (id === this.generation) this.notice = this.failure(e as Error);
     } finally {
-      if (this.rows.length === prior.length + 1 && this.rows[prior.length].role === 'user' && this.rows[prior.length].content === question.content && (id === this.generation || id + 1 === this.generation)) {
-        this.rows = prior;
-        this.draft = question.content;
+      if (id === this.generation) {
+        this.restoreQuestion();
+        this.busy = false;
       }
-      if (id === this.generation) this.busy = false;
     }
   }
 
@@ -251,7 +261,7 @@ struct Index {
                 ForEach(this.rows, (row: Message) => {
                   Column({ space: 6 }) {
                     Text(row.role === 'user' ? '我' : 'O.R.C.A.').fontColor('#3263BB').fontSize(13)
-                    Text(row.content).fontSize(16).lineHeight(25).copyOption(CopyOptions.InApp)
+                    Text(row.content).fontSize(16).lineHeight(25).copyOption(CopyOptions.LocalDevice)
                   }.width('100%').alignItems(HorizontalAlign.Start)
                 }, (row: Message, i: number) => i.toString() + row.role)
               }.width('100%')
