@@ -60,18 +60,30 @@
   const tabs = Array.from(document.querySelectorAll(".dl-tab"));
   const panes = Array.from(document.querySelectorAll(".dl-pane"));
   const activatePane = (name) => {
-    tabs.forEach((b) => b.classList.toggle("active", b.dataset.pane === name));
+    tabs.forEach((b) => {
+      b.classList.toggle("active", b.dataset.pane === name);
+      b.setAttribute("aria-selected", String(b.dataset.pane === name));
+    });
     panes.forEach((p) => p.classList.toggle("active", p.dataset.pane === name));
   };
   tabs.forEach((tab) => {
     tab.addEventListener("click", () => activatePane(tab.dataset.pane));
   });
+  activatePane(location.hash === "#desktop" ? "desktop" : "npm");
+  window.addEventListener("hashchange", () => {
+    if (location.hash === "#desktop") activatePane("desktop");
+  });
 
   /* OS detection — hero download button + card badge + highlight */
   const ua = navigator.userAgent;
-  const os = /Windows/i.test(ua) ? "win" : /Mac|iPhone|iPad/i.test(ua) ? "mac" : /Linux|X11/i.test(ua) ? "linux" : "mac";
-  const osNames = { mac: "macOS", win: "Windows", linux: "Linux" };
-  document.querySelectorAll("[data-os-dl] .os-name").forEach((s) => (s.textContent = osNames[os]));
+  const mobile = /iPhone|iPad|Android|Mobile/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  const os = mobile ? "" : /HarmonyOS|OpenHarmony/i.test(ua) ? "harmony" :
+    /Windows/i.test(ua) ? "win" : /Macintosh|Mac OS X/i.test(ua) ? "mac" :
+    /Linux|X11/i.test(ua) ? (/aarch64|arm64/i.test(ua) ? "linux-arm" : "linux") : "";
+  const osNames = { mac: "macOS", win: "Windows", linux: "Linux", "linux-arm": "Linux ARM64", harmony: "HarmonyOS PC" };
+  if (os) document.querySelectorAll("[data-os-dl] .os-name").forEach((s) => {
+    s.textContent = s.closest(".l-en") ? "for " + osNames[os] : osNames[os] + " ";
+  });
   const osCard = document.querySelector('.os-card[data-os="' + os + '"]');
   if (osCard) {
     osCard.classList.add("detected");
