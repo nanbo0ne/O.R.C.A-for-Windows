@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "diy.aichat.orca.studio.preview",
+    "vendor": "O.R.C.A.",
+    "versionCode": 4000101,
+    "versionName": "4.0.1",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

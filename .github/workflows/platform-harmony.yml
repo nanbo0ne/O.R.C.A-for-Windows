@@ -1,0 +1,43 @@
+name: HarmonyOS PC preview
+on:
+  push:
+    branches: [preview/platform-4.0.1-1]
+    paths: ['platforms/harmony/**', '.github/workflows/platform-harmony.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Huawei command line tools (SDK 5.1)
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fLsS --retry 3 --max-time 600 'https://repo.huaweicloud.com/harmonyos/ohpm/5.1.0/commandline-tools-linux-x64-5.1.0.840.zip' -o sdk.zip
+          echo '1dcefa4741dc289277560b2802040e0c45b433898d8db453d711d5376e0478f1  sdk.zip' | sha256sum -c -
+          unzip -q sdk.zip
+          echo "DEVECO_SDK_HOME=$PWD/command-line-tools/sdk" >> "$GITHUB_ENV"
+          echo "$PWD/command-line-tools/bin" >> "$GITHUB_PATH"
+      - name: Build unsigned 2in1 package
+        working-directory: platforms/harmony
+        run: |
+          npm config set @ohos:registry https://repo.harmonyos.com/npm/
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon
+          cp entry/build/default/outputs/default/entry-default-unsigned.hap ../../O.R.C.A-HarmonyOS-PC-unsigned.hap
+          unzip -tq ../../O.R.C.A-HarmonyOS-PC-unsigned.hap
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harmony-pc
+          path: O.R.C.A-HarmonyOS-PC-unsigned.hap
+          if-no-files-found: error
