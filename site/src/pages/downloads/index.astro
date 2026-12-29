@@ -1,0 +1,390 @@
+---
+import '@fontsource-variable/outfit';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const repo = 'https://github.com/nanbo0ne/O.R.C.A-for-Windows';
+const stable = '4.0.0';
+const stableTag = `desktop-v${stable}`;
+const windows = `https://orca.aichat.diy/releases/${stableTag}`;
+const preview = '4.0.1-preview.1';
+const previewTag = `platform-v${preview}`;
+const assets = `${base}/downloads/packages/${previewTag}`;
+
+const platforms = [
+  {
+    id: 'macos',
+    name: 'macOS',
+    description: 'macOS 12 及以上，适用于 Apple 芯片和 Intel。未经 Apple 公证，系统可能阻止打开。',
+    packages: [
+      { arch: 'Universal', files: ['O.R.C.A-macos-universal.dmg'] },
+    ],
+  },
+  {
+    id: 'linux',
+    name: 'Linux',
+    description: 'Debian / Ubuntu 推荐 DEB。其他发行版可选压缩包，需安装 GTK 3 和 WebKitGTK 4.1。',
+    packages: [
+      { arch: 'x64', files: ['O.R.C.A-linux-amd64.deb', 'O.R.C.A-linux-amd64.tar.gz'] },
+      { arch: 'ARM64', files: ['O.R.C.A-linux-arm64.deb', 'O.R.C.A-linux-arm64.tar.gz'] },
+    ],
+  },
+  {
+    id: 'harmonyos',
+    name: 'HarmonyOS PC',
+    description: '鸿蒙电脑开发预览，仅支持网关对话和文档问答。需开发者签名，不能直接安装。',
+    packages: [
+      { arch: '未签名应用', files: ['O.R.C.A-HarmonyOS-PC-unsigned.hap'] },
+      { arch: 'DevEco 工程', files: ['O.R.C.A-HarmonyOS-PC.zip'] },
+    ],
+  },
+];
+const format = (file: string) => file.endsWith('.tar.gz') ? 'TAR.GZ' : file.split('.').pop()!.toUpperCase();
+---
+
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>下载 O.R.C.A. Studio | 桌面版下载中心</title>
+    <meta name="description" content="下载 O.R.C.A. Studio 的 Windows x64 稳定版、macOS 和 Linux 预览版，获取 HarmonyOS PC 开发者工程及 SHA-256 校验文件。" />
+    <meta name="robots" content="noindex,nofollow" />
+    <link rel="canonical" href="https://orca.aichat.diy/downloads/" />
+    <link rel="icon" href={`${base}/downloads/orca.png`} type="image/png" />
+  </head>
+  <body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="download" viewBox="0 0 24 24">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+      </symbol>
+      <symbol id="shield" viewBox="0 0 24 24">
+        <path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8.5 11.5l2.5 2.5 5-5" />
+      </symbol>
+    </svg>
+
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href={`${base}/`} aria-label="O.R.C.A 首页">
+          <img src={`${base}/downloads/orca.png`} width="32" height="32" alt="" />O.R.C.A.
+        </a>
+        <nav aria-label="网站导航">
+          <a href={`${base}/`}>首页</a>
+          <a href={`${repo}/releases/tag/${previewTag}`}>安装说明</a>
+          <a href={repo}>GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <div class="intro">
+        <h1>下载 <span>O.R.C.A. Studio</span></h1>
+        <a class="verify-link" href="#verify">
+          <svg class="icon" aria-hidden="true"><use href="#shield" /></svg>
+          SHA-256 校验
+        </a>
+      </div>
+
+      <section class="windows" aria-labelledby="windows">
+        <div class="platform">
+          <svg class="windows-logo" viewBox="0 0 46 46" fill="currentColor" aria-hidden="true">
+            <path d="M0 0h22v22H0zM24 0h22v22H24zM0 24h22v22H0zM24 24h22v22H24z" />
+          </svg>
+          <div>
+            <div class="heading">
+              <h2 id="windows">Windows</h2>
+              <span class="stable">稳定版</span>
+            </div>
+            <p>v{stable} <span class="divider">/</span> x64 (Intel / AMD)</p>
+          </div>
+        </div>
+        <div class="actions">
+          <a class="button primary" href={`${windows}/O.R.C.A-for-Windows-windows-amd64-installer.exe`} download>
+            <svg class="icon" aria-hidden="true"><use href="#download" /></svg>
+            下载安装器 <small>EXE</small>
+          </a>
+          <a class="button" href={`${windows}/O.R.C.A-for-Windows-windows-amd64.zip`} download>
+            <svg class="icon" aria-hidden="true"><use href="#download" /></svg>
+            便携版 <small>ZIP</small>
+          </a>
+        </div>
+      </section>
+
+      <section class="preview" aria-labelledby="preview">
+        <div class="heading">
+          <h2 id="preview">多平台预览版</h2>
+          <span class="version">v{preview}</span>
+        </div>
+        <p class="warning">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10.3 3.9a2 2 0 0 1 3.4 0l8.1 14.2a2 2 0 0 1-1.7 3H3.9a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01" />
+          </svg>
+          <span>以下三个平台均<strong>未经真机实测</strong>，可能无法安装、启动或正常使用。试用前请备份配置和会话。</span>
+        </p>
+        <div class="grid">
+          {platforms.map(({ id, name, description, packages }) => (
+            <article aria-labelledby={id}>
+              <div class="platform">
+                {id === 'macos' && (
+                  <svg class="os-logo" viewBox="0 0 40 40" fill="currentColor" aria-hidden="true">
+                    <path d="M27.6 1.4c.3 4.6-3.8 9.1-8.1 8.8-.4-4 3.5-8.4 8.1-8.8ZM33.7 14.3c-6.6 4-5.1 12.5 1.1 14.6-1.8 4.9-5.2 9.9-8.5 9.9-2.3 0-3.5-1.5-6.5-1.5s-4.4 1.6-6.5 1.6C9 38.9 3.6 29.4 3.6 21.8c0-6.5 4.2-11 9.6-11 2.5 0 4.8 1.6 6.5 1.6 1.6 0 4.4-1.9 7.2-1.8 3 .1 5.3 1.5 6.8 3.7Z" />
+                  </svg>
+                )}
+                {id === 'linux' && (
+                  <svg class="os-logo" viewBox="0 0 40 40" aria-hidden="true">
+                    <path fill="#20232a" stroke="#fff" stroke-width=".8" d="M20 1c-6.4 0-8.2 5-8.4 11C11.4 18 5 22 5 29c0 6 7 8 15 8s15-2 15-8c0-7-6.5-12-6.5-17C28.5 6 26.4 1 20 1Z" />
+                    <g fill="#fff">
+                      <ellipse cx="16.6" cy="11.5" rx="2.6" ry="3.7" />
+                      <ellipse cx="23" cy="11.5" rx="2.8" ry="3.7" />
+                      <path d="M20 14c-6 0-10 11-10 15 0 9 20 9 20 0 0-4-4-15-10-15Z" />
+                    </g>
+                    <g fill="#20232a">
+                      <ellipse cx="17.3" cy="12" rx="1.2" ry="2" />
+                      <ellipse cx="22.3" cy="12" rx="1.2" ry="2" />
+                    </g>
+                    <path fill="#ffb627" stroke="#d8860b" stroke-width=".8" d="M14 15q6-5 12 0-6 7-12 0ZM3 32l6-4q3-1 7 8 1 5-12 1zm34 0-6-4q-3-1-7 8-1 5 12 1z" />
+                  </svg>
+                )}
+                {id === 'harmonyos' && (
+                  <svg class="os-logo harmony" viewBox="0 0 40 40" aria-hidden="true">
+                    <circle cx="20" cy="17" r="13" fill="none" stroke="currentColor" stroke-width="4.5" />
+                    <path fill="currentColor" d="M12 35h16v3H12z" />
+                  </svg>
+                )}
+                <h3 id={id}>{name}</h3>
+              </div>
+              <p>{description}</p>
+              <div class="packages">
+                {packages.map(({ arch, files }) => (
+                  <div class="package">
+                    <span>{arch}</span>
+                    <div class="formats">
+                      {files.map(file => (
+                        <a href={`${assets}/${file}`} download title={file} aria-label={`下载 ${name} ${arch} ${format(file)}`}>
+                          <svg class="icon" aria-hidden="true"><use href="#download" /></svg>
+                          {format(file)}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section id="verify" aria-labelledby="verify-title">
+        <h2 id="verify-title">
+          <svg class="icon" aria-hidden="true"><use href="#shield" /></svg>
+          文件校验
+        </h2>
+        <p>请将下载文件的 SHA-256 值与对应版本校验表中的同名条目比对。若不一致，请勿使用。</p>
+        <div class="checks">
+          <a href={`${repo}/releases/tag/${stableTag}`}>Windows v{stable} 发布页与校验文件 <span aria-hidden="true">↗</span></a>
+          <a href={`${assets}/SHA256SUMS.txt`} download>预览版 SHA256SUMS.txt <span aria-hidden="true">↓</span></a>
+          <a href={`${repo}/releases/tag/${previewTag}`}>GitHub 备用下载与签名 <span aria-hidden="true">↗</span></a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>
+
+<style>
+  html {
+    color-scheme: light dark;
+    --page: #f7f8fa;
+    --panel: #fff;
+    --ink: #191c21;
+    --muted: #565f6c;
+    --line: #dfe3e9;
+    --link: #165dcc;
+    --hover: #104694;
+    --feature: #edf5ff;
+    --edge: #ccdff9;
+    --primary: #1561d9;
+    --primary-hover: #104fb6;
+    --success: #096848;
+    --success-bg: #d4f3e6;
+    --warn: #985000;
+    --shadow: 0 2px 4px rgb(20 32 48 / 3%);
+    background: var(--page);
+    color: var(--ink);
+    font-family: "Outfit Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
+    letter-spacing: 0;
+    -webkit-font-smoothing: antialiased;
+  }
+  @media (prefers-color-scheme: dark) {
+    html {
+      --page: #121315;
+      --panel: #1d1f22;
+      --ink: #f4f5f7;
+      --muted: #b7bdc7;
+      --line: #36393e;
+      --link: #89bcff;
+      --hover: #bad8ff;
+      --feature: #192637;
+      --edge: #344d6e;
+      --success: #88e3bf;
+      --success-bg: #183c32;
+      --warn: #ffc476;
+    }
+  }
+  * { box-sizing: border-box; }
+  body, h1, h2, h3, p { margin: 0; }
+  h1, h2, h3 { font-weight: 620; line-height: 1.25; text-wrap: balance; }
+  h1 { font-size: 46px; }
+  h1 span { display: inline-block; }
+  h2 { font-size: 24px; }
+  h3 { font-size: 23px; }
+  p { color: var(--muted); font-size: 15px; line-height: 1.7; }
+  a { color: var(--link); text-decoration: none; font-weight: 500; }
+  a:hover { color: var(--hover); text-decoration: underline; text-underline-offset: 4px; }
+  a:focus-visible { outline: 3px solid var(--link); outline-offset: 4px; border-radius: 4px; }
+  .symbols { position: absolute; width: 0; height: 0; }
+  .icon {
+    width: 19px;
+    height: 19px;
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .wrap { width: min(1096px, 100% - 80px); margin-inline: auto; }
+  header { background: var(--panel); border-bottom: 1px solid var(--line); }
+  .bar, .intro, .windows, .package {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .bar { min-height: 68px; padding-block: 10px; }
+  .brand, nav, .verify-link, .platform, .heading, .actions, .button, .formats, .formats a, #verify h2, .checks {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand, .brand:hover { color: var(--ink); font-size: 21px; font-weight: 680; text-decoration: none; }
+  nav { gap: 30px; }
+  nav a { color: var(--muted); font-size: 15px; padding-block: 8px; }
+  .intro { padding-block: 52px 28px; }
+  .verify-link { font-size: 15px; gap: 7px; padding-block: 8px; }
+  .windows, article {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+  .windows { background: var(--feature); border-color: var(--edge); padding: 32px; gap: 24px; }
+  .platform { gap: 14px; }
+  .windows .platform { gap: 24px; }
+  .windows-logo { width: 48px; color: #1484ee; flex: none; }
+  .heading, .actions, .formats, .checks { flex-wrap: wrap; }
+  .windows h2 { font-size: 28px; }
+  .stable {
+    color: var(--success);
+    background: var(--success-bg);
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 5px;
+    padding: 3px 8px;
+  }
+  .windows p { margin-top: 4px; }
+  .divider { margin-inline: 6px; }
+  .button {
+    min-height: 48px;
+    justify-content: center;
+    padding: 10px 20px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 7px;
+    font-size: 16px;
+    font-weight: 600;
+    box-shadow: var(--shadow);
+  }
+  .button:hover { text-decoration: none; border-color: currentColor; }
+  .button small { font-size: 13px; font-weight: 500; }
+  .primary { color: white; background: var(--primary); border-color: var(--primary); }
+  .primary:hover { color: white; background: var(--primary-hover); border-color: var(--primary-hover); }
+
+  .preview { margin-top: 44px; }
+  .version { font-size: 15px; color: var(--muted); }
+  .warning { display: flex; gap: 8px; margin-block: 12px 22px; }
+  .warning .icon { color: var(--warn); margin-top: 3px; }
+  .warning strong { color: var(--warn); }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+  article { display: flex; flex-direction: column; padding: 26px 24px 14px; }
+  .os-logo { width: 38px; flex: none; }
+  .harmony { color: var(--link); }
+  article p { margin-block: 16px 22px; }
+  .packages { margin-top: auto; }
+  .package {
+    min-height: 51px;
+    border-top: 1px solid var(--line);
+    font-size: 15px;
+    font-weight: 550;
+    gap: 0 8px;
+  }
+  .formats { gap: 0 18px; }
+  .formats a { min-height: 44px; font-size: 14px; font-weight: 600; gap: 5px; }
+  .formats .icon { width: 16px; height: 16px; stroke-width: 2; }
+  #verify { margin-block: 42px 64px; padding-top: 26px; border-top: 1px solid var(--line); }
+  #verify h2 { font-size: 19px; gap: 8px; }
+  #verify h2 .icon { width: 22px; height: 22px; }
+  #verify p { margin-block: 10px; }
+  .checks { gap: 0 28px; font-size: 15px; }
+  .checks a { padding-block: 7px; }
+
+  @media (max-width: 975px) {
+    .wrap { width: calc(100% - 48px); }
+    .windows { padding: 26px 22px; }
+    .windows .platform { gap: 16px; }
+    .button { padding-inline: 14px; }
+    .grid { gap: 12px; }
+    article { padding: 22px 16px 12px; }
+    h3 { font-size: 20px; }
+    .formats { column-gap: 12px; }
+  }
+  @media (max-width: 800px) {
+    .intro { padding-block: 36px 22px; }
+    h1 { font-size: 36px; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    article { padding: 22px 22px 12px; }
+    article p { margin-block: 12px 16px; }
+    .formats { column-gap: 24px; }
+    .actions { flex-grow: 1; }
+    .button { flex: 1 0 auto; }
+  }
+  @media (max-width: 600px) {
+    .wrap { width: calc(100% - 32px); }
+    .bar { min-height: 58px; }
+    nav { gap: 16px; }
+    nav a { font-size: 14px; }
+    .brand { font-size: 18px; gap: 7px; }
+    .brand img { width: 28px; height: 28px; }
+    .intro { padding-block: 28px 16px; gap: 4px; }
+    h1 { font-size: 30px; }
+    h2 { font-size: 21px; }
+    .windows { padding: 20px 16px; gap: 18px; }
+    .windows-logo { width: 38px; }
+    .windows h2 { font-size: 23px; }
+    .actions { width: 100%; gap: 8px; }
+    .button { padding-inline: 10px; font-size: 15px; gap: 6px; }
+    .preview, #verify { margin-top: 32px; }
+    .warning { margin-block: 10px 16px; }
+    article { padding: 20px 16px 10px; }
+    .os-logo { width: 32px; }
+    .checks { align-items: flex-start; flex-direction: column; }
+  }
+  @media (max-width: 380px) {
+    nav { gap: 10px; }
+    nav a { font-size: 13px; }
+    h1 { font-size: 26px; }
+    .actions { flex-direction: column; align-items: stretch; }
+    .formats { column-gap: 12px; }
+    .windows .platform { gap: 10px; }
+  }
+</style>
