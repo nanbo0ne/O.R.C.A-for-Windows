@@ -74,16 +74,12 @@
     if (location.hash === "#desktop") activatePane("desktop");
   });
 
-  /* OS detection — hero download button + card badge + highlight */
+  /* OS detection only recommends a card; the hero opens all downloads. */
   const ua = navigator.userAgent;
   const mobile = /iPhone|iPad|Android|Mobile/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
   const os = mobile ? "" : /HarmonyOS|OpenHarmony/i.test(ua) ? "harmony" :
     /Windows/i.test(ua) ? "win" : /Macintosh|Mac OS X/i.test(ua) ? "mac" :
     /Linux|X11/i.test(ua) ? (/aarch64|arm64/i.test(ua) ? "linux-arm" : "linux") : "";
-  const osNames = { mac: "macOS", win: "Windows", linux: "Linux", "linux-arm": "Linux ARM64", harmony: "HarmonyOS PC" };
-  if (os) document.querySelectorAll("[data-os-dl] .os-name").forEach((s) => {
-    s.textContent = s.closest(".l-en") ? "for " + osNames[os] : osNames[os] + " ";
-  });
   const osCard = document.querySelector('.os-card[data-os="' + os + '"]');
   if (osCard) {
     osCard.classList.add("detected");
