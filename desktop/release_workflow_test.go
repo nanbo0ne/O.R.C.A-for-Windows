@@ -219,8 +219,9 @@ func TestReleaseDesktopVersionMetadataAgrees(t *testing.T) {
 		} `json:"info"`
 	}
 	readJSON("wails.json", &wails)
-	if wails.Info.ProductVersion != "4.0.0" {
-		t.Fatalf("Wails version = %q, want 4.0.0", wails.Info.ProductVersion)
+	const wantVersion = "4.0.1"
+	if wails.Info.ProductVersion != wantVersion {
+		t.Fatalf("Wails version = %q, want %s", wails.Info.ProductVersion, wantVersion)
 	}
 	var windows struct {
 		Fixed map[string]string            `json:"fixed"`

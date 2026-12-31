@@ -1,3 +1,4 @@
+import { exitDelay } from "../lib/windowsMotion";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Folder, FolderOpen, FilePenLine, Globe, Search, Sparkles, X } from "lucide-react";
 import { app } from "../lib/bridge";
@@ -48,7 +49,7 @@ export function NewSessionChooser({
   onPickProjectFolder: () => Promise<void> | void;
 }) {
   const t = useT();
-  const { mounted, status } = useMountTransition(open, 180);
+  const { mounted, status } = useMountTransition(open, exitDelay(180));
   const [projects, setProjects] = useState<ProjectChoice[]>([]);
   const [drafts, setDrafts] = useState<Array<{ tab: TabMeta; preview: string }>>([]);
   const [query, setQuery] = useState("");

@@ -4,6 +4,7 @@ import { app, type WhaleStackDeviceView, type WhaleStackStatusView } from "../li
 import { useT } from "../lib/i18n";
 import { resetWhaleCatalogSync, syncWhaleCatalog } from "../lib/whaleCatalogSync";
 import { WhaleSignInOwner } from "../lib/whaleSignIn";
+import { MotionMenu } from "./MotionMenus";
 
 type SignInPhase = { kind: "idle" } | { kind: "starting" } | { kind: "waiting"; device: WhaleStackDeviceView } | { kind: "failed"; message: string };
 
@@ -187,7 +188,7 @@ export function AccountCapsule() {
         <span className="account-capsule__label">{label}</span>
         {status.signedIn && <span className="account-capsule__dot" aria-hidden="true" />}
       </button>
-      {open && (
+      <MotionMenu>{open && (
         <div className="account-popover" role="dialog" aria-label={t("account.signInTitle")}>
           {status.signedIn ? (
             <>
@@ -274,7 +275,7 @@ export function AccountCapsule() {
             </div>
           )}
         </div>
-      )}
+      )}</MotionMenu>
     </div>
   );
 }

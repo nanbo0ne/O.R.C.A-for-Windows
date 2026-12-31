@@ -78,12 +78,15 @@ export function useDeferredClose(
 
   const requestClose = () => {
     if (timerRef.current !== null) return; // already closing
+    if (duration === 0 || prefersReducedMotion()) {
+      onCloseRef.current();
+      return;
+    }
     setClosing(true);
-    const wait = prefersReducedMotion() ? 0 : duration;
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       onCloseRef.current();
-    }, wait);
+    }, duration);
   };
 
   useEffect(

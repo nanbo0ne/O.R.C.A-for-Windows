@@ -1,0 +1,64 @@
+/* Pure translation keeps portal measurements stable during positioning. */
+html[data-study="a"] :is(
+  .anchored-popover[data-state]:where(:not(.todo-popover)),
+  .modern-chrome__menu > .modern-chrome__menu-panel,
+  [data-motion-menu] > *
+) {
+  --menu-offset: -4px;
+  animation: none;
+  opacity: 1;
+  translate: none;
+  transition: opacity var(--motion-in, 140ms) var(--motion-curve, ease-out),
+              translate var(--motion-in, 140ms) var(--motion-curve, ease-out);
+}
+
+html[data-study="a"] :is(
+  .anchored-popover[data-menu-side="above"]:where(:not(.todo-popover)),
+  [data-motion-menu] > .slashmenu,
+  [data-motion-menu] > .rewind__menu
+) {
+  --menu-offset: 4px;
+}
+
+/* Let the native details subtree paint through the exit without keeping
+   a second menu logically open during keyboard navigation. */
+html[data-study="a"] .modern-chrome__menu::details-content {
+  transition: content-visibility var(--motion-out, 115ms) allow-discrete;
+}
+
+html[data-study="a"] :is(
+  .anchored-popover[data-ready="false"]:where(:not(.todo-popover)),
+  .anchored-popover[data-state="closing"]:where(:not(.todo-popover)),
+  .modern-chrome__menu:not([open]) > .modern-chrome__menu-panel,
+  [data-motion-menu="closing"] > *
+) {
+  opacity: 0;
+  translate: 0 var(--menu-offset);
+  transition-duration: var(--motion-out, 115ms);
+  pointer-events: none;
+}
+
+@starting-style {
+  html[data-study="a"] :is(
+    .anchored-popover[data-state="open"]:where(:not(.todo-popover)),
+    .modern-chrome__menu[open] > .modern-chrome__menu-panel,
+    [data-motion-menu="open"] > *
+  ) {
+    opacity: 0;
+    translate: 0 var(--menu-offset);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-study="a"] .modern-chrome__menu::details-content {
+    transition: none;
+  }
+  html[data-study="a"] :is(
+    .anchored-popover[data-state]:where(:not(.todo-popover)),
+    .modern-chrome__menu > .modern-chrome__menu-panel,
+    [data-motion-menu] > *
+  ) {
+    transition: none !important;
+    translate: none !important;
+  }
+}

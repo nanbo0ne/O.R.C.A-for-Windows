@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
+import { anchoredPopoverCloseMs, menuStudyA } from "./MotionMenus";
 import {
   calculateAnchoredPopoverPosition,
   type PopoverAlign,
@@ -15,7 +16,6 @@ type PopoverPhase = "closed" | "open" | "closing";
 
 const EDGE_GAP = 8;
 const DEFAULT_OFFSET = 8;
-export const ANCHORED_POPOVER_CLOSE_MS = 140;
 
 function samePosition(a: PopoverPosition | null, b: PopoverPosition): boolean {
   return !!a && Math.abs(a.left - b.left) < 0.5 && Math.abs(a.top - b.top) < 0.5;
@@ -64,7 +64,7 @@ export function AnchoredPopover({
       phaseRef.current = "closed";
       setPhase("closed");
       setPosition(null);
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
+    }, reduceMotion ? 0 : anchoredPopoverCloseMs());
     return () => {
       if (id !== undefined) window.clearTimeout(id);
     };
@@ -93,6 +93,9 @@ export function AnchoredPopover({
         viewportHeight: window.innerHeight,
         edgeGap: EDGE_GAP,
       });
+      if (menuStudyA() && popoverRef.current) {
+        popoverRef.current.dataset.menuSide = next.top < anchor.top ? "above" : "below";
+      }
       setPosition((current) => (samePosition(current, next) ? current : next));
     };
     const scheduleUpdate = () => {
@@ -137,7 +140,7 @@ export function AnchoredPopover({
       document.removeEventListener("click", closeOnOutsideClick);
       window.removeEventListener("resize", closeOnViewportChange);
     };
-  }, [anchorRef, onClose, open]);
+  }, [anchorRef, onClose, open, closing]);
 
   if (!rendered) return null;
 
@@ -145,6 +148,7 @@ export function AnchoredPopover({
     <div
       ref={popoverRef}
       data-anchored-popover="active"
+      inert={menuStudyA() && (closing || phase === "closing")}
       data-ready={position ? "true" : "false"}
       data-state={closing || phase === "closing" ? "closing" : "open"}
       aria-hidden={closing || phase === "closing" ? true : undefined}

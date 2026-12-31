@@ -1,4 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MotionMenu } from "./components/MotionMenus";
+import { MotionChat } from "./components/MotionChat";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 import { ShellExpandProvider, useShellExpand } from "./lib/shellExpand";
 import {
@@ -111,20 +113,21 @@ import { availableWorkspacePanelWidth, resolveWorkspacePanelWidth, workspacePane
 import logoSymbol from "./assets/logo-symbol.png";
 
 const SIDEBAR_COLLAPSED_KEY = "orca.sidebar.collapsed";
-const SIDEBAR_DEFAULT_WIDTH = 264;
-const SIDEBAR_MIN_WIDTH = 264;
+const windowsLayout = detectBrowserPlatform() === "windows";
+const SIDEBAR_DEFAULT_WIDTH = windowsLayout ? 228 : 264;
+const SIDEBAR_MIN_WIDTH = windowsLayout ? 210 : 264;
 const SIDEBAR_MAX_WIDTH = 300;
 const SIDEBAR_VIEWPORT_RATIO = 0.18;
 const CHAT_MIN_WIDTH = 400;
 const CHAT_COMFORT_MIN_WIDTH = 560;
 const WORKSPACE_RESIZER_WIDTH = 8;
 
-const RIGHT_DOCK_TREE_DEFAULT_WIDTH = 300;
-const RIGHT_DOCK_TREE_MIN_WIDTH = 300;
+const RIGHT_DOCK_TREE_DEFAULT_WIDTH = windowsLayout ? 276 : 300;
+const RIGHT_DOCK_TREE_MIN_WIDTH = windowsLayout ? 264 : 300;
 const RIGHT_DOCK_TREE_MAX_WIDTH = 560;
 const RIGHT_DOCK_PREVIEW_DEFAULT_WIDTH = 660;
 const RIGHT_DOCK_PREVIEW_MIN_WIDTH = 420;
-const RIGHT_DOCK_MIN_RENDER_WIDTH = 280;
+const RIGHT_DOCK_MIN_RENDER_WIDTH = windowsLayout ? 264 : 280;
 const RIGHT_DOCK_MAX_WIDTH = 860;
 
 type WorkspaceChangeListEntry = { key: string; path: string; meta: string; time: string; detail: string };
@@ -181,6 +184,7 @@ function clampRightDockTreeWidth(width: number): number {
 }
 
 function defaultSidebarWidth(): number {
+  if (windowsLayout) return SIDEBAR_DEFAULT_WIDTH;
   if (typeof window !== "undefined") {
     return clampSidebarWidth(window.innerWidth * SIDEBAR_VIEWPORT_RATIO);
   }
@@ -634,6 +638,12 @@ export default function App() {
   const [composerPasteRequest, setComposerPasteRequest] = useState(0);
   const [transientOverlayDismissSignal, setTransientOverlayDismissSignal] = useState(0);
   const [desktopPlatform, setDesktopPlatform] = useState<DesktopPlatform>(detectBrowserPlatform);
+  const windowsUI = desktopPlatform === "windows";
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    if (windowsUI) root.dataset.study = "a";
+    return () => { delete root.dataset.study; };
+  }, [windowsUI]);
   const [processDisplayMode, setProcessDisplayMode] = useState<ProcessDisplayMode>("compact");
   const [activityIndicatorEnabled, setActivityIndicatorEnabled] = useState(true);
   const [renamingTopicId, setRenamingTopicId] = useState<string | null>(null);
@@ -2799,7 +2809,7 @@ export default function App() {
           onOpenBrowser={() => openRightDockMode("browser")}
         />
 
-        <aside className={`sidebar${responsiveSidebarCollapsed ? " sidebar--collapsed" : ""}${workMonitorOpen && !responsiveSidebarCollapsed && !settingsTarget && !histView ? " sidebar--monitor-open" : ""}`} aria-label={t("sidebar.navigation")}>
+        <aside inert={responsiveSidebarCollapsed} className={`sidebar${responsiveSidebarCollapsed ? (windowsUI ? " motion-rail-closed" : " sidebar--collapsed") : ""}${workMonitorOpen && !responsiveSidebarCollapsed && !settingsTarget && !histView ? " sidebar--monitor-open" : ""}`} aria-label={t("sidebar.navigation")}>
           <div className="sidebar__brand" aria-hidden={responsiveSidebarCollapsed}>
 			<img src={logoSymbol} alt="O.R.C.A." className="sidebar__brand-logo" draggable={false} />
 			<span className="sidebar__brand-text">O.R.C.A.</span>
@@ -2834,9 +2844,9 @@ export default function App() {
             />
           </section>
 
-          {workMonitorOpen && !responsiveSidebarCollapsed && !settingsTarget && !histView && (
+          <MotionChat open={workMonitorOpen && !responsiveSidebarCollapsed && !settingsTarget && !histView}>{() => (
             <WorkMonitor key={activeTabId} tabId={activeTabId ?? ""} onClose={() => setWorkMonitorOpen(false)} />
-          )}
+          )}</MotionChat>
           <nav className="sidebar__nav">
             <Tooltip label={workMonitorLabels(locale).name} fill side="right" disabled={sidebarNavTooltipDisabled}>
               <button className="sidebar__navitem" aria-expanded={workMonitorOpen} onClick={() => { setWorkMonitorOpen(open => !open); setSidebarCollapsed(false); }}>
@@ -2966,7 +2976,7 @@ export default function App() {
                     <Download size={14} />
                   </button>
                 </Tooltip>
-                {topicExportOpen && (
+                <MotionMenu>{topicExportOpen && (
                   <div className="topicbar__export-menu" role="menu">
                     <button type="button" role="menuitem" onClick={() => void exportSession("markdown")}>
                       <FileText size={13} />
@@ -2985,7 +2995,7 @@ export default function App() {
                       <span>{t("topicBar.exportImage")}</span>
                     </button>
                   </div>
-                )}
+                )}</MotionMenu>
               </div>
               <Tooltip label={t("workspace.changedTab")}>
                 <button
@@ -3012,7 +3022,7 @@ export default function App() {
                     <MoreHorizontal size={15} />
                   </button>
                 </Tooltip>
-                {topicOverflowOpen && (
+                <MotionMenu>{topicOverflowOpen && (
                   <div className="topicbar__overflow-menu" role="menu">
                     <button type="button" role="menuitem" onClick={() => { void navigator.clipboard?.writeText(getSessionMarkdown()); setTopicOverflowOpen(false); }}>
                       <FileText size={13} /><span>{t("topicBar.copyAll")}</span>
@@ -3024,7 +3034,7 @@ export default function App() {
                       <GitBranch size={13} /><span>{t("workspace.changedTab")}</span>
                     </button>
                   </div>
-                )}
+                )}</MotionMenu>
               </div>
               <Tooltip label={t("topicBar.command")}>
                 <button

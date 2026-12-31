@@ -1,7 +1,8 @@
 // ContextPanel shows the active tab's context gauge, token usage, read files,
 // and workspace changes. All visible text is routed through the i18n dictionary.
-import { useCallback, useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { windowsMotion } from "../lib/windowsMotion";
+import { ChevronDown, FileText } from "lucide-react";
 import { asArray } from "../lib/array";
 import { occupancy, sessionMetrics } from "../lib/sessionMetrics";
 import { app } from "../lib/bridge";
@@ -92,6 +93,9 @@ export function ContextPanel({
 }: ContextPanelProps) {
   const t = useT();
   const [infoState, setInfoState] = useState<{ tabId: string; info: ContextPanelInfo } | null>(null);
+  const disclosure = windowsMotion();
+  const legendId = useId();
+  const [shownTab, showLegend] = useState<string | null>(null);
   const infoSignatureRef = useRef("");
   const refreshSeqRef = useRef(0);
   const activeTabIdRef = useRef(tabId);
@@ -154,6 +158,14 @@ export function ContextPanel({
     labels[key] + " " + percent(value)
   ).join(" · ") : unavailable;
   const compactPct = context?.compactRatio ? Math.round(context.compactRatio * 100) : 0;
+  const expanded = total > 0 && shownTab === (tabId ?? "");
+  // Round cumulative shares so that the displayed estimates add up to the usage.
+  let sum = 0;
+  const amounts = segments.map(({ value }) => {
+    const before = Math.round(windowUsage.used * sum / total);
+    sum += value;
+    return Math.round(windowUsage.used * sum / total) - before;
+  });
   const readFiles = asArray(info?.readFiles);
   const changedFiles = asArray(info?.changedFiles);
   const currency = (context?.sessionCurrency || info?.sessionCurrency || sessionCurrency || usage?.currency || "").trim();
@@ -175,42 +187,65 @@ export function ContextPanel({
     detail: asArray(f.turns).length > 0 ? `T${asArray(f.turns).join(",")}` : "",
   }));
   const health = contextHealth(windowUsage.pct ?? 0, cachePercent ?? 0, readRows.length);
+  const track = (
+    <span className="context-panel__usage-track" title={disclosure ? undefined : breakdown}
+      role="img" aria-label={windowUsage.label + " · " + breakdown}>
+      <span className="context-panel__usage-fill" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }}>
+        {!total && <span className="context-panel__usage-segment context-panel__usage-segment--other" style={{ flex: 1 }} />}
+        {segments.map(({key, value}) => (
+          <span key={key} className={`context-panel__usage-segment context-panel__usage-segment--${key}`} style={{ flex: value + " 1 0%" }} />
+        ))}
+      </span>
+      {compactPct > 0 && <span className="context-panel__compact-marker" style={{ left: Math.min(100, compactPct) + "%" }} />}
+    </span>
+  );
+  const legend = (
+    <>
+      <SectionHeading title={t("context.sources")} meta={total ? (disclosure ? "tokens" : "") : unavailable} />
+      <div className="context-panel__breakdown">
+        {segments.map(({key, value}, index) => (
+          <TokenLegend key={key} label={labels[key]} value={percent(value)} color={key}
+            amount={disclosure ? amounts[index] : undefined} />
+        ))}
+      </div>
+    </>
+  );
 
   return (
     <div className="context-panel">
       <div className="context-panel__body">
         <section className="context-panel__overview">
-          <section className="context-panel__usage">
+          <section className="context-panel__usage" data-disclosed={expanded} data-available={!!total}>
             <SectionHeading title={t("context.windowTitle")} meta={windowUsage.label} />
             <div className="context-panel__usage-visual">
               <div className="context-panel__usage-copy">
                 <strong>{windowUsage.available ? windowUsage.used.toLocaleString() : unavailable}</strong>
                 {windowUsage.window > 0 && <span>/ {windowUsage.window.toLocaleString()} tokens</span>}
               </div>
-              {windowUsage.window > 0 && (
-                <div className="context-panel__usage-track" title={breakdown} role="img" aria-label={windowUsage.label + " · " + breakdown}>
-                  <span className="context-panel__usage-fill" style={{ width: Math.min(100, windowUsage.pct ?? 0) + "%" }}>
-                    {!total && <span className="context-panel__usage-segment context-panel__usage-segment--other" style={{ flex: 1 }} />}
-                    {segments.map(({key, value}) => (
-                      <span key={key} className={`context-panel__usage-segment context-panel__usage-segment--${key}`} style={{ flex: value + " 1 0%" }} />
-                    ))}
-                  </span>
-                  {compactPct > 0 && <span className="context-panel__compact-marker" style={{ left: Math.min(100, compactPct) + "%" }} />}
-                </div>
-              )}
+              {windowUsage.window > 0 && (disclosure ? (
+                <button type="button" className="usage-disclosure" disabled={!total}
+                  aria-label={t("context.sources") + " · " + windowUsage.label} aria-controls={legendId}
+                  aria-expanded={expanded} onClick={() => showLegend(expanded ? null : tabId ?? "")}>
+                  {total > 0 && <ChevronDown className="usage-chevron" size={14} aria-hidden="true" />}
+                  {track}
+                </button>
+              ) : track)}
               <div className="context-panel__usage-note">
                 <span className={`session-health session-health--${health.tone}`}>{!windowUsage.available ? unavailable : windowUsage.estimated ? t(windowUsage.lastMeasured ? "stats.lastMeasured" : "stats.estimated") : t(health.shortKey, health.vars)}</span>
                 {compactPct > 0 && <span>{t("stats.limit")} {compactPct}%</span>}
               </div>
             </div>
           </section>
-          <section className="context-panel__section" aria-label={t("context.sources")}>
-            <SectionHeading title={t("context.sources")} meta={total ? "" : unavailable} />
-            <div className="context-panel__breakdown">
-              {segments.map(({key, value}) => (
-                <TokenLegend key={key} label={labels[key]} value={percent(value)} color={key} />
-              ))}
+          {disclosure && (
+            <div id={legendId} className="usage-fold" aria-hidden={!expanded}>
+              <div className="usage-clip">
+                <section className="context-panel__section" aria-label={t("context.sources")}>{legend}</section>
+              </div>
             </div>
+          )}
+          <section className={disclosure ? "context-panel__section usage-summary" : "context-panel__section"}
+            aria-label={disclosure ? undefined : t("context.sources")}>
+            {!disclosure && legend}
             <div className="context-panel__stats">
               {cachePercent != null && <MetricCard label={t("context.cacheHit")} value={cachePercent + "%"} tone="accent" />}
               <MetricCard label={t("context.requests")} value={requests ? String(requests) + (metrics.historyGap ? "+" : "") : "-"} />
@@ -293,11 +328,12 @@ function PreviewSection({
   );
 }
 
-function TokenLegend({ label, value, color }: { label: string; value: number | string; color: string }) {
+function TokenLegend({ label, value, color, amount }: { label: string; value: number | string; color: string; amount?: number }) {
   return (
     <div className="context-panel__legend-row">
       <span className={`context-panel__legend-dot context-panel__legend-dot--${color}`} />
       <span>{label}</span>
+      {amount != null && <span className="usage-amount">{amount.toLocaleString()}</span>}
       <strong>{typeof value === "number" ? value.toLocaleString() : value}</strong>
     </div>
   );

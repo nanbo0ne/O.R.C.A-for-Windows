@@ -1,3 +1,6 @@
+import { exitDelay } from "../lib/windowsMotion";
+import { useDeferredClose } from "../lib/useMountTransition";
+import { MotionChat } from "./MotionChat";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -192,7 +195,7 @@ function JobRow({ tabId, job, source, index, expanded, toggle }: {
         <Square size={12} aria-hidden />{pending === "stop" ? t.stopping : t.stop}
       </button>}
     </div>
-    {expanded && <JobOutput tabId={tabId} job={job} id={outputId} />}
+    <MotionChat open={expanded}>{() => <JobOutput tabId={tabId} job={job} id={outputId} />}</MotionChat>
   </li>;
 }
 
@@ -214,7 +217,8 @@ function dialogKeyDown(event: KeyboardEvent<HTMLDialogElement>) {
   }
 }
 
-function JobsDialog({ tabs, activeTabId, onActivateTab, sources, index, onDismiss }: DialogProps) {
+function JobsDialog({ tabs, activeTabId, onActivateTab, sources, index, onDismiss: finish }: DialogProps) {
+  const { status: dialogPhase, requestClose: onDismiss } = useDeferredClose(finish, exitDelay());
   const { locale } = useI18n();
   const t = copy[locale];
   const dialog = useRef<HTMLDialogElement>(null);
@@ -271,7 +275,7 @@ function JobsDialog({ tabs, activeTabId, onActivateTab, sources, index, onDismis
   });
 
   return createPortal(
-    <dialog ref={dialog} className="studio-jobs" aria-labelledby={titleId} aria-modal="true"
+    <dialog data-state={dialogPhase} ref={dialog} className="studio-jobs" aria-labelledby={titleId} aria-modal="true"
       onCancel={e => { e.preventDefault(); onDismiss(); }}
       onClose={e => { if (!e.currentTarget.open) onDismiss(); }}
       onKeyDown={dialogKeyDown}

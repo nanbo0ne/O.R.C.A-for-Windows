@@ -1,3 +1,4 @@
+import { exitDelay } from "../lib/windowsMotion";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useT } from "../lib/i18n";
@@ -57,7 +58,7 @@ export function ResizableDrawer({
   );
   const [resizing, setResizing] = useState(false);
   // Slide the drawer back out before the parent unmounts it.
-  const { status, requestClose } = useDeferredClose(onClose, 240);
+  const { status, requestClose } = useDeferredClose(onClose, exitDelay(240));
   const effectiveWidth = useMemo(() => clampDrawerWidth(width, wide, viewportWidth), [viewportWidth, wide, width]);
   const style = useMemo(() => ({ "--drawer-width": `${effectiveWidth}px` }) as CSSProperties, [effectiveWidth]);
 

@@ -288,7 +288,7 @@ check(
 );
 check(
   processCard.includes("const closeFromKeyboard") &&
-    processCard.includes("{hasBody && actualOpen && (") &&
+    processCard.includes("<MotionChat open={hasBody && actualOpen}") &&
     transcript.includes("processOpenOverrides.get(segment.id)") &&
     transcript.includes("next.set(segment.id, nextOpen)"),
   "compact process details can close cleanly and preserve stable segment overrides",

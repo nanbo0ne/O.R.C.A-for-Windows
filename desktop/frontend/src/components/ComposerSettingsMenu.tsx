@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Brain, Check, Gauge, Settings2, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { asArray } from "../lib/array";
 import { app } from "../lib/bridge";
 import { useT } from "../lib/i18n";
 import type { EffortInfo, ModelInfo, PromptMode, ToolApprovalMode } from "../lib/types";
-import { ANCHORED_POPOVER_CLOSE_MS, AnchoredPopover } from "./AnchoredPopover";
+import { AnchoredPopover } from "./AnchoredPopover";
+import { useAnchoredMenu } from "./MotionMenus";
 import { Tooltip } from "./Tooltip";
 
 function promptModeLabelKey(mode: PromptMode): "composer.promptMode.assistant" | "composer.promptMode.coding" {
@@ -55,40 +56,12 @@ export function ComposerSettingsMenu({
   onSetPromptMode: (mode: PromptMode) => void;
 }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
-  const [closing, setClosing] = useState(false);
+  const { open, closing, openMenu, closeMenu } = useAnchoredMenu({ tabId });
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const closeTimerRef = useRef<number | null>(null);
   const levels = asArray(effort?.levels);
   const currentEffort = effort?.current || "auto";
-
-  const clearCloseTimer = useCallback(() => {
-    if (closeTimerRef.current === null) return;
-    window.clearTimeout(closeTimerRef.current);
-    closeTimerRef.current = null;
-  }, []);
-
-  const openMenu = useCallback(() => {
-    clearCloseTimer();
-    setClosing(false);
-    setOpen(true);
-  }, [clearCloseTimer]);
-
-  const closeMenu = useCallback((afterClose?: () => void) => {
-    clearCloseTimer();
-    setClosing(true);
-    window.requestAnimationFrame(() => setOpen(false));
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setClosing(false);
-      afterClose?.();
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
-  }, [clearCloseTimer]);
-
-  useEffect(() => () => clearCloseTimer(), [clearCloseTimer]);
 
   useEffect(() => {
     if (!open) return;

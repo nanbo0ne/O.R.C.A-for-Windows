@@ -1,3 +1,5 @@
+import { exitDelay } from "../lib/windowsMotion";
+import { useDeferredClose } from "../lib/useMountTransition";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ArrowRight, CircleAlert, KeyRound, LoaderCircle, RefreshCw, Settings2, X } from "lucide-react";
 import { app } from "../lib/bridge";
@@ -16,6 +18,7 @@ interface Props {
 }
 
 export function OnboardingOverlay({ tabId, first = false, onComplete }: Props) {
+  const { status: dialogPhase, requestClose } = useDeferredClose(() => onComplete(), exitDelay());
   const { locale } = useI18n();
   const zh = locale === "zh";
   const [address,setAddress] = useState("");
@@ -137,7 +140,7 @@ export function OnboardingOverlay({ tabId, first = false, onComplete }: Props) {
       return;
     }
     setKey("");
-    onComplete();
+    requestClose();
   }
 
   const selected = service?.models.find((item) => item.id === model);
@@ -146,7 +149,7 @@ export function OnboardingOverlay({ tabId, first = false, onComplete }: Props) {
   const canSubmit = canRead && !!model.trim();
   const close = zh ? "取消" : "Cancel";
 
-  return <dialog className="studio-connect" aria-modal="true" aria-labelledby="connect-title" ref={dialog}
+  return <dialog data-state={dialogPhase} className="studio-connect" aria-modal="true" aria-labelledby="connect-title" ref={dialog}
     onKeyDown={e => e.stopPropagation()}
     onCancel={e => {
       e.preventDefault();

@@ -1,14 +1,22 @@
 [English](README.en.md) | **简体中文**
 
-# O.R.C.A. 4.0.0
+# O.R.C.A. 4.0.1
 
 **O.R.C.A.**（**Open Reasoning & Computing Agent**）是面向真实工作的开源 AI 工作区：把模型对话、助手、编程、研究、文件与图片、工程工具、记忆和自动化放在同一个可暂停、可检查、可恢复的应用里。
 
-> O.R.C.A. Studio 4.0.0 支持后台任务完成后自动继续、搜索并批量接入模型，以及离线输入补全。
+> O.R.C.A. Studio 4.0.1 为 Windows 带来更紧凑的界面，给对话留出更多空间，正文字号不变。
 >
-> [双语发布说明](docs/releases/desktop-v4.0.0.md) · [构建清单](docs/build/desktop-v4.0.0.md) · [发布验收记录](docs/audits/desktop-v4.0.0-verification.md)
+> [双语发布说明](docs/releases/desktop-v4.0.1.md) · [构建清单](docs/build/desktop-v4.0.1.md) · [验收清单](docs/audits/desktop-v4.0.1-verification.md)
 
-## 这次更新：O.R.C.A. Studio
+## Windows 版 4.0.1 更新
+
+- **紧凑布局 A。** Windows 版收紧了侧栏、对话区和右侧面板的间距，保留原有正文字号。
+- **工具和菜单。** 工具详情和菜单打开时快速放大，关闭时快速缩小。开启系统的“减少动态效果”偏好后，界面会简化这些动效。
+- **上下文用量。** 悬停在上下文条上可查看用量提示。点击后，条形厚度变为原来的两倍，同时展开用量明细。
+
+本次界面改动仅适用于 Windows。macOS 和 Linux 界面不变，鸿蒙仍为独立预览版。
+
+## O.R.C.A. Studio 使用提示
 
 - **后台任务。** 指定耗时命令在后台执行后，等待这批命令时无需模型反复查询。命令完成、失败或超时后，仍有效的原会话可自动继续。可查看输出、取消自动继续或停止进程。运行期间请保持应用与电脑开启。
 - **模型接入。** 在「设置 → 模型 → 接入」登录鲸栈，或添加自己的 API。搜索并勾选模型，手填未列出的 ID，调整顺序后保存。快速接入仅验证指定模型的工具调用和结果回传，可能产生少量费用。手动保存不代表验证通过。
@@ -23,12 +31,12 @@
 
 | 平台 | 包 | 说明 |
 | --- | --- | --- |
-| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
+| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.1/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.1/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
 | macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel 与 Apple Silicon；托管本地 AI 与电脑操控暂时禁用 |
 | Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu；需要匹配的 WebKitGTK 运行库，托管本地 AI 与电脑操控暂时禁用 |
 
-- [4.0.0 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.0)
-- 下载时核对版本、平台与文件名。
+- [Windows 4.0.1 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.1)
+- 下载时核对版本、平台与文件名，并验证 Minisign 签名和 SHA-256 校验值。
 - Windows 发布者签名与 macOS 公证限制延续：Windows 包未作 Authenticode 发布者签名，macOS 包未公证。Minisign 用于更新完整性校验，不等于操作系统发布者认证。
 - 不要在文档提交 API key；正式包不内置任何供应商密钥。
 
@@ -157,7 +165,7 @@ Windows 需要 WebView2；macOS 使用系统 WebKit；Linux 需要 GTK/WebKitGTK
 - Windows 已安装版本只提供“明确下载 → 用户确认退出 → 运行安装器”的流程；不会在后台自动下载或自动安装。关闭前保存会话和草稿，失败时保留原安装。
 - 下载界面显示来源、实测速度与预计剩余时间；持续低速时提示切源。先取消，再选择另一来源并重试，可继续有效断点。备用文件必须匹配签名清单中的版本、大小与摘要，切源不会放宽校验。速度取决于当前网络和服务器，不保证 GitHub 更快。
 - macOS/Linux 显示可用版本和校验信息，打开对应下载页/包；不把跨平台自更新当成已完成能力。macOS 的主检查地址如上，GitHub 是回退来源。
-- 无可用应用内更新流程的旧版本用户需从已发布的 Release 页手动下载并安装一次；不要修改配置版本或手工替换凭据文件来“强制升级”。3.0.13 使用原生 Go 检测和新版保存草稿/会话的退出通道，继续禁止跳过安装文件；强制结束无响应旧版本不能保证保存尚未落盘的内容，手动升级前请保存任务。升级与数据保留的测试结果见发布验收记录。
+- 无可用应用内更新流程的旧版本用户需从已发布的 Release 页手动下载并安装一次；不要修改配置版本或手工替换凭据文件来“强制升级”。3.0.13 使用原生 Go 检测和新版保存草稿/会话的退出通道，继续禁止跳过安装文件；强制结束无响应旧版本不能保证保存尚未落盘的内容，手动升级前请保存任务。
 
 ## 配置与迁移
 
@@ -199,7 +207,7 @@ wails build
 | 白屏或窗口异常 | WebView2/WebKitGTK/GTK 版本、GPU 驱动、Modern/Classic 选择；先重启并收集日志，再判断是否为原生问题 |
 | 更新器无响应 | 先访问主 manifest，再检查 GitHub 回退、签名/版本字段和系统代理；Windows 手动下载并退出安装，不要期待后台安装 |
 
-构建方式见[构建清单](docs/build/desktop-v4.0.0.md)；验收记录见[详细验收记录](docs/audits/desktop-v4.0.0-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
+构建方式见[构建清单](docs/build/desktop-v4.0.1.md)；验收范围见[验收清单](docs/audits/desktop-v4.0.1-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
 
 ## 许可
 

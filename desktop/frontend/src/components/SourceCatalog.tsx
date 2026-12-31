@@ -1,3 +1,5 @@
+import { exitDelay } from "../lib/windowsMotion";
+import { useDeferredClose } from "../lib/useMountTransition";
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Plus, Search, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
@@ -9,7 +11,8 @@ interface CatalogProps {
   onDismiss: () => void;
 }
 
-export function SourceCatalog({ available, selected, onApply, onDismiss }: CatalogProps) {
+export function SourceCatalog({ available, selected, onApply, onDismiss: finish }: CatalogProps) {
+  const { status: dialogPhase, requestClose: onDismiss } = useDeferredClose(finish, exitDelay());
   const zh = useI18n().locale === "zh";
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState("");
@@ -36,7 +39,7 @@ export function SourceCatalog({ available, selected, onApply, onDismiss }: Catal
     return () => node.close();
   }, []);
 
-  return <dialog className="source-catalog" ref={dialog} aria-modal="true"
+  return <dialog data-state={dialogPhase} className="source-catalog" ref={dialog} aria-modal="true"
     aria-label={zh ? "选择模型" : "Select models"}
     onCancel={e => { e.preventDefault(); e.stopPropagation(); onDismiss(); }}
     onKeyDown={e => e.stopPropagation()}>

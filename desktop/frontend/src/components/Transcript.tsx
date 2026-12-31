@@ -9,6 +9,7 @@ import { replaceAttachmentRefsForDisplay } from "../lib/attachmentDisplay";
 import { readinessNoticeText } from "../lib/readinessNotice";
 import { useTranscriptObstruction } from "../lib/useTranscriptObstruction";
 import { AssistantMessage, TurnActions, UserMessage } from "./Message";
+import { MotionChat } from "./MotionChat";
 import { ProcessBrainIcon, ProcessCard, ProcessInfoIcon, ProcessPhaseIcon, ProcessStatusIcon, ProcessToolIcon } from "./ProcessCard";
 import { ToolCard } from "./ToolCard";
 import { ArrowDown, ArrowRightLeft, Check, ChevronRight, ListChecks, TriangleAlert } from "lucide-react";
@@ -192,11 +193,13 @@ function TimelineProcessGroup({
         {running && !activity?.phase && <ProcessStatusIcon state="running" label={runningLabel} />}
         <ChevronRight className="timeline-process-group__chevron" size={13} aria-hidden="true" />
       </button>
-      {open && (
-        <div className="timeline-process-group__details process-activity-rail">
-          {visible.map((item) => renderProcessItem(item, subcalls, liveToolID, mode === "detailed"))}
-        </div>
-      )}
+      <MotionChat open={open}>
+        {() => (
+          <div className="timeline-process-group__details process-activity-rail">
+            {visible.map((item) => renderProcessItem(item, subcalls, liveToolID, mode === "detailed"))}
+          </div>
+        )}
+      </MotionChat>
       {activity?.phase && <ProcessActivityMark visual={activity} />}
     </div>
   );
@@ -491,13 +494,15 @@ function CompletedTurn({
     <>
       <div className={`turn-stats-row turn-process-panel${open ? " turn-stats-row--open" : ""}`}>
         <TurnStatsHeader item={stats} open={open} onToggle={() => setOpen((value) => !value)} />
-        {open && (
-          <div className="completed-turn__details">
-            <div className="completed-turn__timeline process-activity-rail">
-              {hidden.map((item) => renderProcessItem(item, subcalls, liveToolID, showReasoning))}
+        <MotionChat open={open}>
+          {() => (
+            <div className="completed-turn__details">
+              <div className="completed-turn__timeline process-activity-rail">
+                {hidden.map((item) => renderProcessItem(item, subcalls, liveToolID, showReasoning))}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </MotionChat>
       </div>
       <AssistantMessage item={final} />
     </>
@@ -1053,8 +1058,19 @@ export function Transcript({
       const el = e.target as Element | null;
       if (!el || !el.closest(".turn-actions")) setOpenAction(null);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setOpenAction(null);
+    };
+    if (document.documentElement.dataset.study === "a") {
+      document.addEventListener("keydown", onKey, true);
+    }
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("mousedown", onDown);
+    };
   }, [openAction]);
 
   const userTurn = useMemo(() => new Map(questions.map((question) => [question.id, question.turn])), [questions]);

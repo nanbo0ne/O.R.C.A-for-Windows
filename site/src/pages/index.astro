@@ -5,9 +5,21 @@ import community from '../data/community.json';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repo = 'https://github.com/nanbo0ne/O.R.C.A-for-Windows';
 
-const desktopVer = '4.0.0';
+const desktopVer = '4.0.1';
 const downloadVer = desktopVer;
 const R2 = `https://orca.aichat.diy/releases/desktop-v${downloadVer}`;
+const previewVer = '4.0.1-preview.1';
+const previewTag = `platform-v${previewVer}`;
+const preview = `https://orca.aichat.diy/downloads/packages/${previewTag}`;
+const packages = [
+  { os: 'mac', name: 'macOS', meta: '.dmg · Apple Silicon & Intel', detail: 'macOS 12+', file: 'O.R.C.A-macos-universal.dmg' },
+  { os: 'win', name: 'Windows', meta: '.exe · x64 · Windows 10+', detail: ['Installer', '安装版'], file: 'O.R.C.A-for-Windows-windows-amd64-installer.exe', stable: true },
+  { os: 'linux', name: 'Linux', meta: '.deb · x64 · Debian / Ubuntu', alt: '.tar.gz', extra: 'O.R.C.A-linux-amd64.tar.gz', file: 'O.R.C.A-linux-amd64.deb' },
+  { os: 'harmony', name: 'HarmonyOS PC', meta: ['.hap · unsigned · API 18', '.hap · 未签名 · API 18'], alt: ['DevEco project', 'DevEco 工程'], extra: 'O.R.C.A-HarmonyOS-PC.zip', file: 'O.R.C.A-HarmonyOS-PC-unsigned.hap' },
+  { os: 'portable', name: ['Windows Portable', 'Windows 便携版'], meta: '.zip · x64 · Windows 10+', detail: ['No installer', '解压运行'], file: 'O.R.C.A-for-Windows-windows-amd64.zip', stable: true },
+  { os: 'linux-arm', name: 'Linux ARM64', meta: '.deb · arm64 · Debian / Ubuntu', alt: '.tar.gz', extra: 'O.R.C.A-linux-arm64.tar.gz', file: 'O.R.C.A-linux-arm64.deb' },
+];
+const label = (s: string | string[] | undefined, lang: number) => Array.isArray(s) ? s[lang] : s;
 
 const fmtN = (n) => Number(n).toLocaleString('en-US');
 const avClass = (i) => 'av' + (i % 5 === 2 ? ' sm' : i % 7 === 3 ? ' lg' : '');
@@ -16,7 +28,7 @@ const compactCrew = community.list.length <= 8;
 const rowA = community.list.slice(0, half);
 const rowB = community.list.slice(half);
 
-const desc = "O.R.C.A. 4.0.0 is an open-source AI workspace for coding, research, image attachments, files, and office artifacts, with cloud providers and configured external local services. It brings Assistant, Coding, ORCA Agent, memory, and automation together in Modern and Classic layouts.";
+const desc = "O.R.C.A. 4.0.1 is an open-source AI workspace for coding, research, image attachments, files, and office artifacts, with cloud providers and configured external local services. It brings Assistant, Coding, ORCA Agent, memory, and automation together in Modern and Classic layouts.";
 const ld = {
   '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
@@ -70,13 +82,17 @@ const ld = {
         <span class="l-en">Choose cloud providers, then use O.R.C.A to code, research, analyze images you attach, and create work artifacts. External compatible local services remain available when configured.</span>
         <span class="l-zh">自由选择云端供应商，使用 O.R.C.A 编程、调研、分析你附上的图片和制作办公产物；已配置的外部兼容本地服务仍可使用。</span>
       </p>
-      <p class="release-line reveal"><span class="l-en">O.R.C.A. Studio 4.0.0 adds background commands with automatic follow-up, a searchable model catalog and offline input completion. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.0.md`}>Release notes</a></span><span class="l-zh">O.R.C.A. Studio 4.0.0 支持后台任务完成后自动继续、搜索并批量接入模型，以及离线输入补全。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.0.md`}>发布说明</a></span></p>
+      <p class="release-line reveal"><span class="l-en">O.R.C.A. Studio 4.0.1 for Windows brings a more compact layout, quick transitions and an expandable context meter. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>Release notes</a></span><span class="l-zh">O.R.C.A. Studio 4.0.1 Windows 版优化了界面间距和开合动效。点击上下文彩条，即可查看各项占比和估算用量。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>发布说明</a></span></p>
       <div class="hero-cta reveal" style="--d:0.18s">
-        <a class="btn btn-dark" data-os-dl data-goto="desktop" href="#start"><span class="l-en">Download for <span class="os-name">macOS</span></span><span class="l-zh">下载 <span class="os-name">macOS</span> 版</span></a>
+        <a class="btn btn-dark" data-os-dl data-goto="desktop" href="#desktop"><span class="l-en">Download O.R.C.A. Studio</span><span class="l-zh">下载 O.R.C.A. Studio</span></a>
         <span class="install"><span class="ps1">$</span>npm i -g orca-agent<button data-copy="npm i -g orca-agent">Copy</button></span>
         <a class="btn btn-ghost" href="#how"><span class="l-en">How it works ↓</span><span class="l-zh">工作原理 ↓</span></a>
       </div>
-      <div class="also reveal" style="--d:0.22s"><span class="l-en">Also via <a href="#start" data-goto="brew">Homebrew</a> and <a href="#start" data-goto="desktop">desktop apps</a> · macOS / Windows / Linux</span><span class="l-zh">也可通过 <a href="#start" data-goto="brew">Homebrew</a> 与<a href="#start" data-goto="desktop">桌面端</a>安装 · macOS / Windows / Linux</span></div>
+      <div class="also reveal" style="--d:0.22s; text-wrap:balance">
+        <a href="#start" data-goto="brew">Homebrew</a> ·
+        <a href="#desktop" data-goto="desktop"><span class="l-en">Desktop downloads</span><span class="l-zh">桌面端下载</span></a>
+        · macOS / Windows / Linux / <span style="white-space:nowrap"><span class="l-en">HarmonyOS PC (developer preview)</span><span class="l-zh">鸿蒙电脑（开发预览）</span></span>
+      </div>
 
       <div class="term-stage reveal" style="--d:0.26s">
         <div class="fig"><span class="l-en">fig. 01 — illustrative session, not a measured benchmark or bill</span><span class="l-zh">图 01：会话示意，不代表实测速率、命中率或账单</span></div>
@@ -241,9 +257,7 @@ const ld = {
     <h2 class="reveal"><span class="l-en">Start a session that <span class="em">lasts.</span></span><span class="l-zh">开启一场<span class="em">不会中断</span>的会话。</span></h2>
     <p class="reveal" style="--d:0.08s"><span class="l-en">Open source under MIT. Bring a provider key or connect an external compatible local service; you choose where model requests are processed.</span><span class="l-zh">MIT 开源。使用自己的供应商密钥或连接外部兼容本地服务，由你决定模型请求在哪里处理。</span></p>
 
-    <div class="dl reveal" style="--d:0.14s">
-      <p class="dl-note"><span class="l-en">Choose your desktop package and check signatures and checksums on the <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Release page</a>. Flash retains <code>deepseek/deepseek-flash</code>: native vision, 1M context, up to 384K output, tools, and JSON. Old Flash/Vision names are aliases; Pro remains text-only.</span><span class="l-zh">按平台选择桌面安装包，并核对签名和校验表，详见 <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Release 页面</a>。Flash 沿用 <code>deepseek/deepseek-flash</code>，支持原生视觉、1M 上下文、最大 384K 输出、工具及 JSON；旧 Flash/Vision 名称为别名，Pro 保持文本模型。</span></p>
-      <p class="dl-note"><span class="l-en">Download 4.0.0 packages using the platform buttons below. Verify signatures and checksums before installation. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.0.md`}>Bilingual notes</a>, <a href={`${base}/docs/`}>model and RMB pricing reference</a>, and <a href={`${repo}/blob/main/docs/audits/desktop-v4.0.0-verification.md`}>verification</a>.</span><span class="l-zh">下方平台按钮提供 4.0.0 安装包，安装前请核验签名与校验和。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.0.md`}>双语说明</a>、<a href={`${base}/docs/`}>模型与人民币价格参考</a>及<a href={`${repo}/blob/main/docs/audits/desktop-v4.0.0-verification.md`}>验收记录</a>。</span></p>
+    <div class="dl reveal" id="desktop" style="--d:0.14s">
       <div class="dl-tabs" role="tablist">
         <button class="dl-tab active" type="button" data-pane="npm" role="tab">npm</button>
         <button class="dl-tab" type="button" data-pane="brew" role="tab">Homebrew</button>
@@ -273,25 +287,44 @@ const ld = {
       </div>
 
       <div class="dl-pane" data-pane="desktop">
-        <div class="os-grid">
-          <div class="os-card" data-os="mac">
-            <h4>macOS</h4>
-            <span class="meta">.dmg · universal (Apple Silicon &amp; Intel)</span>
-            <a class="btn btn-light" href={`${R2}/O.R.C.A-macos-universal.dmg`} download><span class="l-en">Download · v<span class="rxv">{downloadVer}</span></span><span class="l-zh">下载 · v<span class="rxv">{downloadVer}</span></span></a>
-          </div>
-          <div class="os-card" data-os="win">
-            <h4>Windows</h4>
-            <span class="meta">.exe installer · x64 · Windows 10+</span>
-            <a class="btn btn-light" href={`${R2}/O.R.C.A-for-Windows-windows-amd64-installer.exe`} download><span class="l-en">Download · v<span class="rxv">{downloadVer}</span></span><span class="l-zh">下载 · v<span class="rxv">{downloadVer}</span></span></a>
-          </div>
-          <div class="os-card" data-os="linux">
-            <h4>Linux</h4>
-            <span class="meta">.deb · amd64 · Debian / Ubuntu</span>
-            <a class="btn btn-light" href={`${R2}/O.R.C.A-linux-amd64.deb`} download><span class="l-en">Download · v<span class="rxv">{downloadVer}</span></span><span class="l-zh">下载 · v<span class="rxv">{downloadVer}</span></span></a>
-          </div>
+        <div class="preview-note">
+          <span class="l-zh">macOS、Linux 和鸿蒙电脑均为预览版，未经真机实测，可能存在兼容问题。<a href={`${repo}/releases/tag/${previewTag}`}>安装说明</a></span>
+          <span class="l-en">macOS, Linux and HarmonyOS PC previews are untested on real devices and may not work. <a href={`${repo}/releases/tag/${previewTag}`}>Installation notes</a></span>
         </div>
-        <div class="dl-note"><span class="l-en">v<span class="rxv">{downloadVer}</span> desktop downloads and verification files follow the <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>desktop Release page assets</a>. Installed Windows builds require explicit download and exit to install, with no automatic download. Other platforms open the download page/package. Computer Use is temporarily disabled on all platforms.</span><span class="l-zh">桌面版 v<span class="rxv">{downloadVer}</span> 下载与校验文件以 <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>桌面端 Release 页资产</a>为准。Windows 安装版需主动下载并退出安装，不会自动下载；其他平台打开下载页或包。所有平台电脑操控暂时禁用。</span></div>
-        <div class="dl-note"><span class="l-en">Windows packages lack Authenticode publisher signing; macOS packages are not notarized. Minisign verifies update integrity, not operating-system publisher trust. 3.0.13 distinguishes file locks, permissions, and detection failures. Forced termination of unresponsive older versions cannot guarantee preservation of unsaved content; save tasks before manual upgrades.</span><span class="l-zh">Windows 包未作 Authenticode 发布者签名，macOS 包未公证。Minisign 验证更新完整性，不等于操作系统发布者认证。3.0.13 区分文件占用、权限与检测失败。强制结束无响应旧版本不能保证保存未落盘内容，手动升级前请保存任务。</span></div>
+        <div class="os-grid">
+          {packages.map(pkg => (
+            <div class="os-card" data-os={pkg.os}>
+              <h4><span class="l-en">{label(pkg.name, 0)}</span><span class="l-zh">{label(pkg.name, 1)}</span></h4>
+              <div class="meta">
+                <span class="l-en">{label(pkg.meta, 0)}</span><span class="l-zh">{label(pkg.meta, 1)}</span>
+                <br />
+                {pkg.extra ? (
+                  <a href={`${preview}/${pkg.extra}`} download>
+                    <span class="l-en">{label(pkg.alt, 0)}{pkg.os === 'harmony' ? ' (.zip)' : ' archive'}</span>
+                    <span class="l-zh">{label(pkg.alt, 1)}{pkg.os === 'harmony' ? ' (.zip)' : ' 压缩包'}</span>
+                  </a>
+                ) : (
+                  <><span class="l-en">{label(pkg.detail, 0)}</span><span class="l-zh">{label(pkg.detail, 1)}</span></>
+                )}
+              </div>
+              <a class="btn btn-light" href={`${pkg.stable ? R2 : preview}/${pkg.file}`} download>
+                <span class="l-en">{pkg.stable ? `Download · v${downloadVer}` : pkg.os === 'harmony' ? 'Developer HAP' : 'Download · Preview 1'}</span>
+                <span class="l-zh">{pkg.stable ? `下载 · v${downloadVer}` : pkg.os === 'harmony' ? '下载 · 开发预览版' : '下载 · 4.0.1 预览版'}</span>
+              </a>
+            </div>
+          ))}
+        </div>
+        <div class="dl-note">
+          <span class="l-zh">鸿蒙电脑仅提供网关对话和文档问答，需开发者签名，不能直接安装。macOS 未公证，Windows 未作发布者签名。</span>
+          <span class="l-en">HarmonyOS PC supports gateway chat and document Q&amp;A only. Sign the HAP before installation. macOS is not notarized and Windows lacks publisher signing.</span>
+        </div>
+        <div class="dl-note">
+          <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Windows v{downloadVer}</a> ·
+          <a href={`${repo}/blob/desktop-v${downloadVer}/docs/audits/desktop-v4.0.1-verification.md`}><span class="l-zh">验收记录</span><span class="l-en">Verification</span></a> ·
+          <a href={`${repo}/releases/tag/${previewTag}`}><span class="l-zh">预览版说明与签名</span><span class="l-en">Preview notes &amp; signatures</span></a> ·
+          <a href={`${preview}/SHA256SUMS.txt`} download><span class="l-zh">预览版 SHA-256</span><span class="l-en">Preview SHA-256</span></a> ·
+          <a href={`${base}/docs/`}><span class="l-zh">模型与定价</span><span class="l-en">Models &amp; pricing</span></a>
+        </div>
       </div>
     </div>
   </section>

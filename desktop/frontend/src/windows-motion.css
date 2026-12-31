@@ -1,0 +1,211 @@
+html[data-study="a"],html[data-study="a"] .app {
+  --motion-in:140ms;
+  --motion-out:115ms;
+  --motion-curve:cubic-bezier(.22,.78,.22,1);
+  --dur-fast:95ms;
+  --dur-base:var(--motion-in);
+  --dur-slow:var(--motion-in);
+  --dur-slower:var(--motion-in);
+}
+html[data-study] .workbench-dock .context-panel__usage {
+  position:relative;
+  --usage-time:var(--motion-out);
+}
+html[data-study] .context-panel__usage[data-disclosed=true] { --usage-time:var(--motion-in); }
+html[data-study] .context-panel__usage[data-available=true] .context-panel__section-head { padding-right:19px; }
+html[data-study] .workbench-dock .usage-disclosure {
+  position:static;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  width:100%;
+  margin:-7px 0;
+  padding:7px 0;
+  appearance:none;
+  color:var(--lab-muted);
+  outline:none;
+  border:none;
+  background:transparent;
+  cursor:pointer;
+  transition:color 90ms ease;
+}
+.usage-disclosure:disabled { pointer-events:none; }
+.usage-chevron {
+  position:absolute;
+  top:calc(var(--lab-pad) - 2px);
+  right:-5px;
+  box-sizing:content-box;
+  padding:5px;
+  pointer-events:auto;
+  transition:transform var(--usage-time) var(--motion-curve);
+}
+.usage-disclosure[aria-expanded=true] .usage-chevron { transform:rotate(180deg); }
+html[data-study] .workbench-dock .usage-disclosure:is(:hover,:focus-visible) { color:var(--lab-accent); }
+html[data-study="a"] .app .workbench-dock .usage-disclosure .context-panel__usage-track {
+  height:calc(var(--dock-bar) / 2);
+  outline:1px solid transparent;
+  outline-offset:2px;
+  filter:brightness(1);
+  transition:height var(--usage-time) var(--motion-curve), filter 100ms ease, outline-color 100ms ease;
+}
+html[data-study="a"] .app .workbench-dock .usage-disclosure[aria-expanded=true] .context-panel__usage-track {
+  height:var(--dock-bar);
+}
+html[data-study="a"] .app .workbench-dock .usage-disclosure:hover .context-panel__usage-track {
+  filter:brightness(.945);
+  outline-color:color-mix(in srgb, var(--lab-accent) 45%, var(--lab-surface));
+}
+html[data-study="a"] .app .workbench-dock .usage-disclosure:focus-visible .context-panel__usage-track {
+  outline:2px solid var(--lab-accent);
+}
+html[data-study="a"] .app .workbench-dock .usage-disclosure:active .context-panel__usage-track {
+  filter:brightness(.89);
+}
+.usage-fold {
+  display:grid;
+  grid-template-rows:0fr;
+  transition:grid-template-rows var(--motion-out) var(--motion-curve);
+}
+.usage-clip { min-height:0; overflow:hidden; }
+.usage-fold .context-panel__section {
+  opacity:0;
+  transform:translateY(-4px);
+  transition:opacity var(--motion-out) ease,transform var(--motion-out) var(--motion-curve);
+}
+.usage-fold[aria-hidden=false] {
+  grid-template-rows:1fr;
+  transition-duration:var(--motion-in);
+}
+.usage-fold[aria-hidden=false] .context-panel__section {
+  opacity:1;
+  transform:translateY(0);
+  transition-duration:var(--motion-in);
+}
+.usage-fold[aria-hidden=true] { pointer-events:none; }
+html[data-study="a"] .workbench-dock .usage-fold .context-panel__legend-row {
+  grid-template-columns:var(--dock-mark) minmax(0, 1fr) max-content 4.1em;
+  gap:5px;
+  font-variant-numeric:tabular-nums;
+}
+.usage-amount { color:var(--lab-muted); text-align:end; }
+html[data-study="a"] .app .workbench-dock .usage-summary .context-panel__stats {
+  padding:0;
+  border:0;
+}
+/* Interpolate the same four grid tracks in both split and closed states.
+   The 0px rails slide out of the viewport, without rewrapping their text. */
+html[data-study="a"] .app .layout:not(.layout--resizing) {
+  transition:grid-template-columns var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] .app .layout:not(.layout--workspace-open):not(.layout--workspace-maximized) {
+  grid-template-columns:var(--sidebar-width) minmax(0,1fr) 0px minmax(0,0px);
+}
+html[data-study="a"] .app .layout--sidebar-collapsed .chat-pane { grid-column:2; }
+html[data-study="a"] .app .layout .sidebar {
+  width:var(--sidebar-expanded-width);
+  justify-self:end;
+  transition:opacity var(--motion-in) ease;
+}
+html[data-study="a"] .app .layout .sidebar.motion-rail-closed {
+  opacity:0;
+  pointer-events:none;
+}
+html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .workbench-dock {
+  justify-self:start;
+  min-width:264px;
+  transition:opacity var(--motion-in) ease;
+}
+html[data-study="a"] .layout .workbench-dock[inert] { opacity:0; pointer-events:none; }
+html[data-study="a"] .app .layout--workspace-maximized .workbench-dock {
+  animation:study-reveal var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] .app .layout--workspace-open .workbench-dock:not([hidden]) {
+  animation:study-reveal var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] .app .project-tree__children {
+  transition-duration:var(--motion-out);
+  transition-timing-function:var(--motion-curve);
+}
+html[data-study="a"] .app :is(.project-tree__children--expanded,.project-tree__chevron) {
+  transition-duration:var(--motion-in);
+  transition-timing-function:var(--motion-curve);
+}
+html[data-study="a"] .app .sidebar > .motion-chat { flex:none; }
+html[data-study="a"] .workspace-tree__row[aria-expanded] .workspace-tree__chev {
+  transition:rotate var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] .workspace-tree__row[aria-expanded=true] .workspace-tree__chev { rotate:90deg; }
+html[data-study="a"] .workspace-panel .motion-chat__clip:has(> .workspace-tree__row) {
+  display:flex;
+  flex-direction:column;
+}
+html[data-study="a"] .workspace-panel .motion-chat { flex:none; }
+html[data-study="a"] .workspace-panel .motion-chat__clip .workspace-tree__row { flex:none; }
+@keyframes study-reveal {
+  from {opacity:0;translate:0 3px}
+  to {opacity:1;translate:0 0}
+}
+@keyframes study-dismiss {
+  to {opacity:0;transform:translateY(4px) scale(.996)}
+}
+@keyframes study-surface {
+  from {opacity:0;transform:translateY(5px) scale(.995)}
+  to {opacity:1;transform:none}
+}
+html[data-study="a"] dialog[open][data-state]::backdrop {
+  animation:backdrop-in var(--motion-in) ease-out;
+}
+html[data-study="a"] dialog[open][data-state=closing]::backdrop {
+  animation:backdrop-out var(--motion-out) ease-in both;
+}
+html[data-study="a"] :is(.management-modal,.palette,.new-session,dialog[open])[data-state=open] {
+  animation:study-surface var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] :is(.management-modal,.palette,.new-session,dialog[open])[data-state=closing] {
+  animation:study-dismiss var(--motion-out) ease-in both;
+  pointer-events:none;
+}
+html[data-study="a"] :is(.management-modal-backdrop,.new-session-backdrop,.drawer-backdrop,.drawer,.palette-backdrop)[data-state] {
+  animation-duration:var(--motion-in);
+  animation-timing-function:var(--motion-curve);
+}
+html[data-study="a"] :is(.management-modal-backdrop,.new-session-backdrop,.drawer-backdrop,.drawer,.palette-backdrop)[data-state=closing] {
+  animation-duration:var(--motion-out);
+  animation-timing-function:ease-in;
+}
+html[data-study="a"] :is(.settings-page,.provider-add-panel,.provider-editor,.settings-section__body > .source-account form,.workbench-dock__body > :not([hidden]),.welcome,.history-preview,.composer-intent-chip) {
+  animation:study-reveal var(--motion-in) var(--motion-curve);
+}
+html[data-study="a"] :is(.settings-center__navitem,.settings-subtab,.project-tree__topic,.sidebar__navitem,.dock-tab,.composer-modern-access,.modelsw__trigger,.composer-action-trigger,.turn-actions__btn,.dock-icon) {
+  transition:color var(--dur-fast),background-color var(--dur-fast),border-color var(--dur-fast),box-shadow var(--dur-fast);
+}
+html[data-study="a"] .settings-center__navitem--active::before,html[data-study="a"] .settings-subtab--active::after { animation:study-reveal var(--motion-in) var(--motion-curve); }
+html[data-study="a"] button:not(:disabled):not([role=separator]):not(.usage-disclosure):active > svg:first-child:not(:only-child) { scale:.94; }
+html[data-study="a"] button > svg:first-child:not(:only-child) { transition:scale 90ms ease, transform var(--motion-in) var(--motion-curve); }
+@supports (interpolate-size:allow-keywords) {
+  html[data-study="a"] :is(.settings-center,.work-monitor,.workspace-panel,.md,.studio-jobs) details::details-content {
+    interpolate-size:allow-keywords;
+    block-size:0;
+    overflow:clip;
+    opacity:0;
+    transition:block-size var(--motion-out) var(--motion-curve), opacity var(--motion-out), content-visibility var(--motion-out) allow-discrete;
+  }
+  html[data-study="a"] :is(.settings-center,.work-monitor,.workspace-panel,.md,.studio-jobs) details[open]::details-content {
+    block-size:auto;
+    opacity:1;
+    transition-duration:var(--motion-in);
+  }
+}
+@media (prefers-reduced-motion:reduce) {
+  html[data-study="a"],html[data-study="a"] .app {
+    --motion-in:0ms;
+    --motion-out:0ms;
+  }
+  html[data-study="a"] *,html[data-study="a"] *::before,html[data-study="a"] *::after,html[data-study="a"] dialog::backdrop {
+    transition-duration:0s !important;
+    transition-delay:0s !important;
+    animation-duration:.001ms !important;
+    animation-delay:0s !important;
+    animation-iteration-count:1 !important;
+  }
+}

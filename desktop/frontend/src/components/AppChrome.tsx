@@ -6,6 +6,7 @@ import { UNKNOWN_ACCOUNT_SUMMARY, type BetaAccountSummary } from "../lib/betaBri
 import type { SettingsTab } from "../lib/types";
 import { Tooltip } from "./Tooltip";
 import { AccountCapsule } from "./AccountCapsule";
+import { menuStudyA } from "./MotionMenus";
 import { Quit, WindowMinimise, WindowToggleMaximise } from "../../wailsjs/runtime/runtime";
 
 type DesktopPlatform = "darwin" | "windows" | "linux";
@@ -285,7 +286,7 @@ function ModernMenu({
   return (
     <details className="modern-chrome__menu" open={open}>
       <summary ref={summaryRef} aria-haspopup="menu" aria-expanded={open} onClick={(event) => { event.preventDefault(); open ? onClose() : onOpen(menuKey); }} onKeyDown={handleSummaryKey}>{label}</summary>
-      <div className="modern-chrome__menu-panel" role="menu" onKeyDown={handlePanelKey}>{children}</div>
+      <div className="modern-chrome__menu-panel" inert={menuStudyA() && !open} role="menu" onKeyDown={handlePanelKey}>{children}</div>
     </details>
   );
 }

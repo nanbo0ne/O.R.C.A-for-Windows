@@ -1,3 +1,4 @@
+import { exitDelay } from "../lib/windowsMotion";
 ﻿import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { SourceCatalog, SelectedModels } from "./SourceCatalog";
 import { QRCodeSVG } from "qrcode.react";
@@ -57,7 +58,7 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   // Play the modal exit animation, then let the parent unmount us.
-  const { status, requestClose } = useDeferredClose(onClose, 240);
+  const { status, requestClose } = useDeferredClose(onClose, exitDelay(240));
 
   const reload = async () => {
     setSettingsLoading(true);

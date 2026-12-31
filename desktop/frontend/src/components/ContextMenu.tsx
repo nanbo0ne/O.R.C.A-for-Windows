@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { menuStudyA, MotionMenu } from "./MotionMenus";
 
 export type ContextMenuPoint = { left: number; top: number };
 
@@ -88,15 +88,16 @@ export function ContextMenu({
     };
   }, [open, onClose]);
 
-  if (!open || !point || !position) return null;
-
-  return createPortal(
+  // Mount at the requested point for the first layout measurement, then
+  // clamp before paint even if this menu was created in the closed state.
+  const origin = position ?? (menuStudyA() ? point : null);
+  return <MotionMenu portal>{open && point && origin && (
     <div
       ref={menuRef}
       className="context-menu"
       role="menu"
       aria-label={ariaLabel}
-      style={{ left: position.left, top: position.top, minWidth }}
+      style={{ left: origin.left, top: origin.top, minWidth }}
       onMouseDown={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -128,7 +129,6 @@ export function ContextMenu({
           </button>
         );
       })}
-    </div>,
-    document.body,
-  );
+    </div>
+  )}</MotionMenu>;
 }

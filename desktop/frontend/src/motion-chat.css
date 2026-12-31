@@ -1,0 +1,97 @@
+/* A persistent, empty grid lets CSS reverse from the current height. */
+html[data-study="a"] .motion-chat {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition-property: grid-template-rows, opacity;
+  transition-duration: var(--motion-out, 115ms);
+  transition-timing-function: var(--motion-curve, cubic-bezier(.22,.78,.22,1));
+}
+
+html[data-study="a"] .motion-chat[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition-duration: var(--motion-in, 140ms);
+}
+
+html[data-study="a"] .motion-chat__clip {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The outer grid owns clipping. The original wrap hides its contents
+   immediately on close and also responds to open ancestor cards. */
+html[data-study="a"] .motion-chat__clip > .process-card__wrap {
+  display: block;
+  visibility: visible;
+  transition: none;
+}
+
+html[data-study="a"] .motion-chat__clip > .process-card__wrap > div > .process-card__body {
+  animation: none;
+}
+
+html[data-study="a"] :is(
+  .timeline-process-group__head > .timeline-process-group__chevron,
+  .turn-process-panel > button[aria-expanded] > svg:last-child,
+  .process-card:has(> .motion-chat) > .process-card__head > .process-card__chevron,
+  .todobar__trigger > svg
+) {
+  transform-origin: center;
+  transition: transform var(--motion-out, 115ms) var(--motion-curve, cubic-bezier(.22,.78,.22,1));
+}
+
+html[data-study="a"] :is(
+  .timeline-process-group__head[aria-expanded="true"] > .timeline-process-group__chevron,
+  .turn-process-panel > button[aria-expanded="true"] > svg:last-child,
+  .process-card:has(> .motion-chat) > .process-card__head[aria-expanded="true"] > .process-card__chevron,
+  .todobar__trigger[aria-expanded="true"] > svg
+) {
+  transition-duration: var(--motion-in, 140ms);
+}
+
+/* The card glyph itself points down. Read only its own button's state. */
+html[data-study="a"] .process-card:has(> .motion-chat) > .process-card__head[aria-expanded="false"] > .process-card__chevron {
+  transform: rotate(-90deg);
+}
+
+html[data-study="a"] .process-card:has(> .motion-chat) > .process-card__head[aria-expanded="true"] > .process-card__chevron {
+  transform: rotate(0deg);
+}
+
+/* TodoPanel already retains the portal on close. Translation leaves the
+   dimensions used by AnchoredPopover's positioning calculation unchanged. */
+html[data-study="a"] .anchored-popover.todo-popover[data-state] {
+  animation: none;
+  opacity: 0;
+  transform: translateY(5px);
+  transition: opacity var(--motion-out, 115ms), transform var(--motion-out, 115ms);
+  transition-timing-function: var(--motion-curve, cubic-bezier(.22,.78,.22,1));
+}
+
+html[data-study="a"] .anchored-popover.todo-popover[data-ready="true"][data-state="open"] {
+  opacity: 1;
+  transform: translateY(0);
+  transition-duration: var(--motion-in, 140ms);
+}
+
+@starting-style {
+  html[data-study="a"] .anchored-popover.todo-popover[data-ready="true"][data-state="open"] {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-study="a"] :is(
+    .motion-chat,
+    .timeline-process-group__chevron,
+    .turn-process-panel > button[aria-expanded] > svg:last-child,
+    .process-card:has(> .motion-chat) > .process-card__head > .process-card__chevron,
+    .todobar__trigger > svg,
+    .anchored-popover.todo-popover
+  ) {
+    transition: none !important;
+  }
+}

@@ -1,3 +1,4 @@
+import { exitDelay } from "../lib/windowsMotion";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { Archive, Pencil, Search, Trash2, RotateCcw } from "lucide-react";
@@ -45,7 +46,7 @@ export function HistoryPanel({
   const tr = useT();
   const isTrash = kind === "trash";
   // Play the modal exit animation, then let the parent unmount us.
-  const { status, requestClose } = useDeferredClose(onClose, 240);
+  const { status, requestClose } = useDeferredClose(onClose, exitDelay(240));
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [query, setQuery] = useState("");

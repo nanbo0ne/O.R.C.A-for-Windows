@@ -1,3 +1,5 @@
+import { windowsMotion } from "../lib/windowsMotion";
+import { useMountTransition } from "../lib/useMountTransition";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Activity, Clock, Files, GitBranch, Globe, Maximize2, MessageSquareText, Minimize2, PanelRightClose, PanelsTopLeft, Plus, Search, X } from "lucide-react";
 import type { BrowserState } from "../lib/bridge";
@@ -141,7 +143,9 @@ export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange
   const goBack = previous === "browser" && !pages.length ? tools[tools.length - 1] ?? "new" : previous;
   const action = (title: string, icon: ReactNode, fn: () => void, cls = "") =>
     <button type="button" title={title} aria-label={title} className={"dock-icon " + cls} onClick={fn}>{icon}</button>;
-  return <aside className={"workbench-dock workbench-dock--" + mode} hidden={!visible} aria-label={t("rightDock.workbench")}>
+  const waiting = useMountTransition(visible, 140);
+  const present = visible || (windowsMotion() && waiting.mounted);
+  return <aside inert={!visible} className={"workbench-dock workbench-dock--" + mode} hidden={!present} aria-label={t("rightDock.workbench")}>
     <header className="dock-header">
       {isOverview ? <>
         <h2><Activity size={16}/>{labels.context}</h2>
@@ -189,7 +193,7 @@ export function WorkspaceDock({ ownerTabId, mode, tabs = emptyTabs, onTabsChange
       </div>}
       {mode === "browser" && !browserAvailable && <div className="browser-panel__unsupported">{t("dock.noBrowser")}</div>}
       {openTools.includes("sideChat") && <div hidden={mode !== "sideChat"} className="dock-surface"><SideChatPanel tabId={ownerTabId}/></div>}
-      {visible && children}
+      {present && children}
     </div>
   </aside>;
 }

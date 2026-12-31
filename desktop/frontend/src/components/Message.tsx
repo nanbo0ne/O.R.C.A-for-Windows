@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { ChevronDown, Edit3, FileText, Folder, GitBranch, Image, RotateCcw, ScrollText } from "lucide-react";
 import { Markdown } from "./Markdown";
+import { MotionMenu } from "./MotionMenus";
 import { CopyButton } from "./CopyButton";
 import { ProcessBrainIcon, ProcessCard, ProcessStatusIcon } from "./ProcessCard";
 import { parseAttachmentRefsForDisplay, sortDisplayAttachments } from "../lib/attachmentDisplay";
@@ -272,14 +273,14 @@ export function TurnActions({
               <span>{t("turnActions.summary")}</span>
               <ChevronDown size={12} />
             </button>
-            {openMenu === "summary" && (
+            <MotionMenu>{openMenu === "summary" && (
               <div className="rewind__menu turn-actions__menu" role="menu">
                 {rewindDisabled && <div className="rewind__menu-hint">{t("rewind.disabledRunning")}</div>}
                 {!rewindDisabled && !checkpoint && <div className="rewind__menu-hint">{t("rewind.disabledNoCheckpoint")}</div>}
                 {renderAction("summ-from")}
                 {renderAction("summ-upto")}
               </div>
-            )}
+            )}</MotionMenu>
           </div>
           <div className={`turn-actions__group${openMenu === "rewind" ? " turn-actions__group--open" : ""}`}>
             <button
@@ -293,7 +294,7 @@ export function TurnActions({
               <span>{t("turnActions.rewind")}</span>
               <ChevronDown size={12} />
             </button>
-            {openMenu === "rewind" && (
+            <MotionMenu>{openMenu === "rewind" && (
               <div className="rewind__menu turn-actions__menu" role="menu">
                 {rewindDisabled && <div className="rewind__menu-hint">{t("rewind.disabledRunning")}</div>}
                 {!rewindDisabled && !checkpoint && <div className="rewind__menu-hint">{t("rewind.disabledNoCheckpoint")}</div>}
@@ -301,7 +302,7 @@ export function TurnActions({
                 {renderAction("code")}
                 {renderAction("both", true)}
               </div>
-            )}
+            )}</MotionMenu>
           </div>
         </>
       )}

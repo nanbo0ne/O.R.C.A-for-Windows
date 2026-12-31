@@ -1,4 +1,5 @@
 import { Children, type ReactNode, type SVGProps, useState } from "react";
+import { MotionChat } from "./MotionChat";
 
 type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 export type ProcessTone = "default" | "success" | "warning" | "danger" | "accent" | "violet";
@@ -162,13 +163,15 @@ export function ProcessCard({
           </span>
         )}
       </button>
-      {hasBody && actualOpen && (
-        <div className="process-card__wrap">
-          <div>
-            <div className="process-card__body">{children}</div>
+      <MotionChat open={hasBody && actualOpen} enabled={hasBody && (kind === "tool" || kind === "reasoning")}>
+        {() => (
+          <div className="process-card__wrap">
+            <div>
+              <div className="process-card__body">{children}</div>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </MotionChat>
     </div>
   );
 }

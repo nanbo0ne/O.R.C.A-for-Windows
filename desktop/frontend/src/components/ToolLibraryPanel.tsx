@@ -1,3 +1,5 @@
+import { exitDelay } from "../lib/windowsMotion";
+import { useDeferredClose } from "../lib/useMountTransition";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { app } from "../lib/bridge";
@@ -87,7 +89,8 @@ export async function syncToolLibrarySettings(draft?: ToolLibrarySettings, basel
   }
 }
 
-export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
+export function ToolLibraryPanel({ onClose: finish }: { onClose: () => void }) {
+  const { status, requestClose: onClose } = useDeferredClose(finish, exitDelay());
   const t = useT();
   const [settings, setSettings] = useState<ToolLibrarySettings | null>(null);
   const [saved, setSaved] = useState<ToolLibrarySettings | null>(null);
@@ -133,8 +136,8 @@ export function ToolLibraryPanel({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="management-modal-backdrop tool-library-modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="management-modal tool-library-modal">
+    <div data-state={status} className="management-modal-backdrop tool-library-modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div data-state={status} className="management-modal tool-library-modal">
         <header className="management-modal__head">
           <div>
             <div className="management-modal__title">{t("toolLibrary.title")}</div>

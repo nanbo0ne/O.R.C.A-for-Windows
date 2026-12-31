@@ -27,7 +27,8 @@ import { SlashMenu } from "./SlashMenu";
 import { ArgMenu } from "./ArgMenu";
 import { useInlineCompletion } from "./InlineCompletion";
 import { VirtualMenu } from "./VirtualMenu";
-import { ANCHORED_POPOVER_CLOSE_MS, AnchoredPopover } from "./AnchoredPopover";
+import { AnchoredPopover } from "./AnchoredPopover";
+import { menuStudyA, MotionMenu, useAnchoredMenu } from "./MotionMenus";
 import { EffortSwitcher } from "./EffortSwitcher";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { Tooltip } from "./Tooltip";
@@ -486,12 +487,18 @@ export function Composer({
   const [dragOver, setDragOver] = useState(false);
   const [textareaAutoHeight, setTextareaAutoHeight] = useState<number | null>(null);
   const [textareaAutoOverflow, setTextareaAutoOverflow] = useState(false);
-  const [intentMenuOpen, setIntentMenuOpen] = useState(false);
-  const [intentMenuClosing, setIntentMenuClosing] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const [moreMenuClosing, setMoreMenuClosing] = useState(false);
-  const [promptModeMenuOpen, setPromptModeMenuOpen] = useState(false);
-  const [promptModeMenuClosing, setPromptModeMenuClosing] = useState(false);
+  const {
+    open: intentMenuOpen, closing: intentMenuClosing,
+    openMenu: openIntentMenu, closeMenu: closeIntentMenu,
+  } = useAnchoredMenu({ tabId });
+  const {
+    open: moreMenuOpen, closing: moreMenuClosing,
+    openMenu: openMoreMenu, closeMenu: closeMoreMenu,
+  } = useAnchoredMenu({ tabId });
+  const {
+    open: promptModeMenuOpen, closing: promptModeMenuClosing,
+    openMenu: openPromptModeMenu, closeMenu: closePromptModeMenu,
+  } = useAnchoredMenu({ tabId });
   const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
   const [showPastChats, setShowPastChats] = useState(false);
   const [pastChats, setPastChats] = useState<SessionMeta[]>([]);
@@ -512,9 +519,6 @@ export function Composer({
   const approvalMenuAnchorRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const intentCloseTimerRef = useRef<number | null>(null);
-  const moreCloseTimerRef = useRef<number | null>(null);
-  const promptModeCloseTimerRef = useRef<number | null>(null);
   const composingRef = useRef(false);
   const lastCompositionEndAt = useRef(0);
   const lastSelectionRef = useRef({ start: 0, end: 0 });
@@ -926,84 +930,6 @@ export function Composer({
     });
     requestAnimationFrame(() => taRef.current?.focus());
   };
-
-  const clearIntentCloseTimer = useCallback(() => {
-    if (intentCloseTimerRef.current === null) return;
-    window.clearTimeout(intentCloseTimerRef.current);
-    intentCloseTimerRef.current = null;
-  }, []);
-
-  const openIntentMenu = useCallback(() => {
-    clearIntentCloseTimer();
-    setIntentMenuClosing(false);
-    setIntentMenuOpen(true);
-  }, [clearIntentCloseTimer]);
-
-  const closeIntentMenu = useCallback((afterClose?: () => void) => {
-    clearIntentCloseTimer();
-    setIntentMenuClosing(true);
-    window.requestAnimationFrame(() => setIntentMenuOpen(false));
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    intentCloseTimerRef.current = window.setTimeout(() => {
-      intentCloseTimerRef.current = null;
-      setIntentMenuClosing(false);
-      afterClose?.();
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
-  }, [clearIntentCloseTimer]);
-
-  useEffect(() => () => clearIntentCloseTimer(), [clearIntentCloseTimer]);
-
-  const clearMoreCloseTimer = useCallback(() => {
-    if (moreCloseTimerRef.current === null) return;
-    window.clearTimeout(moreCloseTimerRef.current);
-    moreCloseTimerRef.current = null;
-  }, []);
-
-  const openMoreMenu = useCallback(() => {
-    clearMoreCloseTimer();
-    setMoreMenuClosing(false);
-    setMoreMenuOpen(true);
-  }, [clearMoreCloseTimer]);
-
-  const closeMoreMenu = useCallback((afterClose?: () => void) => {
-    clearMoreCloseTimer();
-    setMoreMenuClosing(true);
-    window.requestAnimationFrame(() => setMoreMenuOpen(false));
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    moreCloseTimerRef.current = window.setTimeout(() => {
-      moreCloseTimerRef.current = null;
-      setMoreMenuClosing(false);
-      afterClose?.();
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
-  }, [clearMoreCloseTimer]);
-
-  useEffect(() => () => clearMoreCloseTimer(), [clearMoreCloseTimer]);
-
-  const clearPromptModeCloseTimer = useCallback(() => {
-    if (promptModeCloseTimerRef.current === null) return;
-    window.clearTimeout(promptModeCloseTimerRef.current);
-    promptModeCloseTimerRef.current = null;
-  }, []);
-
-  const openPromptModeMenu = useCallback(() => {
-    clearPromptModeCloseTimer();
-    setPromptModeMenuClosing(false);
-    setPromptModeMenuOpen(true);
-  }, [clearPromptModeCloseTimer]);
-
-  const closePromptModeMenu = useCallback((afterClose?: () => void) => {
-    clearPromptModeCloseTimer();
-    setPromptModeMenuClosing(true);
-    window.requestAnimationFrame(() => setPromptModeMenuOpen(false));
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    promptModeCloseTimerRef.current = window.setTimeout(() => {
-      promptModeCloseTimerRef.current = null;
-      setPromptModeMenuClosing(false);
-      afterClose?.();
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
-  }, [clearPromptModeCloseTimer]);
-
-  useEffect(() => () => clearPromptModeCloseTimer(), [clearPromptModeCloseTimer]);
 
   const planModeOn = collaborationMode === "plan";
   const activeGoal = (goal ?? "").trim();
@@ -1765,12 +1691,14 @@ export function Composer({
   };
   const chooseSlashCommand = () => {
     closeIntentMenu(() => {
-      setTextCaretEnd(text.trim() ? `${text} /` : "/");
+      const draft = menuStudyA() ? draftSnapshotRef.current.text : text;
+      setTextCaretEnd(draft.trim() ? `${draft} /` : "/");
     });
   };
   const chooseWorkspaceReference = () => {
     closeIntentMenu(() => {
-      setTextCaretEnd(text.trim() ? `${text} @` : "@");
+      const draft = menuStudyA() ? draftSnapshotRef.current.text : text;
+      setTextCaretEnd(draft.trim() ? `${draft} @` : "@");
     });
   };
   const chooseGoalMode = () => {
@@ -2080,9 +2008,9 @@ export function Composer({
           </div>
         </div>
       </AnchoredPopover>
-      {menuMode === "slash" && (
+      <MotionMenu>{menuMode === "slash" && (
         <SlashMenu items={slashMatches} activeIndex={active} onPick={pickCommand} onHover={setActive} />
-      )}
+      )}</MotionMenu>
       <input
         ref={fileInputRef}
         className="composer-file-input"
@@ -2108,10 +2036,10 @@ export function Composer({
           requestAnimationFrame(() => taRef.current?.focus());
         }}
       />
-      {menuMode === "slasharg" && argRes && (
+      <MotionMenu>{menuMode === "slasharg" && argRes && (
         <ArgMenu items={argRes.items} activeIndex={active} onPick={pickArg} onHover={setActive} />
-      )}
-      {menuMode === "at" && (
+      )}</MotionMenu>
+      <MotionMenu>{menuMode === "at" && (
         showPastChats ? (
           <div className="slashmenu" role="listbox">
             {loadingPastChats ? (
@@ -2243,7 +2171,7 @@ export function Composer({
             }
           />
         )
-      )}
+      )}</MotionMenu>
       {(attachments.length > 0 || workspaceRefs.length > 0 || sessionRefs.length > 0) && (
         <div className="composer-context" aria-label={t("composer.contextItems")}>
           {sortComposerAttachments(attachments).map((a) => {

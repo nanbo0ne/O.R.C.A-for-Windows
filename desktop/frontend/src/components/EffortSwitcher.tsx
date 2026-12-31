@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { KeyboardEvent } from "react";
 import { Check, ChevronsUpDown, Gauge, Settings } from "lucide-react";
 import { asArray } from "../lib/array";
 import { useT } from "../lib/i18n";
 import type { EffortInfo } from "../lib/types";
-import { ANCHORED_POPOVER_CLOSE_MS, AnchoredPopover } from "./AnchoredPopover";
+import { AnchoredPopover } from "./AnchoredPopover";
+import { useAnchoredMenu } from "./MotionMenus";
 
 export function EffortSwitcher({
   effort,
@@ -24,11 +25,8 @@ export function EffortSwitcher({
   running?: boolean;
 }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
-  const [closing, setClosing] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const closeTimerRef = useRef<number | null>(null);
   const levels = [...new Set(asArray(effort?.levels))];
   const current = effort?.current || "auto";
   const levelLabel = (level: string) => level === "auto" ? t("status.effortAutomatic") : level === "none" ? t("status.effortOff") : level;
@@ -43,41 +41,13 @@ export function EffortSwitcher({
     : t("status.effortAutoOmittedTitle");
   const title = !supported ? t("status.effortModelDefaultHint") : current === "auto" ? autoTitle : t("status.effortTitle");
 
-  const clearCloseTimer = useCallback(() => {
-    if (closeTimerRef.current === null) return;
-    window.clearTimeout(closeTimerRef.current);
-    closeTimerRef.current = null;
-  }, []);
-
-  const openMenu = useCallback(() => {
-    if (locked) return;
-    clearCloseTimer();
-    setClosing(false);
-    setOpen(true);
-    onRefresh?.();
-  }, [clearCloseTimer, locked, onRefresh]);
-
-  const closeMenu = useCallback((afterClose?: () => void) => {
-    if (menuRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
-    clearCloseTimer();
-    setClosing(true);
-    window.requestAnimationFrame(() => setOpen(false));
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setClosing(false);
-      afterClose?.();
-    }, reduceMotion ? 0 : ANCHORED_POPOVER_CLOSE_MS);
-  }, [clearCloseTimer]);
-
-  useEffect(() => () => clearCloseTimer(), [clearCloseTimer]);
-
-  useEffect(() => {
-    if (!locked) return;
-    clearCloseTimer();
-    setOpen(false);
-    setClosing(false);
-  }, [locked, clearCloseTimer]);
+  const { open, closing, openMenu, closeMenu } = useAnchoredMenu({
+    locked,
+    onOpen: onRefresh,
+    onDismiss() {
+      if (menuRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+    },
+  });
 
   useEffect(() => {
     if (!open || closing) return;

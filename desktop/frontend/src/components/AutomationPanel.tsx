@@ -1,3 +1,5 @@
+import { exitDelay } from "../lib/windowsMotion";
+import { useDeferredClose } from "../lib/useMountTransition";
 import { useCallback, useEffect, useState } from "react";
 import { Pause, Play, RefreshCw, XCircle } from "lucide-react";
 import { app } from "../lib/bridge";
@@ -5,7 +7,8 @@ import { useT } from "../lib/i18n";
 import type { AutomationView } from "../lib/types";
 import { ModalCloseButton } from "./ModalCloseButton";
 
-export function AutomationPanel({ onClose }: { onClose: () => void }) {
+export function AutomationPanel({ onClose: finish }: { onClose: () => void }) {
+  const { status, requestClose: onClose } = useDeferredClose(finish, exitDelay());
   const t = useT();
   const [items, setItems] = useState<AutomationView[]>([]);
   const [busy, setBusy] = useState("");
@@ -38,8 +41,8 @@ export function AutomationPanel({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="management-modal-backdrop automation-modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="management-modal automation-modal">
+    <div data-state={status} className="management-modal-backdrop automation-modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div data-state={status} className="management-modal automation-modal">
         <header className="management-modal__head">
           <div>
             <div className="management-modal__title">{t("automation.title")}</div>

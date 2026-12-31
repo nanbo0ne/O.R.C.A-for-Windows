@@ -1,5 +1,11 @@
 # Changelog
 
+## Desktop 4.0.1 / 桌面版 4.0.1
+
+- [Windows 紧凑布局 A / Compact layout A for Windows](docs/releases/desktop-v4.0.1.md)：保留正文字号，工具和菜单快速缩放开合，支持减少动态效果。悬停查看上下文用量，点击将条形加厚至两倍并展开明细。
+- Windows keeps the body text size, adds quick scale transitions for tools and menus, and respects reduced motion. Hover over the context bar for a usage tip or click to double its thickness and show the breakdown.
+- [Build / 构建](docs/build/desktop-v4.0.1.md) · [Verification / 验收](docs/audits/desktop-v4.0.1-verification.md)
+
 ## Desktop 4.0.0 / 桌面版 4.0.0
 
 - [O.R.C.A. Studio](docs/releases/desktop-v4.0.0.md): 后台任务与自动续跑、模型接入、工具调度和离线补全 / Background commands, model setup, tool execution and offline completion.

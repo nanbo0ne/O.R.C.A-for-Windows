@@ -1,14 +1,22 @@
 **English** | [简体中文](README.md)
 
-# O.R.C.A. 4.0.0
+# O.R.C.A. 4.0.1
 
 **O.R.C.A.** (**Open Reasoning & Computing Agent**) is an open-source workspace for real work. It brings model conversations, Assistant, Coding, research, files and images, engineering tools, memory, and automation into one pausable, inspectable, recoverable application.
 
-> O.R.C.A. Studio 4.0.0 adds background commands with automatic follow-up, a searchable model catalog and offline input completion.
+> O.R.C.A. Studio 4.0.1 for Windows gives conversations more room without shrinking the text.
 >
-> [Release notes](docs/releases/desktop-v4.0.0.md) · [Build checklist](docs/build/desktop-v4.0.0.md) · [Release verification](docs/audits/desktop-v4.0.0-verification.md)
+> [Release notes](docs/releases/desktop-v4.0.1.md) · [Build checklist](docs/build/desktop-v4.0.1.md) · [Verification checklist](docs/audits/desktop-v4.0.1-verification.md)
 
-## What's new in O.R.C.A. Studio
+## What's new in 4.0.1 for Windows
+
+- **Compact layout A.** On Windows, the sidebar, conversation view and right panel use less space between elements without reducing the body text size.
+- **Tools and menus.** Tool details and menus scale up quickly as they open and shrink as they close. The app respects the system preference for reduced motion.
+- **Context usage.** Hover over the context bar for a usage tip. Click it to double the bar’s thickness and show the usage breakdown.
+
+These interface changes are exclusive to Windows. The macOS and Linux interfaces are unchanged. HarmonyOS remains a separate preview.
+
+## Using O.R.C.A. Studio
 
 - **Background commands.** Explicitly background long commands to wait without polling the model. Completion, failure or timeout can resume the original conversation if it is still eligible. Inspect output, cancel follow-up or stop the process. Keep the app and computer running.
 - **Model setup.** In Settings → Models, sign in or add an API. Search and select models, add missing IDs and reorder before saving. Quick setup checks tool calling and result handling for the chosen test model only; a small charge may apply. Manual saving does not test availability.
@@ -23,12 +31,12 @@ Choose the package for your platform from the Release download links and check i
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
+| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.1/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.1/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
 | macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
 | Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
 
-- [4.0.0 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.0)
-- Check the version, platform, and filename when downloading.
+- [4.0.1 release page for Windows, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.1)
+- Check the version, platform and filename. Verify the Minisign signature and SHA-256 checksum for the Windows download. These packages have no Authenticode publisher signature.
 - Never commit an API key to documentation; official packages ship with no provider key.
 
 ## Three Work Modes
@@ -158,7 +166,7 @@ Windows publisher-signing and macOS notarization limitations continue: Windows p
 - An installed Windows build offers **explicit download -> user confirms exit -> run the installer**. It never downloads or installs in the background. The app should save sessions and drafts before exit and leave the existing installation in place if the operation fails.
 - Downloads show source, measured speed, and estimated time remaining. Sustained low speed suggests another source: cancel, select, and retry to resume a valid partial file. The alternative must match the signed version, size, and digest; switching never relaxes verification. Throughput depends on the network and server, and GitHub is not guaranteed to be faster.
 - macOS/Linux show the available version and integrity details and open the matching download page/package. Cross-platform in-place updating is not presented as complete. The macOS check uses the URL above as its primary source, with GitHub as fallback.
-- Older versions without a working in-app update path need one manual installation from a published Release page. Do not edit the config version or replace credential files by hand to force an upgrade. 3.0.13 uses native Go detection and a new draft/session-saving shutdown channel, and still prevents skipped installation files. Forced termination of an unresponsive older version cannot guarantee preservation of unsaved content; save tasks before manual upgrades. Upgrade and data-retention test results are listed in the release verification record.
+- Older versions without a working in-app update path need one manual installation from a published Release page. Do not edit the config version or replace credential files by hand to force an upgrade. 3.0.13 uses native Go detection and a new draft/session-saving shutdown channel, and still prevents skipped installation files. Forced termination of an unresponsive older version cannot guarantee preservation of unsaved content; save tasks before manual upgrades.
 
 ## Configuration and Migration
 
@@ -200,7 +208,7 @@ Run `wails dev` in `desktop` for development. Running `npm run dev` alone uses a
 | Blank window or frame issue | WebView2/WebKitGTK/GTK versions, GPU driver, and Modern/Classic selection; restart and collect logs before classifying it as a native defect |
 | Updater does nothing | Primary manifest, GitHub fallback, signature/version fields, and system proxy; on Windows manually download and exit to install rather than expecting a background install |
 
-See the [build checklist](docs/build/desktop-v4.0.0.md) for build instructions and the [verification record](docs/audits/desktop-v4.0.0-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
+See the [build checklist](docs/build/desktop-v4.0.1.md) for build instructions and the [verification checklist](docs/audits/desktop-v4.0.1-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
 
 ## License
 

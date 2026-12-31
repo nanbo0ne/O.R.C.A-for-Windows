@@ -1,3 +1,4 @@
+import { exitDelay } from "../lib/windowsMotion";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Command, Search } from "lucide-react";
 import { useMountTransition } from "../lib/useMountTransition";
@@ -53,7 +54,7 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   // Keep the palette mounted through its exit animation after `open` flips
   // false; `status` drives the enter/exit keyframes via data-state.
-  const { mounted, status } = useMountTransition(open, 200);
+  const { mounted, status } = useMountTransition(open, exitDelay(200));
 
   // Re-init whenever the palette opens: clear the query, reset the
   // highlight, and steal focus. Doing it on the open edge (not on every

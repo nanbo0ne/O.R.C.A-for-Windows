@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -34,6 +34,8 @@ import { CodeViewer } from "./CodeViewer";
 import { ContextMenu, contextMenuPointFromEvent, type ContextMenuItem, type ContextMenuPoint } from "./ContextMenu";
 import { FloatingMenu, FloatingMenuItems } from "./FloatingMenu";
 import { Markdown } from "./Markdown";
+import { MotionChat } from "./MotionChat";
+import { menuStudyA, MotionMenu } from "./MotionMenus";
 import { Tooltip } from "./Tooltip";
 import { AnchoredPopover } from "./AnchoredPopover";
 
@@ -182,6 +184,23 @@ function formatCommitDate(dateStr: string): string {
   return `${day} ${month} ${year} ${hours}:${minutes}`;
 }
 
+type CommitFoldProps = { open: boolean; children: () => ReactElement };
+
+// Both history lists share one live detail. An exiting row must not render
+// the next commit's diff while MotionChat still has its subtree mounted.
+const CommitContent = memo(function CommitContent({ children }: CommitFoldProps) {
+  return children();
+}, (_, next) => !next.open);
+
+function CommitFold({ open, children }: CommitFoldProps) {
+  if (!menuStudyA()) return open ? children() : null;
+  return (
+    <MotionChat open={open}>
+      {() => <CommitContent open={open}>{children}</CommitContent>}
+    </MotionChat>
+  );
+}
+
 export function WorkspacePanel({
   open,
   cwd,
@@ -218,6 +237,7 @@ export function WorkspacePanel({
   showViewTabs?: boolean;
 }) {
   const t = useT();
+  const motion = menuStudyA();
   const fileActions = useContext(PathActions);
   const panelRef = useRef<HTMLElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
@@ -282,12 +302,13 @@ export function WorkspacePanel({
   }, [selectedPath]);
 
   const toggleCommit = useCallback((hash: string) => {
+    if (motion) setLoadingCommit(expandedCommit !== hash);
     setExpandedCommit((prev) => {
       const next = prev === hash ? null : hash;
       if (next) onRequestPanelWidth?.(WORKSPACE_DUAL_PANEL_TARGET_WIDTH);
       return next;
     });
-  }, [onRequestPanelWidth]);
+  }, [expandedCommit, motion, onRequestPanelWidth]);
 
   useEffect(() => {
     if (!open) return;
@@ -864,6 +885,7 @@ export function WorkspacePanel({
           key={path}
           className={`workspace-tree__row${active ? " workspace-tree__row--active" : ""}`}
           data-workspace-path={path}
+          aria-expanded={motion && entry.isDir ? isOpen : undefined}
           draggable
           onDragStart={(event) => startTreeDrag(event, path, entry.isDir)}
           onClick={() => {
@@ -881,7 +903,7 @@ export function WorkspacePanel({
           style={{ paddingLeft: 8 + depth * 14 }}
         >
           {entry.isDir ? (
-            isOpen ? (
+            !motion && isOpen ? (
               <ChevronDown size={13} className="workspace-tree__chev" />
             ) : (
               <ChevronRight size={13} className="workspace-tree__chev" />
@@ -897,8 +919,14 @@ export function WorkspacePanel({
           <span className="workspace-tree__name">{entry.name}</span>
         </button>
       );
-      if (!entry.isDir || !isOpen) return [row];
-      return [row, ...renderRows(path, depth + 1)];
+      if (!entry.isDir) return [row];
+      if (!motion) return isOpen ? [row, ...renderRows(path, depth + 1)] : [row];
+      return [
+        row,
+        <MotionChat key={"branch:" + path} open={isOpen}>
+          {() => renderRows(path, depth + 1)}
+        </MotionChat>,
+      ];
     });
   };
 
@@ -1098,6 +1126,7 @@ export function WorkspacePanel({
                     <div key={commit.hash} className={`workspace-git-history__item${expandedCommit === commit.hash ? " workspace-git-history__item--expanded" : ""}`}>
                       <button
                         className="workspace-git-history__head"
+                        aria-expanded={motion ? expandedCommit === commit.hash : undefined}
                         onClick={() => void toggleCommit(commit.hash)}
                       >
                         <div className="workspace-git-history__head-top">
@@ -1111,7 +1140,7 @@ export function WorkspacePanel({
                           </span>
                         </div>
                       </button>
-                      {expandedCommit === commit.hash && (
+                      <CommitFold open={expandedCommit === commit.hash}>{() => (
                         <div className="workspace-git-history__detail">
                           {loadingCommit ? (
                             <div className="workspace-empty">{t("workspace.loading")}</div>
@@ -1133,7 +1162,7 @@ export function WorkspacePanel({
                             <div className="workspace-empty">No details available</div>
                           )}
                         </div>
-                      )}
+                      )}</CommitFold>
                     </div>
                   ))}
                 </div>
@@ -1151,6 +1180,7 @@ export function WorkspacePanel({
                     <div key={commit.hash} className={`workspace-git-history__item${expandedCommit === commit.hash ? " workspace-git-history__item--expanded" : ""}`}>
                       <button
                         className="workspace-git-history__head"
+                        aria-expanded={motion ? expandedCommit === commit.hash : undefined}
                         onClick={() => void toggleCommit(commit.hash)}
                       >
                         <div className="workspace-git-history__head-top">
@@ -1164,7 +1194,7 @@ export function WorkspacePanel({
                           </span>
                         </div>
                       </button>
-                      {expandedCommit === commit.hash && (
+                      <CommitFold open={expandedCommit === commit.hash}>{() => (
                         <div className="workspace-git-history__detail">
                           {loadingCommit ? (
                             <div className="workspace-empty">{t("workspace.loading")}</div>
@@ -1174,7 +1204,7 @@ export function WorkspacePanel({
                             <div className="workspace-empty">No details available</div>
                           )}
                         </div>
-                      )}
+                      )}</CommitFold>
                     </div>
                   ))}
                 </div>
@@ -1200,7 +1230,7 @@ export function WorkspacePanel({
               )}
             </>
           ) : null}
-          {selectionMenu && (
+          <MotionMenu>{selectionMenu && (
             <FloatingMenu x={selectionMenu.x} y={selectionMenu.y} estimatedHeight={WORKSPACE_CONTEXT_MENU_SELECTION_HEIGHT}>
               <FloatingMenuItems
                 items={[
@@ -1212,7 +1242,7 @@ export function WorkspacePanel({
                 ]}
               />
             </FloatingMenu>
-          )}
+          )}</MotionMenu>
         </div>
       </section>}
 
@@ -1355,7 +1385,7 @@ export function WorkspacePanel({
             : renderRows("", 0)}
         </div>
       </section>
-      {treeMenu && (
+      <MotionMenu>{treeMenu && (
         <FloatingMenu
           x={treeMenu.x}
           y={treeMenu.y}
@@ -1386,7 +1416,7 @@ export function WorkspacePanel({
             ]}
           />
         </FloatingMenu>
-      )}
+      )}</MotionMenu>
       <ContextMenu
         open={Boolean(treeBlankMenuPoint)}
         point={treeBlankMenuPoint}
