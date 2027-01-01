@@ -9,6 +9,7 @@ const root = path.resolve(__dirname, "../..");
 const fixture = `
   import {createRoot} from "react-dom/client";
   import {Composer} from "./src/components/Composer";
+  import {SettingsPanel} from "./src/components/SettingsPanel";
   import {LocaleProvider} from "./src/lib/i18n";
   import {ToastProvider} from "./src/lib/toast";
   import { initialState, reducer } from "./src/lib/useController";
@@ -43,6 +44,8 @@ const fixture = `
         onSetAskWorkflow={noop} onSetStepThinking={noop} onSetPromptMode={noop}
         onToggleYoloApprovalMode={noop} onSetGoal={noop} onClearGoal={noop}
         onSwitchModel={noop} onSetEffort={noop} {...f.options}/>
+      {f.settings && <SettingsPanel onClose={() => { f.settings = false; f.render(); }}
+        onChanged={noop} productCapabilities={{promptModes:["assistant"]}} />}
     </ToastProvider></LocaleProvider>);
   };
   f.render();
@@ -57,11 +60,14 @@ async function run() {
       b.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `
         export const app = new Proxy({}, {get: (_, name) => async (...args) => {
           window.fixture.calls.push(name);
+          if (name === "Settings") return {};
+          if (name === "Version") return "fixture";
           if (name === "PredictNextPrompt") return new Promise(resolve => window.fixture.predictions.push({args, resolve}));
           if (name === "Commands") return [{name:"review", description:"Synthetic"}];
           return [];
         }});
         export const onFilesDropped = () => () => {};
+        export const onComputerUseChanged = () => () => {}, onLocalAIChanged = () => () => {}, openExternal = () => {};
         export const activateDesktopTab = () => {}, onEvent = () => {}, onReady = () => {},
           onRuntimeSwitchProgress = () => {}, replyToApproval = () => {};
       ` }));
@@ -157,20 +163,30 @@ async function run() {
     await page.evaluate(() => fixture.render({predictionContext:{sessionEpoch:7, items:[]}}));
     await resolve(4);
     assert.notEqual(await input.getAttribute("placeholder"), suggest);
-    await page.locator(".composer-action-trigger").click();
-    assert.equal(await page.getByText(/Offline inline completion|离线输入补全/).count(), 0);
-    const prediction = page.locator(".composer-intent-menu__item[role=switch]");
-    assert.equal(await prediction.getAttribute("aria-checked"), "true");
-    await prediction.click();
+    const changePrediction = async enabled => {
+      await page.locator(".composer-action-trigger").click();
+      const menu = page.locator(".composer-intent-menu");
+      await menu.waitFor();
+      assert.equal(await menu.getByText(/Offline inline completion|离线输入补全|Next prompt prediction|下一句预测/).count(), 0);
+      await page.keyboard.press("Escape");
+      await menu.waitFor({state: "hidden"});
+      await page.evaluate(() => { fixture.settings = true; fixture.render(); });
+      const group = page.getByRole("group", {name: "Next prompt prediction"});
+      const choice = group.getByRole("button", {name: enabled ? "On" : "Off", exact: true});
+      assert.equal(await choice.getAttribute("aria-pressed"), "false");
+      await choice.click();
+      assert.equal(await choice.getAttribute("aria-pressed"), "true");
+      await page.keyboard.press("Escape");
+      await page.locator(".settings-modal").waitFor({state: "detached"});
+    };
+    await changePrediction(false);
     assert.equal(await page.evaluate(() => localStorage.getItem("orca.composer.nextPrompt")), "false");
-    await page.keyboard.press("Escape");
     await finish("disabled");
     await finish("disabled2");
     assert.equal(await page.evaluate(() => fixture.predictions.length), 5);
     await page.evaluate(() => fixture.render({uiStyle:"modern"}));
-    await page.locator(".composer-action-trigger").click();
-    await prediction.click();
-    await page.keyboard.press("Escape");
+    await changePrediction(true);
+    assert.equal(await page.evaluate(() => localStorage.getItem("orca.composer.nextPrompt")), "true");
     await page.waitForTimeout(310);
     assert.equal(await page.evaluate(() => fixture.predictions.length), 5);
     await finish("newModel");
@@ -183,7 +199,47 @@ async function run() {
     await input.press("Tab");
     assert.equal(await input.inputValue(), suggest);
     assert.equal(await page.evaluate(() => fixture.sent.length), sentBefore);
-    await page.evaluate(() => fixture.render({uiStyle:"classic"}));
+    await input.fill("");
+    await finish("pending-opt-out");
+    await page.waitForFunction(() => fixture.predictions.length === 8);
+    const cancellations = () => page.evaluate(() => fixture.calls.filter(name => name === "CancelNextPrompt").length);
+    const before = await cancellations();
+    await changePrediction(false);
+    assert.equal(await cancellations(), before + 1);
+    await resolve(7);
+    assert.notEqual(await input.getAttribute("placeholder"), suggest);
+    assert.equal(await input.inputValue(), "");
+    await changePrediction(true);
+    await page.evaluate(() => fixture.render({disabled:true}));
+    await finish("fast-reply-before-submit-ack");
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 8);
+    await page.evaluate(() => fixture.render({disabled:false}));
+    await resolve(8);
+    await waitSuggestion();
+    await input.press("Escape");
+    await page.evaluate(() => { fixture.finish("awaiting-model", "success"); fixture.render({predictionModel:undefined}); });
+    await page.waitForTimeout(320);
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 9);
+    await page.evaluate(() => fixture.render({predictionModel:"gateway/demo"}));
+    await resolve(9);
+    await waitSuggestion();
+    await input.press("Escape");
+    await page.evaluate(() => { fixture.finish("queued", "success"); fixture.render({predictionModel:""}); });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => fixture.render({predictionModel:"gateway/demo"}));
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 10);
+    await type("请列出具体问题");
+    await page.locator(".composer__btn--send").click();
+    await page.waitForFunction(() => fixture.sent.length === 1);
+    await finish("mouse-send");
+    await resolve(10);
+    await waitSuggestion();
+    // locator.press() would silently focus the editor, masking a lost Tab.
+    assert.equal(await input.evaluate(e => document.activeElement === e), true);
+    await page.keyboard.press("Tab");
+    assert.equal(await input.inputValue(), suggest);
+    assert.equal(await page.evaluate(() => fixture.sent.length), 1);
     console.log("PASS next prompt after live successful turn, empty draft, Tab without send, undo, manual typing, cancel, isolation and opt-out");
   } finally {
     await browser.close();

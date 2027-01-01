@@ -208,6 +208,27 @@ async function noDraftLeaks(page) {
   assert.deepEqual(leaks, []);
 }
 
+async function nextPromptPreference(page) {
+  const openGeneral = async () => {
+    await page.locator(".sidebar__navitem").filter({ hasText: "设置" }).click();
+    await page.locator(".settings-center__navitem").filter({ has: page.getByText("通用", { exact: true }) }).click();
+  };
+  const group = page.getByRole("group", { name: "下一句预测" });
+  const saved = () => page.evaluate(() => localStorage.getItem("orca.composer.nextPrompt"));
+  await openGeneral();
+  assert.equal(await button(group, "开启").getAttribute("aria-pressed"), "true");
+  await button(group, "关闭").click();
+  await button(group, "关闭").click();
+  assert.equal(await saved(), "false");
+  await page.reload({ waitUntil: "networkidle" });
+  await openGeneral();
+  assert.equal(await button(group, "关闭").getAttribute("aria-pressed"), "true");
+  await button(group, "开启").click();
+  assert.equal(await saved(), "true");
+  await page.locator(".settings-modal").press("Escape");
+  await detached(page.locator(".settings-modal"));
+}
+
 async function openModels(page) {
   await page.locator(".sidebar__navitem").filter({ hasText: "设置" }).click();
   const models = page.locator(".settings-center__navitem").filter({ has: page.locator("span").filter({hasText: /^模型$/}) });
@@ -738,7 +759,7 @@ async function run(browser, origin, style) {
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.locator(`html[data-ui-style="${style}"]`).waitFor();
     assert.deepEqual(await calls(page), []);
-    for (const test of [account, openModels, cancelAccountForm, cancelCustom, narrow,
+    for (const test of [nextPromptPreference, account, openModels, cancelAccountForm, cancelCustom, narrow,
       catalogSelection, modelOwnership, mixedModelOrigins, editConfigured, missingKey, configuredModelOrigins,
       cancelRead, keyedSource, keylessSource, defaultModel, chooseModels,
       manageAccount, signInFromSettings, noDraftLeaks]) {

@@ -27,13 +27,20 @@ function toggle() {
   window.dispatchEvent(new Event(key));
 }
 
-export function useNextPrompt(tabId: string | undefined, session: number | undefined,
-  turn: string | undefined, model: string | undefined, blocked: boolean) {
+export function useNextPromptPreference() {
   const enabled = useSyncExternalStore(subscribe, isEnabled, () => true);
+  return { enabled, toggle };
+}
+
+export function useNextPrompt(tabId: string | undefined, session: number | undefined,
+  turn: string | undefined, model: string | undefined, blocked: boolean, settling: boolean) {
+  const { enabled } = useNextPromptPreference();
   const [suggestion, setSuggestion] = useState("");
   const seen = useRef({ tabId, session, turn });
+  const pendingTurn = useRef<{ model?: string; expires: number } | null>(null);
   const cancel = useRef<(() => void) | null>(null);
   const dismiss = useCallback(() => {
+    pendingTurn.current = null;
     cancel.current?.();
     setSuggestion("");
   }, []);
@@ -42,14 +49,30 @@ export function useNextPrompt(tabId: string | undefined, session: number | undef
     const previous = seen.current;
     seen.current = { tabId, session, turn };
     setSuggestion("");
-    if (previous.turn === turn || previous.tabId !== tabId || previous.session !== session ||
-        !enabled || blocked || !tabId || !turn || !model || !app.PredictNextPrompt) return;
+    if (previous.tabId !== tabId || previous.session !== session || !enabled ||
+        blocked || !tabId || !turn || !app.PredictNextPrompt) {
+      pendingTurn.current = null;
+      return;
+    }
+    // A fast reply can precede the submit acknowledgement or model metadata.
+    // Never re-arm on a restored turn, manual edit, provider change or opt-in.
+    if (previous.turn !== turn) pendingTurn.current = { model, expires: Date.now() + 3000 };
+    const candidate = pendingTurn.current;
+    if (!candidate || candidate.expires < Date.now() || (candidate.model && candidate.model !== model)) {
+      pendingTurn.current = null;
+      return;
+    }
+    if (!model) return;
+    candidate.model = model;
+    if (settling) return;
     const request = crypto.randomUUID();
     let pending = false;
     let stale = false;
     // Let queued sends and session changes settle first. No editor text
     // crosses this boundary, even if a request was already in flight.
     const timer = window.setTimeout(async () => {
+      if (pendingTurn.current !== candidate) return;
+      pendingTurn.current = null;
       pending = true;
       try {
         const text = (await app.PredictNextPrompt!(tabId, model, request)).trim();
@@ -67,6 +90,6 @@ export function useNextPrompt(tabId: string | undefined, session: number | undef
     };
     cancel.current = stop;
     return stop;
-  }, [enabled, tabId, session, turn, model, blocked]);
-  return { enabled, toggle, dismiss, suggestion: !blocked && enabled ? suggestion : "" };
+  }, [enabled, tabId, session, turn, model, blocked, settling]);
+  return { dismiss, suggestion: !blocked && !settling && enabled ? suggestion : "" };
 }

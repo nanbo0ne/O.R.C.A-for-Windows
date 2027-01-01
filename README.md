@@ -1,20 +1,20 @@
 [English](README.en.md) | **简体中文**
 
-# O.R.C.A. 4.0.2
+# O.R.C.A. 4.0.3
 
 **O.R.C.A.**（**Open Reasoning & Computing Agent**）是面向真实工作的开源 AI 工作区：把模型对话、助手、编程、研究、文件与图片、工程工具、记忆和自动化放在同一个可暂停、可检查、可恢复的应用里。
 
-> O.R.C.A. Studio 4.0.2 新增“下一句预测”。回复结束后，你可以先用 Tab 填入建议，编辑后再发送。
+> O.R.C.A. Studio 4.0.3 改进了“下一句预测”。回复结束后，你可以先用 Tab 填入建议，编辑后再发送。
 >
-> [双语发布说明](docs/releases/desktop-v4.0.2.md) · [构建清单](docs/build/desktop-v4.0.2.md) · [验收清单](docs/audits/desktop-v4.0.2-verification.md)
+> [双语发布说明](docs/releases/desktop-v4.0.3.md) · [构建清单](docs/build/desktop-v4.0.3.md) · [验收清单](docs/audits/desktop-v4.0.3-verification.md)
 
-## 桌面版 4.0.2 更新
+## 桌面版 4.0.3 更新
 
 - **下一句预测默认开启。** 主对话成功回复后，应用会向同一模型额外发起一次短请求，预测你接下来可能想发的指令。能否获得建议取决于模型和权限，这次请求可能增加 token 用量。
 - **先填入，再决定是否发送。** 输入框为空时，建议以灰字显示。按 Tab 只填入，不发送；按 Esc 忽略，直接打字也会让建议消失。
-- **关闭方式。** 在输入框的加号菜单中关闭“下一句预测”即可停用。预测不读取未发送的草稿，打字时不再提供离线短语补全。
+- **关闭方式。** 在“设置 → 通用”中关闭“下一句预测”即可停用。预测不读取未发送的草稿，打字时不再提供离线短语补全。
 
-GitHub 的桌面稳定版工作流会自动构建 Windows、macOS 和 Linux 版本，三者均支持下一句预测。官网仅将 Windows 下载更新至 4.0.2 稳定版，macOS、Linux 和鸿蒙电脑的下载入口仍指向 `4.0.1-preview.1`。
+GitHub 的桌面稳定版工作流会自动构建 Windows、macOS 和 Linux 版本，三者均支持下一句预测。官网仅将 Windows 下载更新至 4.0.3 稳定版，macOS、Linux 和鸿蒙电脑的下载入口仍指向 `4.0.1-preview.1`。
 
 ## O.R.C.A. Studio 使用提示
 
@@ -30,11 +30,11 @@ GitHub 的桌面稳定版工作流会自动构建 Windows、macOS 和 Linux 版�
 
 | 平台 | 包 | 说明 |
 | --- | --- | --- |
-| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.2/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.2/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
+| Windows x64 | [安装器](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.3/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [便携版](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.3/O.R.C.A-for-Windows-windows-amd64.zip) | 云端功能；托管本地 AI 与电脑操控暂时禁用 |
 | macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel 与 Apple Silicon；托管本地 AI 与电脑操控暂时禁用 |
 | Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu；需要匹配的 WebKitGTK 运行库，托管本地 AI 与电脑操控暂时禁用 |
 
-- [桌面版 4.0.2 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.2)
+- [桌面版 4.0.3 发布页、校验文件与更新说明](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.3)
 - 下载时核对版本、平台与文件名，并验证 Minisign 签名和 SHA-256 校验值。
 - Windows 发布者签名与 macOS 公证限制延续：Windows 包未作 Authenticode 发布者签名，macOS 包未公证。Minisign 用于更新完整性校验，不等于操作系统发布者认证。
 - 不要在文档提交 API key；正式包不内置任何供应商密钥。
@@ -206,7 +206,7 @@ wails build
 | 白屏或窗口异常 | WebView2/WebKitGTK/GTK 版本、GPU 驱动、Modern/Classic 选择；先重启并收集日志，再判断是否为原生问题 |
 | 更新器无响应 | 先访问主 manifest，再检查 GitHub 回退、签名/版本字段和系统代理；Windows 手动下载并退出安装，不要期待后台安装 |
 
-构建方式见[构建清单](docs/build/desktop-v4.0.2.md)；验收范围见[验收清单](docs/audits/desktop-v4.0.2-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
+构建方式见[构建清单](docs/build/desktop-v4.0.3.md)；验收范围见[验收清单](docs/audits/desktop-v4.0.3-verification.md)。桌面开发与平台细节见 [desktop/README.md](desktop/README.md)，办公产物边界见 [docs/ARTIFACT_RUNTIME.md](docs/ARTIFACT_RUNTIME.md)。
 
 ## 许可
 

@@ -133,7 +133,7 @@ func TestNextPromptSubmitHTTPAndSwitch(t *testing.T) {
 			t.Fatalf("prediction=%q, HTTP requests=%d, ref=%s", got, len(requests), ref)
 		}
 		req := <-requests
-		if req.Model != model || len(req.Tools) != 0 || len(req.Messages) != 2 || req.MaxTokens != 64 || req.Messages[1].Role != "user" {
+		if req.Model != model || len(req.Tools) != 0 || len(req.Messages) != 2 || req.MaxTokens != 256 || req.Messages[1].Role != "user" {
 			t.Fatal("incorrect prediction model, tools, budget or messages")
 		}
 		var pair map[string]string
@@ -197,7 +197,10 @@ func TestNextPromptAccount(t *testing.T) {
 	f := newAccountStreamFixture(t, "openai")
 	f.settled.Store(true)
 	ctx := provider.WithoutRequestReplay(t.Context())
-	req := nextPromptRequest(ctx, event.NewRequestID(), integrationPrompt)
+	req := nextPromptRequest(ctx, "synthetic-session", event.NewRequestID(), integrationPrompt)
+	if req.ConversationID != "synthetic-session" || !req.DisableThinking {
+		t.Fatal("prediction lost session attribution or inherited chat thinking")
+	}
 	f.mu.Lock()
 	f.expectedRequestID = req.RequestID
 	f.mu.Unlock()

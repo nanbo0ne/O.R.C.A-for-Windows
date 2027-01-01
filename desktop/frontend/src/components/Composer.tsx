@@ -927,9 +927,9 @@ export function Composer({
   const activeGoal = (goal ?? "").trim();
   const goalModeOn = collaborationMode === "goal";
   const prediction = useNextPrompt(tabId, predictionContext?.sessionEpoch, predictionContext?.predictionTurn,
-    predictionModel, Boolean(running || disabled || decisionPending || modelUnavailable || submitting ||
+    predictionModel, Boolean(running || decisionPending || modelUnavailable || predictionModel === "" ||
       text || composerPrompt || pendingPaste || attachments.length || sessionRefs.length || workspaceRefs.length ||
-      promptModeSwitching || goalModeOn || showPastChats));
+      promptModeSwitching || goalModeOn || showPastChats), Boolean(disabled || submitting));
 
   const submit = async (guide = false) => {
     if (disabled || submittingRef.current || (!running && promptModeSwitching)) return;
@@ -1820,20 +1820,6 @@ export function Composer({
               <span className="composer-access-menu__title">/ {t("topicBar.command")}</span>
             </span>
           </button>
-          <button
-            type="button"
-            className="composer-access-menu__item composer-intent-menu__item"
-            role="switch"
-            aria-checked={prediction.enabled}
-            title={locale === "zh" ? "回复后由当前模型预测下一句，会额外消耗少量用量" : "Uses one extra model request after a reply"}
-            onClick={prediction.toggle}
-          >
-            <MessageSquare size={16} />
-            <span className="composer-access-menu__copy">
-              <span className="composer-access-menu__title">{locale === "zh" ? "下一句预测" : "Next prompt prediction"}</span>
-            </span>
-            {prediction.enabled && <Check size={14} />}
-          </button>
         </div>
         <div className="composer-access-menu__section">
           <div className="composer-access-menu__label">{t("composer.intentMenuTitle")}</div>
@@ -2524,7 +2510,12 @@ export function Composer({
                   className="composer__btn composer__btn--send"
                   type="button"
                   aria-label={t("composer.send")}
-                  onClick={() => void submit()}
+                  onClick={() => {
+                    // The send button unmounts while running. Keep Tab in the
+                    // editor without stealing focus later when the reply lands.
+                    taRef.current?.focus({ preventScroll: true });
+                    void submit();
+                  }}
                   disabled={submitting || promptModeSwitching || pendingPaste > 0 || (!hasSendableContent && !(goalModeOn && !activeGoal)) || disabled}
                 >
                   <ArrowUp size={16} />

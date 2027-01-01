@@ -1,5 +1,11 @@
 # Changelog
 
+## Desktop 4.0.3 / 桌面版 4.0.3
+
+- [下一句预测 / Next message prediction](docs/releases/desktop-v4.0.3.md)：开关移至“设置 → 通用”，保留已有偏好。改进快速回复、模型信息延迟及慢速网关下的预测。Tab 仅填入，不会发送。
+- Moved prediction to Settings → General without resetting preferences. Handle fast replies, delayed model metadata and slower gateways. Tab still inserts without sending.
+- [Build / 构建](docs/build/desktop-v4.0.3.md) · [Verification / 验收](docs/audits/desktop-v4.0.3-verification.md)
+
 ## Desktop 4.0.2 / 桌面版 4.0.2
 
 - [下一句预测 / Next message prediction](docs/releases/desktop-v4.0.2.md)：默认开启。主对话成功回复后，同一模型可在空白输入框中提供灰字建议。Tab 只填入，不发送；Esc 或直接打字可忽略。

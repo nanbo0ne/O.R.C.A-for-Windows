@@ -5,6 +5,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { Check, ChevronDown, Download, KeyRound, Pause, Play, RefreshCw, ShieldCheck, Square, Trash2, X } from "lucide-react";
 import { asArray } from "../lib/array";
 import { useDeferredClose } from "../lib/useMountTransition";
+import { useNextPromptPreference } from "../lib/useNextPrompt";
 import { app, onComputerUseChanged, onLocalAIChanged, openExternal, type ProviderFormInput } from "../lib/bridge";
 import { normalizeLangPref, useI18n, useT, type DictKey, type LangPref } from "../lib/i18n";
 import { mergedFetchedProviderModels, providerDefaultModel, providerModelCandidates, qaProviderCredentials } from "../lib/providerModels";
@@ -882,7 +883,9 @@ function reasoningProtocolLabel(protocol: string, t: ReturnType<typeof useT>): s
 }
 
 function GeneralSection({ s, busy, apply }: SectionProps) {
-  const { t, setPref } = useI18n();
+  const { t, locale, setPref } = useI18n();
+  const prediction = useNextPromptPreference();
+  const predictionLabel = locale === "zh" ? "下一句预测" : "Next prompt prediction";
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [currentVersion, setCurrentVersion] = useState("");
   useEffect(() => {
@@ -965,6 +968,16 @@ function GeneralSection({ s, busy, apply }: SectionProps) {
             </button>
           ))}
         </div>
+      </SettingsField>
+      <SettingsField label={predictionLabel} hint={locale === "zh"
+        ? "回复后，若输入框为空，会额外请求当前模型一次来预测下一句。"
+        : "After a reply, an empty input triggers one extra request to the current model for a suggestion."}>
+        <ToggleSegment
+          label={predictionLabel}
+          value={prediction.enabled}
+          disabled={busy}
+          onChange={(enabled) => { if (enabled !== prediction.enabled) prediction.toggle(); }}
+        />
       </SettingsField>
       <SettingsField label={t("settings.activityIndicator")} hint={t("settings.activityIndicatorHint")}>
         <ToggleSegment
@@ -1717,12 +1730,14 @@ function BotLegacyAdvancedFields({
 }
 
 function ToggleSegment({
+  label,
   value,
   disabled,
   onLabel,
   offLabel,
   onChange,
 }: {
+  label?: string;
   value: boolean;
   disabled: boolean;
   onLabel?: string;
@@ -1731,9 +1746,10 @@ function ToggleSegment({
 }) {
   const t = useT();
   return (
-    <div className="set-seg">
+    <div className="set-seg" role={label ? "group" : undefined} aria-label={label}>
       <button
         type="button"
+        aria-pressed={value}
         className={`set-seg__btn${value ? " set-seg__btn--on" : ""}`}
         disabled={disabled}
         onClick={() => onChange(true)}
@@ -1742,6 +1758,7 @@ function ToggleSegment({
       </button>
       <button
         type="button"
+        aria-pressed={!value}
         className={`set-seg__btn${!value ? " set-seg__btn--on" : ""}`}
         disabled={disabled}
         onClick={() => onChange(false)}

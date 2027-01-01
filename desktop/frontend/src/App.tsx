@@ -3181,8 +3181,8 @@ export default function App() {
             <Composer
               key={activeTabId || "global-composer"}
               predictionContext={state}
-              predictionModel={!automationAccessRequired && !activeQueuedPrompts.length && !state.hydrating &&
-                !state.meta?.readOnly ? state.context.modelRef : undefined}
+              predictionModel={automationAccessRequired || activeQueuedPrompts.length || state.meta?.readOnly
+                ? "" : state.hydrating ? undefined : state.context.modelRef || undefined}
 			  uiStyle={desktopUIStyle}
               running={state.running}
               collaborationMode={collaborationMode}
