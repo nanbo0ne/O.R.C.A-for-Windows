@@ -144,6 +144,7 @@ test("settings retry, local entry, computer restrictions and deferred window sty
   }
   const root = createRoot({ nodeType: 1, tagName: "DIV", ownerDocument: doc, addEventListener() {} } as unknown as HTMLElement);
   let panel!: ReactElement;
+  let archivesOpened = 0;
   let section: ReactNode;
   // Keep the page's hooks on a separate React fiber. Only the currently
   // selected settings section is run, with synthetic backend results.
@@ -154,6 +155,7 @@ test("settings retry, local entry, computer restrictions and deferred window sty
   }
   function Probe({ tab }: { tab: SettingsTab }) {
     panel = SettingsPanel({ initialTab: tab, onClose: () => assert.fail("unexpected close"), onChanged: () => { changes++; },
+      onOpenArchive: () => { archivesOpened++; },
       productCapabilities: { edition: "engineering", promptModes: ["coding"], assistantMemoryEnabled: false } });
     const page = elements(panel).find(item => item.props.tab && isValidElement(item.props.children));
     if (!page) { section = null; return null; }
@@ -176,6 +178,10 @@ test("settings retry, local entry, computer restrictions and deferred window sty
 
   try {
     await open("providers");
+    const archive = elements(panel).find(item => item.type === "button" && renderToStaticMarkup(item).includes(en["history.trashTitle"]));
+    assert.ok(archive?.props.onClick && !archive.props.disabled);
+    archive.props.onClick();
+    assert.equal(archivesOpened, 1);
     assert.deepEqual(calls, ["Settings"]);
     assert.match(markup(), /role="dialog"[^>]*aria-modal="true"[^>]*aria-labelledby="settings-dialog-title"/);
     assert.ok(markup().includes(en["settings.loadFailed"]));

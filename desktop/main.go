@@ -136,7 +136,7 @@ func main() {
 	desktopStyle := config.LoadForEdit(config.UserConfigPath()).DesktopUIStyle()
 
 	// Restore saved window size, or fall back to the default.
-	width, height := 1240, 720
+	width, height := defaultDesktopSize()
 	if saved, ok := loadWindowState(); ok {
 		if saved.Width > 0 {
 			width = saved.Width

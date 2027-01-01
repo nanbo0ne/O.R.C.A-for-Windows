@@ -219,7 +219,7 @@ async function walk(page,shot) {
   await page.waitForTimeout(350);
   await fit(".settings-modal");
   await shot("settings");
-  const nav=page.locator(".settings-center__navitem");
+  const nav=page.locator('.settings-center__navitem:not([aria-haspopup="dialog"])');
   const overflow = [];
   for (const item of await nav.all()) {
     const label = (await item.locator("span").first().innerText()).trim();
@@ -243,7 +243,16 @@ async function walk(page,shot) {
     }
   }
   assert.deepEqual(overflow, [], "scrolling settings pages: "+JSON.stringify(overflow));
-  await closeDialog(".settings-modal");
+  assert.equal(await page.locator(".sidebar__navitem").count(), 2);
+  await page.locator(".settings-center__nav").getByRole("button",{name:"归档的对话"}).click();
+  await loc(".settings-modal").waitFor({state:"hidden"});
+  assert.equal(await loc(".history-modal__title").innerText(), "归档的对话");
+  await click(".history-modal__head button[aria-label]");
+  await loc(".history-modal").waitFor({state:"hidden"});
+  await page.locator(".app-chrome").getByRole("button",{name:"历史",exact:true}).click();
+  assert.equal(await loc(".history-modal__title").innerText(), "历史");
+  await click(".history-modal__head button[aria-label]");
+  await loc(".history-modal").waitFor({state:"hidden"});
   await page.evaluate(()=>window.dispatchEvent(new CustomEvent("orca:manage-models")));
   await loc(".studio-quick-add").waitFor();
   await shot("providers");

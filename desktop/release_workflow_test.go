@@ -219,7 +219,7 @@ func TestReleaseDesktopVersionMetadataAgrees(t *testing.T) {
 		} `json:"info"`
 	}
 	readJSON("wails.json", &wails)
-	const wantVersion = "4.0.3"
+	const wantVersion = "4.0.4"
 	if wails.Info.ProductVersion != wantVersion {
 		t.Fatalf("Wails version = %q, want %s", wails.Info.ProductVersion, wantVersion)
 	}

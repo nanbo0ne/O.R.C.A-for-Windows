@@ -125,9 +125,12 @@ async function run() {
     await finish("cancelled", "cancelled");
     await finish("background", "background");
     assert.equal(await page.evaluate(() => fixture.predictions.length), 0);
+    const placeholderOpacity = () => input.evaluate(el => Number(getComputedStyle(el, "::placeholder").opacity));
+    const normalOpacity = await placeholderOpacity();
     await finish("ok");
     await resolve(0);
     await waitSuggestion();
+    assert.equal(await placeholderOpacity(), 0.36);
     const args = await page.evaluate(() => fixture.predictions[0].args);
     assert.equal(args.length, 3);
     assert.deepEqual(args.slice(0, 2), ["synthetic", "gateway/demo"]);
@@ -136,6 +139,8 @@ async function run() {
     assert.equal(await page.evaluate(() => (localStorage.getItem("orca.composer-draft.v1:synthetic") || "").includes("先修复")), false);
     await input.press("Tab");
     assert.equal(await input.inputValue(), suggest);
+    assert.equal(await placeholderOpacity(), normalOpacity);
+    assert.equal(await input.evaluate(el => getComputedStyle(el).opacity), "1");
     assert.equal(await page.evaluate(() => fixture.sent.length), sentBefore);
     await input.press("Control+z");
     assert.equal(await input.inputValue(), "");

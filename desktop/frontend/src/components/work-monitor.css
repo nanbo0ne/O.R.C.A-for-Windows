@@ -17,7 +17,7 @@
     min-width: 0;
     width: 100%;
   }
-  .sidebar--monitor-open .sidebar__navitem span {
+  :root:not([data-study="a"]) .sidebar--monitor-open .sidebar__navitem span {
     position: absolute;
     width: 1px;
     height: 1px;

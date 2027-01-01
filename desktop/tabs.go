@@ -4678,7 +4678,7 @@ func (loc topicLocation) removeIndex(topicID string) error {
 // recreated immediately after deletion.
 func (a *App) TrashTopic(topicID string) error {
 	if isAutomationMainTopic(topicID) {
-		return fmt.Errorf("Orca 主对话不能移入回收站")
+		return fmt.Errorf("Orca 主对话不能归档")
 	}
 	return a.removeTopic(topicID, true)
 }

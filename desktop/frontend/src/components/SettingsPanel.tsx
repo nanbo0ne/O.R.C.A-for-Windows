@@ -45,7 +45,7 @@ const SETTINGS_TABS: SettingsTab[] = [
 // SettingsPanel is the desktop settings centre — a centred modal with left
 // navigation and a right content area. It hosts all settings pages plus MCP,
 // Skills, and Memory management, replacing the old per-feature drawers.
-export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilities }: { onClose: () => void; onChanged: () => void; initialTab?: SettingsTab; productCapabilities: ProductCapabilities }) {
+export function SettingsPanel({ onClose, onChanged, onOpenArchive, initialTab, productCapabilities }: { onClose: () => void; onChanged: () => void; onOpenArchive: () => void; initialTab?: SettingsTab; productCapabilities: ProductCapabilities }) {
   const t = useT();
   const [s, setS] = useState<SettingsView | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(true);
@@ -206,6 +206,9 @@ export function SettingsPanel({ onClose, onChanged, initialTab, productCapabilit
                 {s && <small>{settingsTabMeta(id, s, t)}</small>}
               </button>
             ))}
+            <button type="button" className="settings-center__navitem" aria-haspopup="dialog" disabled={busy} onClick={onOpenArchive}>
+              <span>{t("history.trashTitle")}</span>
+            </button>
           </nav>
           <main className="settings-center__content">
             {needsSettings && settingsError && <div className="banner banner--error" role="alert"><span>{settingsError}</span>{!s && <button type="button" className="btn btn--ghost" disabled={settingsLoading} onClick={() => void reload()}>{t("settings.retryLoad")}</button>}</div>}

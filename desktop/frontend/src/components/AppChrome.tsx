@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { Bot, CalendarClock, Download, FolderOpen, GitBranch, Globe, Library, ListChecks, Minus, PanelLeft, PanelRight, Search, Settings, Square, SquarePen, Sparkles, SquareStop, UserRound, X } from "lucide-react";
+import { Archive, Bot, CalendarClock, Download, FolderOpen, GitBranch, Globe, History, Library, ListChecks, Minus, PanelLeft, PanelRight, Search, Settings, Square, SquarePen, Sparkles, SquareStop, UserRound, X } from "lucide-react";
 import { useT, type DictKey } from "../lib/i18n";
 import { browserTaskLabel } from "../lib/browserTask";
 import { UNKNOWN_ACCOUNT_SUMMARY, type BetaAccountSummary } from "../lib/betaBridge";
@@ -39,6 +39,8 @@ interface AppChromeProps {
   statusLights: Array<{ key: string; label: string; tone: "neutral" | "info" | "success" | "warn" | "danger"; active: boolean }>;
   onOpenProject: () => void;
   onOpenView: () => void;
+  onOpenHistory: () => void;
+  onOpenArchive: () => void;
   onOpenSkills: () => void;
   onOpenBots: () => void;
   onOpenAutomations: () => void;
@@ -75,6 +77,7 @@ function ClassicAppChrome({
   statusLights,
   onOpenProject,
   onOpenView,
+  onOpenHistory,
   onOpenSkills,
   onOpenBots,
   onOpenAutomations,
@@ -132,6 +135,12 @@ function ClassicAppChrome({
       <div className="app-chrome__drag-surface" aria-hidden="true" />
       {!betaConnectionsAvailable && <div className="app-chrome__account-slot"><AccountCapsule /></div>}
       <nav className="app-chrome__actions" aria-label={t("topbar.actions")}>
+        <Tooltip label={t("sidebar.allHistory")}>
+          <button type="button" className="app-chrome__action app-chrome__action--core" onClick={onOpenHistory} aria-label={t("sidebar.allHistory")}>
+            <History size={14} />
+            <span>{t("sidebar.allHistory")}</span>
+          </button>
+        </Tooltip>
         <Tooltip label={t("topbar.openProject")}>
           <button type="button" className="app-chrome__action app-chrome__action--core" onClick={onOpenProject} aria-label={t("topbar.openProject")}>
             <FolderOpen size={14} />
@@ -303,7 +312,7 @@ function ModernAppChrome(props: AppChromeProps) {
     workspaceLabel, sessionLabel, modelLabel, onOpenProject, onOpenView,
     onOpenSkills, onOpenBots, onOpenAutomations, onOpenToolLibrary,
     onToggleSidebar, onToggleWorkspacePanel, onOpenPalette, onNewSession,
-    onExportSession, onCloseSession, onOpenSettings, onViewChanges,
+    onExportSession, onCloseSession, onOpenSettings, onOpenHistory, onOpenArchive, onViewChanges,
     onOpenBrowser, betaConnectionsAvailable, onOpenBetaConnections,
   } = props;
   const t = useT();
@@ -356,7 +365,11 @@ function ModernAppChrome(props: AppChromeProps) {
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={() => onOpenSettings?.("permissions")}>{t("modernMenu.permissions")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={() => onOpenSettings?.("computer")}>{t("modernMenu.computer")}</ModernMenuItem>
             <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={() => onOpenSettings?.("appearance")}>{t("modernMenu.appearance")}</ModernMenuItem>
+            <ModernMenuItem onClose={() => setOpenMenu(null)} onClick={onOpenArchive} icon={<Archive size={15} />}>{t("history.trashTitle")}</ModernMenuItem>
           </ModernMenu>
+          <button type="button" className="modern-chrome__history" aria-haspopup="dialog" onClick={() => { setOpenMenu(null); onOpenHistory(); }}>
+            {t("sidebar.allHistory")}
+          </button>
         </nav>
         {betaConnectionsAvailable && <div className="modern-chrome__beta-entry"><BetaConnectionsEntry onClick={onOpenBetaConnections} /></div>}
         <div className="modern-chrome__drag" aria-hidden="true" />

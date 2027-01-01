@@ -30,7 +30,7 @@ html[data-study="a"][data-ui-style="modern"] .layout:not(.layout--workspace-maxi
 }
 html[data-study="a"] .app .modern-chrome__workspace-row { gap:7px; background:var(--lab-surface); }
 html[data-study="a"] .app .modern-chrome__menu-row { background:var(--lab-rail); }
-html[data-study="a"] .app .modern-chrome__menu > summary { padding:0 8px; height:100%; color:var(--lab-muted); }
+html[data-study="a"] .app :is(.modern-chrome__menu > summary,.modern-chrome__history) { padding:0 8px; height:100%; color:var(--lab-muted); }
 html[data-study="a"] .app .modern-chrome__menu[open] > summary { color:var(--lab-ink); background:var(--lab-tint); }
 html[data-study="a"] .app .modern-chrome__menu-panel { padding:4px; border-radius:var(--lab-radius); }
 html[data-study="a"] .app .modern-chrome__menu-item { min-height:31px; padding:4px 10px; border-radius:var(--lab-radius); }
@@ -54,7 +54,7 @@ html[data-study="a"] .app .modern-chrome .account-capsule:hover {background:var(
   html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome__menus {
     order:2; height:30px; padding-inline:4px; gap:0; align-self:center;
   }
-  html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome__menu > summary {padding:0 7px}
+  html[data-study="a"] .app .layout:not(.layout--workspace-maximized) :is(.modern-chrome__menu > summary,.modern-chrome__history) {padding:0 7px}
   html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome__workspace-row {display:contents}
   html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .app-chrome__window-controls {order:8;height:100%;flex-shrink:0}
   html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome__workspace-actions {order:7;margin:0 6px}
@@ -104,11 +104,12 @@ html[data-study="a"] .app .sidebar:not(.sidebar--collapsed) :is(.sidebar__navite
   background:var(--desk-hover);color:var(--lab-ink);
 }
 html[data-study="a"] .app .sidebar:not(.sidebar--collapsed) .sidebar__nav {
-  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-auto-rows:auto; column-gap:3px;
+  display:grid; grid-template-columns:minmax(0,1fr); grid-auto-rows:auto; align-items:stretch;
 }
 html[data-study="a"] .app .sidebar:not(.sidebar--collapsed) .sidebar__navitem {
-  padding-inline:5px;gap:6px; justify-content:flex-start;
+  padding-inline:9px;gap:8px; justify-content:flex-start;
 }
+html[data-study="a"] .app .sidebar:not(.sidebar--collapsed) .sidebar__nav > .tooltip-trigger {justify-content:flex-start;}
 html[data-study="a"] .app .sidebar .project-tree__topic--active::before {display:none}
 html[data-study="a"] .app .sidebar .project-tree__topic--active:not(:hover) {background:color-mix(in srgb,var(--lab-ink) 8%, transparent)}
 
@@ -1834,7 +1835,7 @@ html[data-study="a"][data-ui-style="modern"] .app .sidebar:not(.sidebar--collaps
 html[data-study="a"] .app .chat-pane .transcript .md {text-autospace:no-autospace;}
 html[data-study="a"] .app .chat-pane .transcript .md :is(p,li){text-wrap:pretty}
 html[data-study="a"] .app .sidebar :is(.project-tree__folder,.project-tree__folder-main) {height:auto;min-height:var(--lab-row)}
-html[data-study="a"] .app .modern-chrome__menu > summary {min-height:0;line-height:1.4}
+html[data-study="a"] .app :is(.modern-chrome__menu > summary,.modern-chrome__history) {min-height:0;line-height:1.4}
 html[data-study="a"] .app .modern-chrome .app-chrome__window-controls {align-items:stretch}
 html[data-study="a"] .settings-modal .settings-field__hint {font-size:max(var(--text-2xs),12px)}
 html[data-study="a"] .settings-modal .settings-field__label {font-size:max(var(--font-control-small),13px)}
@@ -1862,6 +1863,4 @@ html[data-study="a"] .studio-jobs:focus-visible {outline:1px solid var(--lab-div
 html[data-study="a"] .app .modern-chrome .account-popover__identity {min-width:0;overflow-wrap:anywhere}
 html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome__context {text-autospace:no-autospace}
 html[data-study="a"] .app .sidebar .sidebar__nav:has(.sidebar__update) .sidebar__update {grid-column:1/-1}
-html[data-study="a"] .app .sidebar--monitor-open .sidebar__nav {display:flex;flex-flow:row nowrap;justify-content:space-around}
-html[data-study="a"] .app .sidebar--monitor-open .sidebar__nav .sidebar__navitem {width:auto;justify-content:center}
 html[data-study="a"] .app .layout:not(.layout--workspace-maximized) .modern-chrome:has(.account-popover) {z-index:var(--z-app-chrome)}

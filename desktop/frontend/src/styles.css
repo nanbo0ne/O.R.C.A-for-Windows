@@ -4492,6 +4492,14 @@ a[href] {
 .composer__input::placeholder {
   color: var(--fg-faint);
 }
+.composer__input[aria-autocomplete="inline"]::placeholder {
+  opacity: 0.36;
+}
+@media (forced-colors: active), (prefers-contrast: more) {
+  .composer__input[aria-autocomplete="inline"]::placeholder {
+    opacity: 1;
+  }
+}
 .composer:has(.composer__prompt) {
   flex-wrap: wrap;
 }
@@ -9883,7 +9891,15 @@ a[href] {
   position: relative;
 }
 
-:root[data-ui-style="modern"] .modern-chrome__menu > summary {
+:root[data-ui-style="modern"] .modern-chrome__history {
+  --wails-draggable: no-drag;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  font-family: inherit;
+}
+
+:root[data-ui-style="modern"] :is(.modern-chrome__menu > summary, .modern-chrome__history) {
   display: flex;
   align-items: center;
   height: 100%;
@@ -9897,6 +9913,7 @@ a[href] {
 
 :root[data-ui-style="modern"] .modern-chrome__menu > summary::-webkit-details-marker { display: none; }
 :root[data-ui-style="modern"] .modern-chrome__menu > summary:hover,
+:root[data-ui-style="modern"] .modern-chrome__history:hover,
 :root[data-ui-style="modern"] .modern-chrome__menu[open] > summary {
   background: var(--sidebar-hover);
   color: var(--fg);
@@ -22950,7 +22967,7 @@ a[href] {
   background: #ffffff;
 }
 
-:root[data-ui-style="modern"] .modern-chrome__menu > summary {
+:root[data-ui-style="modern"] :is(.modern-chrome__menu > summary, .modern-chrome__history) {
   min-width: 52px;
   padding-inline: 10px;
   color: #5f6973;
@@ -23081,7 +23098,7 @@ a[href] {
   min-width: max-content;
 }
 
-:root[data-ui-style="modern"] .modern-chrome__menu > summary {
+:root[data-ui-style="modern"] :is(.modern-chrome__menu > summary, .modern-chrome__history) {
   flex: 0 0 auto;
   min-width: max-content;
   width: auto;

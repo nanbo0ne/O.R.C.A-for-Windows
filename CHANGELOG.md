@@ -1,5 +1,10 @@
 # Changelog
 
+## Desktop 4.0.4 / 桌面版 4.0.4
+
+- [Layout and archived chats / 窗口与归档对话](docs/releases/desktop-v4.0.4.md)：Windows 默认窗口更宽，历史移到顶部，归档入口移到设置。预测灰字采用 36% 不透明度，按 Tab 仅填入。
+- [Build / 构建](docs/build/desktop-v4.0.4.md) · [Verification / 验收](docs/audits/desktop-v4.0.4-verification.md)
+
 ## Desktop 4.0.3 / 桌面版 4.0.3
 
 - [下一句预测 / Next message prediction](docs/releases/desktop-v4.0.3.md)：开关移至“设置 → 通用”，保留已有偏好。改进快速回复、模型信息延迟及慢速网关下的预测。Tab 仅填入，不会发送。

@@ -13,7 +13,6 @@ import {
   FileText,
   FileJson,
   GitBranch,
-  History,
   MoreHorizontal,
   Settings as SettingsIcon,
   Pencil,
@@ -97,7 +96,7 @@ import {
   toggleYoloToolApprovalMode,
   type RestorableToolApprovalMode,
 } from "./lib/toolApprovalMode";
-import { loadLayoutSize, saveLayoutSize } from "./lib/layoutPreferences";
+import { clearLayoutSize, loadLayoutSize, loadOptionalLayoutSize, saveLayoutSize } from "./lib/layoutPreferences";
 import { blobToBase64, renderSessionImageBlob, renderSessionPdfBlob } from "./lib/sessionExport";
 import {
   applyTheme,
@@ -114,7 +113,7 @@ import logoSymbol from "./assets/logo-symbol.png";
 
 const SIDEBAR_COLLAPSED_KEY = "orca.sidebar.collapsed";
 const windowsLayout = detectBrowserPlatform() === "windows";
-const SIDEBAR_DEFAULT_WIDTH = windowsLayout ? 228 : 264;
+const SIDEBAR_DEFAULT_WIDTH = 264;
 const SIDEBAR_MIN_WIDTH = windowsLayout ? 210 : 264;
 const SIDEBAR_MAX_WIDTH = 300;
 const SIDEBAR_VIEWPORT_RATIO = 0.18;
@@ -122,7 +121,7 @@ const CHAT_MIN_WIDTH = 400;
 const CHAT_COMFORT_MIN_WIDTH = 560;
 const WORKSPACE_RESIZER_WIDTH = 8;
 
-const RIGHT_DOCK_TREE_DEFAULT_WIDTH = windowsLayout ? 276 : 300;
+const RIGHT_DOCK_TREE_DEFAULT_WIDTH = windowsLayout ? 264 : 300;
 const RIGHT_DOCK_TREE_MIN_WIDTH = windowsLayout ? 264 : 300;
 const RIGHT_DOCK_TREE_MAX_WIDTH = 560;
 const RIGHT_DOCK_PREVIEW_DEFAULT_WIDTH = 660;
@@ -183,12 +182,9 @@ function clampRightDockTreeWidth(width: number): number {
   return Math.min(RIGHT_DOCK_TREE_MAX_WIDTH, Math.max(RIGHT_DOCK_TREE_MIN_WIDTH, Math.round(width)));
 }
 
-function defaultSidebarWidth(): number {
-  if (windowsLayout) return SIDEBAR_DEFAULT_WIDTH;
-  if (typeof window !== "undefined") {
-    return clampSidebarWidth(window.innerWidth * SIDEBAR_VIEWPORT_RATIO);
-  }
-  return SIDEBAR_DEFAULT_WIDTH;
+function defaultSidebarWidth(viewportWidth: number): number {
+  if (windowsLayout) return clampSidebarWidth(Math.min(SIDEBAR_DEFAULT_WIDTH, viewportWidth * 0.162));
+  return clampSidebarWidth(viewportWidth * SIDEBAR_VIEWPORT_RATIO);
 }
 
 function defaultRightDockTreeWidth(): number {
@@ -213,8 +209,8 @@ function saveSidebarCollapsed(collapsed: boolean): void {
   }
 }
 
-function loadSidebarWidth(): number {
-  return loadLayoutSize("sidebarWidthGraphite", defaultSidebarWidth(), clampSidebarWidth);
+function loadSidebarWidth(): number | null {
+  return loadOptionalLayoutSize("sidebarWidthGraphite", clampSidebarWidth);
 }
 
 function saveSidebarWidth(width: number): void {
@@ -590,9 +586,10 @@ export default function App() {
   const [paletteSessions, setPaletteSessions] = useState<SessionMeta[]>([]);
   const { showToast } = useToast();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(loadSidebarCollapsed);
-  const [sidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
+  const [customSidebarWidth, setSidebarWidth] = useState(loadSidebarWidth);
   const [sidebarResizing, setSidebarResizing] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window === "undefined" ? 1440 : window.innerWidth));
+  const sidebarWidth = customSidebarWidth ?? defaultSidebarWidth(viewportWidth);
   const activeTab = useMemo(
     () => activeTabId ? tabMetas.find((tab) => tab.id === activeTabId) : tabMetas.find((tab) => tab.active),
     [activeTabId, tabMetas],
@@ -2426,7 +2423,7 @@ export default function App() {
     const cmds: PaletteItem[] = [
       { id: "cmd-new", group: t("palette.group.commands"), title: t("palette.cmd.newSession"), keywords: ["new", "新建"], run: () => void handleNewTab() },
       { id: "cmd-history", group: t("palette.group.commands"), title: t("palette.cmd.history"), keywords: ["history", "历史"], run: () => void openAllHistory() },
-      { id: "cmd-trash", group: t("palette.group.commands"), title: t("palette.cmd.trash"), keywords: ["trash", "回收站"], run: () => void openTrash() },
+      { id: "cmd-trash", group: t("palette.group.commands"), title: t("palette.cmd.trash"), keywords: ["archive", "归档", "trash", "回收站"], run: () => void openTrash() },
       { id: "cmd-settings", group: t("palette.group.commands"), title: t("palette.cmd.settings"), keywords: ["settings", "设置"], run: () => setSettingsTarget("general") },
       { id: "cmd-appearance", group: t("palette.group.commands"), title: t("palette.cmd.appearance"), keywords: ["theme", "appearance", "外观", "主题"], run: () => setSettingsTarget("appearance") },
       { id: "cmd-memory", group: t("palette.group.commands"), title: t("palette.cmd.memory"), keywords: ["memory", "记忆"], run: () => setSettingsTarget("memory") },
@@ -2476,6 +2473,7 @@ export default function App() {
   const onRestoreTrashedSession = useCallback(
     async (path: string) => {
       await restoreSession(path);
+      setProjectRevision((value) => value + 1);
       const trashed = await listTrashedSessions();
       setHistView((cur) => (cur === null ? null : { kind: "trash", sessions: trashed }));
     },
@@ -2794,6 +2792,8 @@ export default function App() {
           ]}
           onOpenProject={() => void switchFolder()}
           onOpenView={openWorkbenchView}
+          onOpenHistory={openAllHistory}
+          onOpenArchive={openTrash}
           onOpenSkills={() => setSettingsTarget("skills")}
           onOpenBots={() => setSettingsTarget("bots")}
           onOpenAutomations={() => setAutomationPanelOpen(true)}
@@ -2853,24 +2853,6 @@ export default function App() {
                 <Activity size={15} /><span>{workMonitorLabels(locale).name}</span>
               </button>
             </Tooltip>
-            <Tooltip label={t("sidebar.allHistory")} fill side="right" disabled={sidebarNavTooltipDisabled}>
-              <button
-                className="sidebar__navitem"
-                onClick={() => void openAllHistory()}
-              >
-                <History size={15} />
-                <span>{t("sidebar.allHistory")}</span>
-              </button>
-            </Tooltip>
-            <Tooltip label={t("sidebar.trash")} fill side="right" disabled={sidebarNavTooltipDisabled}>
-              <button
-                className="sidebar__navitem"
-                onClick={() => void openTrash()}
-              >
-                <Trash2 size={15} />
-                <span>{t("sidebar.trash")}</span>
-              </button>
-            </Tooltip>
             <Tooltip label={t("topbar.settings")} fill side="right" disabled={sidebarNavTooltipDisabled}>
               <button
                 className="sidebar__navitem"
@@ -2904,7 +2886,10 @@ export default function App() {
           aria-valuenow={sidebarWidth}
           onPointerDown={startSidebarResize}
           onKeyDown={resizeSidebarWithKeyboard}
-          onDoubleClick={() => setExpandedSidebarWidth(defaultSidebarWidth())}
+          onDoubleClick={() => {
+            clearLayoutSize("sidebarWidthGraphite");
+            setSidebarWidth(null);
+          }}
         />
 
         <section className="chat-pane">
@@ -3374,6 +3359,10 @@ export default function App() {
         <Suspense fallback={null}>
         <SettingsPanel
           initialTab={settingsTarget}
+          onOpenArchive={() => {
+            setSettingsTarget(null);
+            void openTrash();
+          }}
           productCapabilities={productCapabilities}
           onClose={() => setSettingsTarget(null)}
           onChanged={() => {
