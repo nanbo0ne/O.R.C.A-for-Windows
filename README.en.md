@@ -12,7 +12,7 @@
 
 - **Next message prediction is on by default.** After a successful reply in the main chat, the app makes one extra short request to the same model to suggest your next instruction. Availability depends on the model and permissions. This request may increase token usage.
 - **Review before sending.** Suggestions appear in gray only when the composer is empty. Tab fills in the suggestion without sending it. Press Esc to dismiss it, or start typing and it disappears.
-- **Offline completion stays independent.** Prediction requests exclude unsent drafts. You can turn off next message prediction in the composer's plus menu and keep using offline completion.
+- **Turn it off** in the composer's plus menu. Unsent drafts are excluded. Offline phrase completion while typing has been removed.
 
 The GitHub stable release workflow automatically builds the desktop app for Windows, macOS and Linux. All three support next message prediction. On the website, only Windows downloads switch to stable 4.0.2. The macOS, Linux and HarmonyOS PC links still point to `4.0.1-preview.1`.
 
@@ -21,7 +21,6 @@ The GitHub stable release workflow automatically builds the desktop app for Wind
 - **Background commands.** Explicitly background long commands to wait without polling the model. Completion, failure or timeout can resume the original conversation if it is still eligible. Inspect output, cancel follow-up or stop the process. Keep the app and computer running.
 - **Model setup.** In Settings → Models, sign in or add an API. Search and select models, add missing IDs and reorder before saving. Quick setup checks tool calling and result handling for the chosen test model only; a small charge may apply. Manual saving does not test availability.
 - **Tools and long conversations.** Instructions reflect available tools. Improved batching, command receipts, long output retrieval, context management and memory isolation. The control conversation retains its own permissions.
-- **Offline completion.** Tab accepts a suggestion and Esc dismisses it. Drafts are not uploaded for completion. Disable it from the composer's plus menu.
 
 Conversation permissions still apply. Available tools and image support depend on the selected model, configuration and approvals.
 

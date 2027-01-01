@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ClipboardEvent, DragEvent, KeyboardEvent, MouseEvent } from "react";
-import { ArrowUp, Brain, Check, ChevronDown, FileImage, FileText, Folder, Gauge, List, MessageSquare, MoreHorizontal, Paperclip, Pause, Play, Plus, RefreshCw, Search, Shield, ShieldAlert, ShieldCheck, Slash, Sparkles, Square, Target, TextCursorInput, X } from "lucide-react";
+import { ArrowUp, Brain, Check, ChevronDown, FileImage, FileText, Folder, Gauge, List, MessageSquare, MoreHorizontal, Paperclip, Pause, Play, Plus, RefreshCw, Search, Shield, ShieldAlert, ShieldCheck, Slash, Sparkles, Square, Target, X } from "lucide-react";
 import { asArray } from "../lib/array";
 import { filterAtMatches } from "../lib/atMatches";
 import { DedupIndex } from "../lib/attachDedup";
 import { ClipboardPasteArbiter, ClipboardPasteOperation, clipboardFiles, clipboardItemFiles, uniqueClipboardFiles, uniqueClipboardPaths } from "../lib/composerClipboard";
 import { app, onFilesDropped } from "../lib/bridge";
 import { SPINNER_WORDS, useI18n } from "../lib/i18n";
-import type { CompletionContext } from "../lib/inlineCompletion";
-import { setInlineCompletionEnabled } from "../lib/inlineCompletionSettings";
 import { useNextPrompt } from "../lib/useNextPrompt";
 import { clearLayoutSize } from "../lib/layoutPreferences";
 import { composerDraftState } from "../lib/composerRunningAction";
@@ -26,7 +24,6 @@ import {
 } from "../lib/workspaceDrag";
 import { SlashMenu } from "./SlashMenu";
 import { ArgMenu } from "./ArgMenu";
-import { useInlineCompletion } from "./InlineCompletion";
 import { VirtualMenu } from "./VirtualMenu";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { menuStudyA, MotionMenu, useAnchoredMenu } from "./MotionMenus";
@@ -383,7 +380,7 @@ export function Composer({
   cwd,
   modelLabel,
   tabId,
-  completionContext,
+  predictionContext,
   predictionModel,
   effort,
   onSend,
@@ -435,7 +432,7 @@ export function Composer({
   cwd?: string;
   modelLabel: string;
   tabId?: string;
-  completionContext?: CompletionContext;
+  predictionContext?: { sessionEpoch?: number; predictionTurn?: string };
   predictionModel?: string;
   effort?: EffortInfo;
   onSend: (displayText: string, submitText?: string) => void | Promise<void>;
@@ -797,13 +794,6 @@ export function Composer({
           ? atMenuItems.length
           : 0;
 
-  const completion = useInlineCompletion({
-    input: taRef, tabId, context: completionContext, onSend, text, setText,
-    dismissSignal: transientDismissSignal,
-    blocked: Boolean(disabled || decisionPending || submitting || pendingPaste || dragOver ||
-      menuMode || showPastChats || intentMenuOpen || moreMenuOpen || promptModeMenuOpen || approvalMenuOpen),
-  });
-
   // Reset highlight + un-dismiss whenever the active query changes.
   useEffect(() => {
     setActive(0);
@@ -841,7 +831,6 @@ export function Composer({
   const rememberCaret = () => {
     const ta = taRef.current;
     if (!ta) return;
-    completion.checkCaret(ta);
     lastSelectionRef.current = { start: ta.selectionStart ?? text.length, end: ta.selectionEnd ?? text.length };
   };
 
@@ -937,7 +926,7 @@ export function Composer({
   const planModeOn = collaborationMode === "plan";
   const activeGoal = (goal ?? "").trim();
   const goalModeOn = collaborationMode === "goal";
-  const prediction = useNextPrompt(tabId, completionContext?.sessionEpoch, completionContext?.predictionTurn,
+  const prediction = useNextPrompt(tabId, predictionContext?.sessionEpoch, predictionContext?.predictionTurn,
     predictionModel, Boolean(running || disabled || decisionPending || modelUnavailable || submitting ||
       text || composerPrompt || pendingPaste || attachments.length || sessionRefs.length || workspaceRefs.length ||
       promptModeSwitching || goalModeOn || showPastChats));
@@ -986,7 +975,7 @@ export function Composer({
       ].join("\n");
       const baseSubmitText = [attachmentManifest, trimmedText, refs].filter(Boolean).join("\n");
       const submitText = sessionContext ? `${sessionContext}${baseSubmitText}` : baseSubmitText;
-      const accepted = await submitComposerDraft(
+      await submitComposerDraft(
         () => {
           if (running && guide && onGuide) return onGuide(displayText, submitText);
           return onSend(displayText, submitText);
@@ -1006,10 +995,6 @@ export function Composer({
         },
         !running && tabId ? beginComposerSubmission(submittedDraft, displayText) : undefined,
       );
-      if (accepted && !cancelledSubmissionRef.current && !running && !guide &&
-          !attachments.length && !workspaceRefs.length && !sessionRefs.length) {
-        completion.remember(trimmedText);
-      }
     } catch (error) {
       // Preparation can reject before submitComposerDraft handles the send.
       const detail = error instanceof Error ? error.message : String(error);
@@ -1622,11 +1607,6 @@ export function Composer({
       }
       return;
     }
-    if ((e.key === "Tab" || e.key === "Escape") && !composing && !menuMode && completion.handleKey(e)) {
-      rememberCaret();
-      return;
-    }
-
     // Enter queues while the agent is running; Ctrl/Cmd+Enter guides the
     // current turn immediately. Shift+Enter remains newline.
     if (e.key === "Enter" && !e.shiftKey && !composing) {
@@ -1839,18 +1819,6 @@ export function Composer({
             <span className="composer-access-menu__copy">
               <span className="composer-access-menu__title">/ {t("topicBar.command")}</span>
             </span>
-          </button>
-          <button
-            type="button"
-            className="composer-access-menu__item composer-intent-menu__item"
-            aria-pressed={completion.enabled}
-            onClick={() => setInlineCompletionEnabled(!completion.enabled)}
-          >
-            <TextCursorInput size={16} />
-            <span className="composer-access-menu__copy">
-              <span className="composer-access-menu__title">{locale === "zh" ? "离线输入补全" : "Offline inline completion"}</span>
-            </span>
-            {completion.enabled && <Check size={14} />}
           </button>
           <button
             type="button"
@@ -2318,37 +2286,31 @@ export function Composer({
           <textarea
             ref={taRef}
             className="composer__input"
-            {...completion.aria}
             {...(prediction.suggestion ? { "aria-autocomplete": "inline" as const, "aria-keyshortcuts": "Tab Escape" } : {})}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
-              if (!composingRef.current) completion.request(e.currentTarget, e.nativeEvent);
               if (composerPrompt) setComposerPrompt(null);
             }}
             onSelect={rememberCaret}
             onClick={rememberCaret}
             onKeyUp={rememberCaret}
             onFocus={rememberCaret}
-            onBlur={completion.dismiss}
             onPaste={onPaste}
             onKeyDown={onKeyDown}
             onCompositionStart={() => {
               composingRef.current = true;
               prediction.dismiss();
-              completion.dismiss();
             }}
-            onCompositionEnd={(e) => {
+            onCompositionEnd={() => {
               composingRef.current = false;
               lastCompositionEndAt.current = Date.now();
-              completion.request(e.currentTarget);
             }}
             style={textareaStyle}
             placeholder={prediction.suggestion || (modelUnavailable ? t("composer.chooseModel") : disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder"))}
             rows={1}
             disabled={disabled}
           />
-          {completion.overlay}
           {composerPrompt && (
             <span className="composer__prompt" role="status">
               {composerPrompt}

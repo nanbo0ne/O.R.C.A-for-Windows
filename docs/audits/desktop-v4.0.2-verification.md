@@ -20,7 +20,7 @@ Use a fresh test profile, synthetic messages and a mock provider only. Repeat in
 - [ ] With default settings, complete a main chat reply successfully. Check for one extra short prediction request to the same model. Check that failed or cancelled replies do not trigger it.
 - [ ] Start an unsent draft with a unique marker before the reply finishes. Check that no prediction request contains the marker and no suggestion replaces the draft.
 - [ ] With an empty composer, check that the suggestion appears in gray. Tab fills it in without sending. On separate suggestions, Esc dismisses it and typing leaves only the typed text.
-- [ ] Disable prediction in the plus menu. Check that no prediction request follows the next reply and that offline completion still works. Test the two switches independently.
+- [ ] Disable prediction in the plus menu. Check that no prediction request follows the next reply and that typing never offers a phrase suffix, even with the legacy preference enabled.
 - [ ] Simulate an unavailable model and denied permissions. Check that the main reply stays intact and manual input still works.
 
 ## Release checklist

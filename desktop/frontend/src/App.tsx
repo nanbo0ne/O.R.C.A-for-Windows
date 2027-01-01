@@ -3180,7 +3180,7 @@ export default function App() {
             </div>
             <Composer
               key={activeTabId || "global-composer"}
-              completionContext={state}
+              predictionContext={state}
               predictionModel={!automationAccessRequired && !activeQueuedPrompts.length && !state.hydrating &&
                 !state.meta?.readOnly ? state.context.modelRef : undefined}
 			  uiStyle={desktopUIStyle}

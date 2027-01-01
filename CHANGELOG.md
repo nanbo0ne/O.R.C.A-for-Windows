@@ -4,7 +4,7 @@
 
 - [下一句预测 / Next message prediction](docs/releases/desktop-v4.0.2.md)：默认开启。主对话成功回复后，同一模型可在空白输入框中提供灰字建议。Tab 只填入，不发送；Esc 或直接打字可忽略。
 - After a successful reply in the main chat, the same model can suggest your next message. Press Tab to fill the empty composer without sending, or dismiss the suggestion with Esc or by typing.
-- 额外短请求可能增加 token 用量，不传未发送的草稿。可从加号菜单单独关闭预测，保留离线补全。 / The extra short request may use more tokens and excludes unsent drafts. Turn prediction off in the plus menu without losing offline completion.
+- 额外短请求可能增加 token 用量，不传未发送的草稿。可在加号菜单关闭预测。移除离线短语补全。 / The extra short request may use more tokens and excludes unsent drafts. Disable prediction in the plus menu. Offline phrase completion has been removed.
 - [Build / 构建](docs/build/desktop-v4.0.2.md) · [Verification / 验收](docs/audits/desktop-v4.0.2-verification.md)
 
 ## Desktop 4.0.1 / 桌面版 4.0.1
