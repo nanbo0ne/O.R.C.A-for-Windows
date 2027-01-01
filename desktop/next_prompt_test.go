@@ -197,7 +197,7 @@ func TestNextPromptAccount(t *testing.T) {
 	f := newAccountStreamFixture(t, "openai")
 	f.settled.Store(true)
 	ctx := provider.WithoutRequestReplay(t.Context())
-	req := nextPromptRequest(ctx, "synthetic-session", event.NewRequestID(), integrationPrompt)
+	req := nextPromptRequest(ctx, "synthetic-session", event.NewRequestID(), integrationPrompt, nil)
 	if req.ConversationID != "synthetic-session" || !req.DisableThinking {
 		t.Fatal("prediction lost session attribution or inherited chat thinking")
 	}
@@ -212,6 +212,28 @@ func TestNextPromptAccount(t *testing.T) {
 	doc, err := f.document()
 	if err != nil || len(doc.Records) != 1 || doc.Records[0].Purpose != "next_prompt" || doc.Records[0].TurnID != req.ParentTaskID {
 		t.Fatal("incorrect account receipt attribution")
+	}
+}
+
+func TestNextPromptReasoningBudget(t *testing.T) {
+	for _, tc := range []struct {
+		levels []string
+		want   string
+		budget int
+	}{
+		{[]string{"high", "xhigh", "low"}, "low", 1024},
+		{[]string{"low", "none"}, "none", 256},
+		{nil, "", 1024},
+	} {
+		e := &config.ProviderEntry{Name: "relay-test", Model: "lens-main", Kind: "openai", BaseURL: "https://relay.example/v1", Effort: "xhigh", SupportedEfforts: tc.levels}
+		r := nextPromptRequest(t.Context(), "session", "turn", "hi", e)
+		got := ""
+		if r.ReasoningEffortOverride != nil {
+			got = *r.ReasoningEffortOverride
+		}
+		if got != tc.want || r.MaxTokens != tc.budget || r.DisableThinking != (got == "") || e.Effort != "xhigh" {
+			t.Fatalf("levels=%v, effort=%q, max=%d, disabled=%t", tc.levels, got, r.MaxTokens, r.DisableThinking)
+		}
 	}
 }
 
