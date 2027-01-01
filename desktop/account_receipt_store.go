@@ -63,7 +63,7 @@ func receiptIdentifier(s string, limit int) bool {
 
 func receiptPurpose(s string) string {
 	switch s {
-	case "turn", "compaction", "compaction_fallback", "classifier", "browser", "memory", "title", "welcome", "credential_probe":
+	case "turn", "compaction", "compaction_fallback", "classifier", "browser", "memory", "title", "welcome", "credential_probe", "next_prompt":
 		return s
 	default:
 		return "unknown"

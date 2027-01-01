@@ -9,6 +9,7 @@ import { app, onFilesDropped } from "../lib/bridge";
 import { SPINNER_WORDS, useI18n } from "../lib/i18n";
 import type { CompletionContext } from "../lib/inlineCompletion";
 import { setInlineCompletionEnabled } from "../lib/inlineCompletionSettings";
+import { useNextPrompt } from "../lib/useNextPrompt";
 import { clearLayoutSize } from "../lib/layoutPreferences";
 import { composerDraftState } from "../lib/composerRunningAction";
 import {
@@ -383,6 +384,7 @@ export function Composer({
   modelLabel,
   tabId,
   completionContext,
+  predictionModel,
   effort,
   onSend,
   onGuide,
@@ -434,6 +436,7 @@ export function Composer({
   modelLabel: string;
   tabId?: string;
   completionContext?: CompletionContext;
+  predictionModel?: string;
   effort?: EffortInfo;
   onSend: (displayText: string, submitText?: string) => void | Promise<void>;
   onGuide?: (displayText: string, submitText?: string) => void | Promise<void>;
@@ -934,6 +937,10 @@ export function Composer({
   const planModeOn = collaborationMode === "plan";
   const activeGoal = (goal ?? "").trim();
   const goalModeOn = collaborationMode === "goal";
+  const prediction = useNextPrompt(tabId, completionContext?.sessionEpoch, completionContext?.predictionTurn,
+    predictionModel, Boolean(running || disabled || decisionPending || modelUnavailable || submitting ||
+      text || composerPrompt || pendingPaste || attachments.length || sessionRefs.length || workspaceRefs.length ||
+      promptModeSwitching || goalModeOn || showPastChats));
 
   const submit = async (guide = false) => {
     if (disabled || submittingRef.current || (!running && promptModeSwitching)) return;
@@ -1362,7 +1369,7 @@ export function Composer({
 
   useLayoutEffect(() => {
     measureTextareaAutoHeight();
-  }, [text, measureTextareaAutoHeight]);
+  }, [text, prediction.suggestion, measureTextareaAutoHeight]);
 
   useLayoutEffect(() => {
     const node = taRef.current;
@@ -1600,6 +1607,21 @@ export function Composer({
       }
     }
 
+    if ((e.key === "Tab" || e.key === "Escape") && !composing && !menuMode && !e.defaultPrevented &&
+        !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !e.currentTarget.value &&
+        prediction.suggestion && !document.querySelector("[aria-modal='true'],dialog[open],[data-anchored-popover='active']")) {
+      e.preventDefault();
+      prediction.dismiss();
+      if (e.key === "Tab") {
+        // Insert like ordinary typing, so Ctrl+Z can undo acceptance.
+        const node = e.currentTarget;
+        try { document.execCommand("insertText", false, prediction.suggestion); } catch { /* fallback below */ }
+        if (!node.value) node.setRangeText(prediction.suggestion, 0, 0, "end");
+        setText(node.value);
+        rememberCaret();
+      }
+      return;
+    }
     if ((e.key === "Tab" || e.key === "Escape") && !composing && !menuMode && completion.handleKey(e)) {
       rememberCaret();
       return;
@@ -1829,6 +1851,20 @@ export function Composer({
               <span className="composer-access-menu__title">{locale === "zh" ? "离线输入补全" : "Offline inline completion"}</span>
             </span>
             {completion.enabled && <Check size={14} />}
+          </button>
+          <button
+            type="button"
+            className="composer-access-menu__item composer-intent-menu__item"
+            role="switch"
+            aria-checked={prediction.enabled}
+            title={locale === "zh" ? "回复后由当前模型预测下一句，会额外消耗少量用量" : "Uses one extra model request after a reply"}
+            onClick={prediction.toggle}
+          >
+            <MessageSquare size={16} />
+            <span className="composer-access-menu__copy">
+              <span className="composer-access-menu__title">{locale === "zh" ? "下一句预测" : "Next prompt prediction"}</span>
+            </span>
+            {prediction.enabled && <Check size={14} />}
           </button>
         </div>
         <div className="composer-access-menu__section">
@@ -2283,6 +2319,7 @@ export function Composer({
             ref={taRef}
             className="composer__input"
             {...completion.aria}
+            {...(prediction.suggestion ? { "aria-autocomplete": "inline" as const, "aria-keyshortcuts": "Tab Escape" } : {})}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
@@ -2298,6 +2335,7 @@ export function Composer({
             onKeyDown={onKeyDown}
             onCompositionStart={() => {
               composingRef.current = true;
+              prediction.dismiss();
               completion.dismiss();
             }}
             onCompositionEnd={(e) => {
@@ -2306,7 +2344,7 @@ export function Composer({
               completion.request(e.currentTarget);
             }}
             style={textareaStyle}
-            placeholder={modelUnavailable ? t("composer.chooseModel") : disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder")}
+            placeholder={prediction.suggestion || (modelUnavailable ? t("composer.chooseModel") : disabled ? t("common.loading") : goalModeOn && !activeGoal ? t("composer.goalInputPlaceholder") : t("composer.placeholder"))}
             rows={1}
             disabled={disabled}
           />

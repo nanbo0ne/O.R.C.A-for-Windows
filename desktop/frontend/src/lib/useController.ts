@@ -140,6 +140,7 @@ interface State {
   messageAction?: MessageActionState;
   currentAssistant?: string;
   currentTurnId?: string;
+  predictionTurn?: string;
   committedFinalMessageId?: string;
   live?: LiveStream;
   pendingUser?: string;
@@ -778,7 +779,11 @@ function applyEvent(s: State, e: WireEvent): State {
       const showError = Boolean(e.err) && outcome !== "cancelled" && outcome !== "background";
       const withError: Item[] = showError ? [...finalized, { kind: "notice", id: `e${s.seq}`, level: "warn", text: e.err!, turnId: e.turnId || s.currentTurnId }] : finalized;
       const stats = appendTurnStats(s, withError, outcome, finalMessageId, e);
-      return { ...s, items: stats.items, pendingTerminals: undefined, live: undefined, running: false, cancelRequested: false, cancelSlow: false, meta: s.meta ? { ...s.meta, paused: false } : undefined, turnActive: false, currentAssistant: undefined, currentTurnId: undefined, committedFinalMessageId: undefined, approval: undefined, ask: undefined, seq: stats.seq, turnStartAt: 0, turnProcessStartAt: 0, turnTokens: 0, turnUsageTokens: 0 };
+      // Only a live completion is eligible. Replaying history or refreshing
+      // usage for an earlier turn must never cause a billable model request.
+      const predictionTurn = outcome === "success" && !e.err && !s.cancelRequested &&
+        (hasCommittedFinal || finalMessageId) ? s.currentTurnId : undefined;
+      return { ...s, predictionTurn, items: stats.items, pendingTerminals: undefined, live: undefined, running: false, cancelRequested: false, cancelSlow: false, meta: s.meta ? { ...s.meta, paused: false } : undefined, turnActive: false, currentAssistant: undefined, currentTurnId: undefined, committedFinalMessageId: undefined, approval: undefined, ask: undefined, seq: stats.seq, turnStartAt: 0, turnProcessStartAt: 0, turnTokens: 0, turnUsageTokens: 0 };
     }
     default: return s;
   }
@@ -798,6 +803,7 @@ export function reducer(s: State, a: Action): State {
         turnTokens: 0,
         turnUsageTokens: 0,
         pendingUser: a.text,
+        predictionTurn: undefined,
         newSessionPending: a.newSession,
         pendingTerminals: undefined,
         discardTurn: false,

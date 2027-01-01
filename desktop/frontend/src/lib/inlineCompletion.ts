@@ -58,7 +58,7 @@ export function rememberInstruction(history: string[], text: string): void {
   if (history.length > 32) history.pop();
 }
 
-export type CompletionContext = Pick<typeof initialState, "items" | "sessionEpoch">;
+export type CompletionContext = Pick<typeof initialState, "items" | "sessionEpoch" | "predictionTurn">;
 
 export function sessionInstructions(items: CompletionContext["items"]): string[] {
   const history: string[] = [];

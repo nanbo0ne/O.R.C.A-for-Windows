@@ -53,6 +53,7 @@ type WorkspaceTab struct {
 
 	draft          bool   // retained tab and workspace, not yet a conversation
 	ActivityStatus string // transient project-tree status for the in-flight turn
+	nextPrompt     nextPromptState
 
 	// Per-turn autosave per tab.
 	saveMu     sync.Mutex
@@ -1784,6 +1785,9 @@ func (a *App) setActiveTabLocked(id string) {
 	previous := a.activeTabID
 	if previous == id {
 		return
+	}
+	if tab := a.tabs[previous]; tab != nil {
+		tab.nextPrompt.stop()
 	}
 	a.activeTabID = id
 	a.syncBrowserOwnerLocked(previous)

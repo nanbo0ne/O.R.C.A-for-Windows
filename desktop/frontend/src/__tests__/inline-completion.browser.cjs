@@ -12,10 +12,20 @@ const fixture = `
   import {LocaleProvider} from "./src/lib/i18n";
   import {ToastProvider} from "./src/lib/toast";
   import * as settings from "./src/lib/inlineCompletionSettings";
+  import { initialState, reducer } from "./src/lib/useController";
   import "./src/styles.css";
   const root = createRoot(document.getElementById("root"));
   const noop = () => {};
   const f = window.fixture = { settings, sent: [], stops: 0, cycles: 0, options: {}, calls: [] };
+  f.predictions = [];
+  f.finish = (turnId, outcome) => {
+    let state = reducer(initialState, { type: "user", text: "请检查改动" });
+    for (const e of [
+      {kind:"turn_started"}, {kind:"message", text:"发现三处问题", messageId:"final"},
+      {kind:"turn_done", outcome, finalMessageId:"final"},
+    ]) state = reducer(state, { type:"event", e:{...e, turnId} });
+    f.render({completionContext:{...state,sessionEpoch:6}, predictionModel:"gateway/demo"});
+  };
   f.send = async value => {
     if (f.reject) throw new Error("Synthetic rejection");
     f.sent.push(value);
@@ -46,12 +56,15 @@ async function run() {
     plugins: [{ name: "offline", setup(b) {
       b.onResolve({ filter: /\/bridge$/ }, () => ({ path: "mock", namespace: "test" }));
       b.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `
-        export const app = new Proxy({}, {get: (_, name) => async () => {
+        export const app = new Proxy({}, {get: (_, name) => async (...args) => {
           window.fixture.calls.push(name);
+          if (name === "PredictNextPrompt") return new Promise(resolve => window.fixture.predictions.push({args, resolve}));
           if (name === "Commands") return [{name:"review", description:"Synthetic"}];
           return [];
         }});
         export const onFilesDropped = () => () => {};
+        export const activateDesktopTab = () => {}, onEvent = () => {}, onReady = () => {},
+          onRuntimeSwitchProgress = () => {}, replyToApproval = () => {};
       ` }));
     } }],
   });
@@ -234,6 +247,89 @@ async function run() {
     await type("请检查当前");
     await visible("改动并指出潜在风险");
     console.log("PASS menu control, external preference events, classic UI and explicit transcript isolation");
+
+    const suggest = "先修复前两处，再跑一次测试";
+    const finish = async (id, outcome = "success") => {
+      await page.evaluate(([id, outcome]) => fixture.finish(id, outcome), [id, outcome]);
+      await page.waitForTimeout(310);
+    };
+    const resolve = async (i) => {
+      await page.waitForFunction(i => fixture.predictions.length > i, i);
+      await page.evaluate(([i, value]) => fixture.predictions[i].resolve(value), [i, suggest]);
+    };
+    const waitSuggestion = async () => page.waitForFunction(s =>
+      document.querySelector("textarea.composer__input")?.placeholder === s, suggest);
+    await finish("draft");
+    await input.fill("");
+    await finish("failed", "failed");
+    await finish("cancelled", "cancelled");
+    await finish("background", "background");
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 0);
+    await finish("ok");
+    await resolve(0);
+    await waitSuggestion();
+    const args = await page.evaluate(() => fixture.predictions[0].args);
+    assert.equal(args.length, 3);
+    assert.deepEqual(args.slice(0, 2), ["synthetic", "gateway/demo"]);
+    const sentBefore = await page.evaluate(() => fixture.sent.length);
+    assert.equal(await input.inputValue(), "");
+    assert.equal(await page.evaluate(() => (localStorage.getItem("orca.composer-draft.v1:synthetic") || "").includes("先修复")), false);
+    await input.press("Tab");
+    assert.equal(await input.inputValue(), suggest);
+    assert.equal(await page.evaluate(() => fixture.sent.length), sentBefore);
+    await input.press("Control+z");
+    assert.equal(await input.inputValue(), "");
+    await finish("ok");
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 1);
+    await finish("late");
+    await type("我自己写");
+    await resolve(1);
+    assert.ok(await page.evaluate(() => fixture.calls.includes("CancelNextPrompt")));
+    assert.equal(await input.inputValue(), "我自己写");
+    await input.fill("");
+    assert.notEqual(await input.getAttribute("placeholder"), suggest);
+    await finish("dismiss");
+    await resolve(2);
+    await waitSuggestion();
+    await input.press("Escape");
+    assert.notEqual(await input.getAttribute("placeholder"), suggest);
+    await finish("skip");
+    await resolve(3);
+    await waitSuggestion();
+    await page.keyboard.insertText("新的想法");
+    assert.equal(await input.inputValue(), "新的想法");
+    await input.fill("");
+    await finish("switch");
+    await page.evaluate(() => fixture.render({completionContext:{sessionEpoch:7, items:[]}}));
+    await resolve(4);
+    assert.notEqual(await input.getAttribute("placeholder"), suggest);
+    await page.locator(".composer-action-trigger").click();
+    const prediction = page.locator(".composer-intent-menu__item[role=switch]");
+    assert.equal(await prediction.getAttribute("aria-checked"), "true");
+    await prediction.click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("orca.composer.nextPrompt")), "false");
+    await page.keyboard.press("Escape");
+    await finish("disabled");
+    await finish("disabled2");
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 5);
+    await page.evaluate(() => fixture.render({uiStyle:"modern"}));
+    await page.locator(".composer-action-trigger").click();
+    await prediction.click();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(310);
+    assert.equal(await page.evaluate(() => fixture.predictions.length), 5);
+    await finish("newModel");
+    await page.evaluate(() => fixture.render({predictionModel:"other/demo"}));
+    await resolve(5);
+    assert.notEqual(await input.getAttribute("placeholder"), suggest);
+    await finish("modern");
+    await resolve(6);
+    await waitSuggestion();
+    await input.press("Tab");
+    assert.equal(await input.inputValue(), suggest);
+    assert.equal(await page.evaluate(() => fixture.sent.length), sentBefore);
+    await page.evaluate(() => fixture.render({uiStyle:"classic"}));
+    console.log("PASS next prompt after live successful turn, empty draft, Tab without send, undo, manual typing, cancel, isolation and opt-out");
 
     await type("这是第一行\n".repeat(18) + "请用中文");
     await visible("回答");

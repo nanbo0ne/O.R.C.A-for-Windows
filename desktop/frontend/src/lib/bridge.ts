@@ -328,6 +328,8 @@ export interface AppBindings extends StudioJobsBridge {
   ClearAssistantMemories(): Promise<void>;
   Settings(): Promise<SettingsView>;
   GetWelcomeSuggestions(): Promise<string[]>;
+  PredictNextPrompt?(tabID: string, modelRef: string, requestID: string): Promise<string>;
+  CancelNextPrompt?(tabID: string, requestID: string): Promise<void>;
   SetDefaultModel(ref: string): Promise<void>;
   SetAutomationModel(ref: string): Promise<void>;
   SetAutomationFullAccess(enabled: boolean): Promise<void>;

@@ -14,6 +14,7 @@ import (
 // superseded build must never acknowledge settings on the live controller.
 type tabControllerBuild struct {
 	ctrl           *control.Controller
+	promptSource   string
 	revision       uint64
 	library        ToolLibrarySettings
 	fullAccess     bool
@@ -100,6 +101,7 @@ func (a *App) prepareTabController(tab *WorkspaceTab, opts boot.Options) (tabCon
 			if !modelProviderAccessAllowed(providerAccessSet(runtime.Desktop.ProviderAccess), entry.Name) {
 				return nil, errDesktopModelNotConnected
 			}
+			built.promptSource = assistantMemorySourceID(entry)
 			*cfg = *runtime
 		}
 		built.fullAccess = cfg.Desktop.AutomationFullAccess
@@ -140,6 +142,8 @@ func (b tabControllerBuild) installLocked(tab *WorkspaceTab) {
 	ctrl.SetAskWorkflow(tab.askWorkflow)
 	ctrl.SetStepThinking(tab.stepThinking)
 	ctrl.SetGoal(tab.goal)
+	tab.nextPrompt.stop()
+	tab.nextPrompt = nextPromptState{source: b.promptSource}
 	tab.Ctrl = ctrl
 	tab.modelUnavailable = false
 	tab.toolLibraryRevision = b.revision

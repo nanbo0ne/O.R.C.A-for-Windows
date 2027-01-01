@@ -5,7 +5,7 @@ import community from '../data/community.json';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repo = 'https://github.com/nanbo0ne/O.R.C.A-for-Windows';
 
-const desktopVer = '4.0.1';
+const desktopVer = '4.0.2';
 const downloadVer = desktopVer;
 const R2 = `https://orca.aichat.diy/releases/desktop-v${downloadVer}`;
 const previewVer = '4.0.1-preview.1';
@@ -28,7 +28,7 @@ const compactCrew = community.list.length <= 8;
 const rowA = community.list.slice(0, half);
 const rowB = community.list.slice(half);
 
-const desc = "O.R.C.A. 4.0.1 is an open-source AI workspace for coding, research, image attachments, files, and office artifacts, with cloud providers and configured external local services. It brings Assistant, Coding, ORCA Agent, memory, and automation together in Modern and Classic layouts.";
+const desc = "O.R.C.A. 4.0.2 is an open-source AI workspace for coding, research, image attachments, files, and office artifacts, with cloud providers and configured external local services. It brings Assistant, Coding, ORCA Agent, memory, and automation together in Modern and Classic layouts.";
 const ld = {
   '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
@@ -39,7 +39,7 @@ const ld = {
   operatingSystem: 'macOS, Windows, Linux',
   softwareVersion: desktopVer,
   license: `${repo}/blob/main-v2/LICENSE`,
-  downloadUrl: `${repo}/releases`,
+  downloadUrl: `${repo}/releases/tag/desktop-v${downloadVer}`,
   offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
 };
 ---
@@ -82,7 +82,7 @@ const ld = {
         <span class="l-en">Choose cloud providers, then use O.R.C.A to code, research, analyze images you attach, and create work artifacts. External compatible local services remain available when configured.</span>
         <span class="l-zh">自由选择云端供应商，使用 O.R.C.A 编程、调研、分析你附上的图片和制作办公产物；已配置的外部兼容本地服务仍可使用。</span>
       </p>
-      <p class="release-line reveal"><span class="l-en">O.R.C.A. Studio 4.0.1 for Windows brings a more compact layout, quick transitions and an expandable context meter. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>Release notes</a></span><span class="l-zh">O.R.C.A. Studio 4.0.1 Windows 版优化了界面间距和开合动效。点击上下文彩条，即可查看各项占比和估算用量。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>发布说明</a></span></p>
+      <p class="release-line reveal"><span class="l-en">O.R.C.A. Studio 4.0.2 can suggest your next message. Tab fills it in without sending. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.2.md`}>Release notes</a></span><span class="l-zh">O.R.C.A. Studio 4.0.2 新增“下一句预测”。按 Tab 填入建议，不会自动发送。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.2.md`}>发布说明</a></span></p>
       <div class="hero-cta reveal" style="--d:0.18s">
         <a class="btn btn-dark" data-os-dl data-goto="desktop" href="#desktop"><span class="l-en">Download O.R.C.A. Studio</span><span class="l-zh">下载 O.R.C.A. Studio</span></a>
         <span class="install"><span class="ps1">$</span>npm i -g orca-agent<button data-copy="npm i -g orca-agent">Copy</button></span>
@@ -320,7 +320,7 @@ const ld = {
         </div>
         <div class="dl-note">
           <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Windows v{downloadVer}</a> ·
-          <a href={`${repo}/blob/desktop-v${downloadVer}/docs/audits/desktop-v4.0.1-verification.md`}><span class="l-zh">验收记录</span><span class="l-en">Verification</span></a> ·
+          <a href={`${repo}/blob/desktop-v${downloadVer}/docs/audits/desktop-v4.0.2-verification.md`}><span class="l-zh">验收清单</span><span class="l-en">Verification</span></a> ·
           <a href={`${repo}/releases/tag/${previewTag}`}><span class="l-zh">预览版说明与签名</span><span class="l-en">Preview notes &amp; signatures</span></a> ·
           <a href={`${preview}/SHA256SUMS.txt`} download><span class="l-zh">预览版 SHA-256</span><span class="l-en">Preview SHA-256</span></a> ·
           <a href={`${base}/docs/`}><span class="l-zh">模型与定价</span><span class="l-en">Models &amp; pricing</span></a>

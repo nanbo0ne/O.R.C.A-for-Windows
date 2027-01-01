@@ -4,14 +4,14 @@ import Base from '../layouts/Base.astro';
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repo = 'https://github.com/nanbo0ne/O.R.C.A-for-Windows';
 
-const goVer = '4.0.1';
-const downloadVer = '4.0.1';
+const goVer = '4.0.2';
+const downloadVer = goVer;
 ---
 <Base
   title="Docs — O.R.C.A"
   titleEn="Docs — O.R.C.A"
   titleZh="文档 — O.R.C.A"
-  description="O.R.C.A 4.0.1: background commands, model providers and offline completion. Modern / Classic layouts. Managed local AI and Computer Use remain disabled.">
+  description="O.R.C.A 4.0.2: next message prediction and offline completion. Modern / Classic layouts. Managed local AI and Computer Use remain disabled.">
 
   <header class="nav scrolled">
     <div class="nav-inner">
@@ -54,9 +54,10 @@ const downloadVer = '4.0.1';
 
     <article class="docs-main">
       <h1><span class="l-en">Documentation</span><span class="l-zh">文档</span></h1>
-      <h2><span class="l-en">4.0.1 version overview</span><span class="l-zh">4.0.1 版本概览</span></h2>
-      <p><span class="l-en">O.R.C.A. Studio 4.0.1 for Windows brings a more compact layout, quick transitions and an expandable context meter. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>Release notes</a></span><span class="l-zh">O.R.C.A. Studio 4.0.1 Windows 版优化了界面间距和开合动效。点击上下文彩条，即可查看各项占比和估算用量。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.1.md`}>发布说明</a></span></p>
-      <p><span class="l-en">Return to an unsent draft from New conversation. If a saved model is unavailable, read the conversation and choose a model before sending. <a href={`${repo}/blob/main/docs/audits/desktop-v4.0.1-verification.md`}>Verification details</a> · <a href={`${repo}/blob/main/docs/build/desktop-v4.0.1.md`}>Build checklist</a></span><span class="l-zh">从“新建会话”找回未发送的草稿。原模型不可用时，可先查看对话，再明确选择模型继续。<a href={`${repo}/blob/main/docs/audits/desktop-v4.0.1-verification.md`}>验收详情</a> · <a href={`${repo}/blob/main/docs/build/desktop-v4.0.1.md`}>构建清单</a></span></p>
+      <h2><span class="l-en">4.0.2 version overview</span><span class="l-zh">4.0.2 版本概览</span></h2>
+      <p><span class="l-en">Next message prediction is on by default in desktop 4.0.2. After a successful reply in the main chat, the app makes an extra short request to the same model. This depends on the model and permissions, may use more tokens and excludes unsent drafts. <a href={`${repo}/blob/main/docs/releases/desktop-v4.0.2.md`}>Release notes</a></span><span class="l-zh">桌面版 4.0.2 默认开启“下一句预测”。主对话成功回复后，应用会向同一模型额外发起一次短请求，预测你的下一条指令。预测受模型和权限限制，可能增加 token 用量，不会发送未发送的草稿。<a href={`${repo}/blob/main/docs/releases/desktop-v4.0.2.md`}>发布说明</a></span></p>
+      <p><span class="l-en">Suggestions appear in gray when the composer is empty. Tab fills in the text without sending. Press Esc or start typing to dismiss it. You can turn prediction off in the plus menu and keep offline completion on.</span><span class="l-zh">输入框为空时，建议以灰字显示。Tab 只填入，不发送；按 Esc 或直接打字即可忽略。可在加号菜单单独关闭预测，保留离线补全。</span></p>
+      <p><span class="l-en">Return to an unsent draft from New conversation. If a saved model is unavailable, read the conversation and choose a model before sending. <a href={`${repo}/blob/main/docs/audits/desktop-v4.0.2-verification.md`}>Verification checklist</a> · <a href={`${repo}/blob/main/docs/build/desktop-v4.0.2.md`}>Build checklist</a></span><span class="l-zh">从“新建会话”找回未发送的草稿。原模型不可用时，可先查看对话，再明确选择模型继续。<a href={`${repo}/blob/main/docs/audits/desktop-v4.0.2-verification.md`}>验收清单</a> · <a href={`${repo}/blob/main/docs/build/desktop-v4.0.2.md`}>构建清单</a></span></p>
       <p><span class="l-en">Provider protocol selection, Agent endpoint normalization, and tool-summary corrections from 3.0.6/3.0.7 remain. Skipped installation files remain prohibited. Forced termination of an unresponsive older version cannot guarantee preservation of unsaved content; save tasks before manual upgrades.</span><span class="l-zh">3.0.6/3.0.7 已有的供应商协议选择、Agent 端点规范化及工具摘要修复继续保留；继续禁止跳过安装文件。强制结束无响应旧版本不能保证保存尚未落盘的内容，手动升级前请保存任务。</span></p>
       <p><span class="l-en">Official <code>deepseek/deepseek-flash</code> identifies DeepSeek V4.1 Flash: native vision, 1M context, up to 384K output tokens, tools, and JSON Output. The output maximum is not the default request budget. <code>deepseek-v4-flash</code> and <code>deepseek-v4-flash-vision-exp</code> are aliases, routed to V4.1 Flash at Flash rates. <code>deepseek/deepseek-v4-pro</code> remains available and text-only.</span><span class="l-zh">官方 <code>deepseek/deepseek-flash</code> 对应 DeepSeek V4.1 Flash，支持原生视觉、1M 上下文、最大 384K 输出、工具与 JSON Output；输出上限不是默认请求预算。<code>deepseek-v4-flash</code> 与 <code>deepseek-v4-flash-vision-exp</code> 是兼容别名，路由至 V4.1 Flash 并按 Flash 计费。<code>deepseek/deepseek-v4-pro</code> 仍可选择，保持文本模型。</span></p>
       <p><span class="l-en">The one-time official Flash migration was introduced in 3.0.5 for older defaults, roles, and saved sessions, including old Pro choices. 3.0.13 does not repeat completed migration. Custom providers, proxy endpoints, separate credentials, historical messages, and deliberate Pro choices made afterward are preserved. Effort remains <code>low/high/max</code>; <code>auto = high</code>. Thinking mode and effort are separate.</span><span class="l-zh">官方 Flash 一次性迁移已在 3.0.5 引入，面向更早版本的默认值、角色与保存会话，包括旧 Pro 选择；3.0.13 不重复已完成的迁移。自定义供应商、代理端点、独立凭据、历史消息及迁移后主动选择的 Pro 保留。思考强度仍为 <code>low/high/max</code>，<code>auto = high</code>；思考开关与强度独立。</span></p>
@@ -87,7 +88,7 @@ npm i -g orca-agent
 <span class="c"># Homebrew</span>
 brew install nanbo0ne/O.R.C.A-for-Windows/orca-agent</div>
       <div class="callout"><span class="ico">!</span><span><span class="l-en">Download v{downloadVer} packages and checksums from the <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Release page</a>. Back up configuration and sessions before upgrading.</span><span class="l-zh">v{downloadVer} 安装包和校验表见 <a href={`${repo}/releases/tag/desktop-v${downloadVer}`}>Release 页</a>。升级前备份配置与会话。</span></span></div>
-      <p><span class="l-en">Prefer a GUI? Desktop apps for macOS, Windows, and Linux are on the <a href={`${base}/#start`}>download page</a>.</span><span class="l-zh">想用图形界面?macOS、Windows、Linux 桌面端请前往<a href={`${base}/#start`}>下载页</a>。</span></p>
+      <p><span class="l-en">Prefer a GUI? Desktop apps for macOS, Windows, and Linux are on the <a href={`${base}/#desktop`}>download page</a>.</span><span class="l-zh">想用图形界面?macOS、Windows、Linux 桌面端请前往<a href={`${base}/#desktop`}>下载页</a>。</span></p>
       <p><span class="l-en">The desktop matrix remains Windows x64 installer/portable ZIP, macOS 12+ Universal DMG, and Linux x64 DEB with matching GTK/WebKitGTK. Windows packages lack Authenticode publisher signing; macOS packages are not notarized. Minisign verifies update integrity, not operating-system publisher trust.</span><span class="l-zh">桌面包矩阵延续 Windows x64 安装器/便携 ZIP、macOS 12+ Universal DMG、Linux x64 DEB（需匹配 GTK/WebKitGTK）。Windows 包未作 Authenticode 发布者签名，macOS 包未公证；Minisign 验证更新完整性，不等于操作系统发布者认证。</span></p>
 
       <h2 id="quickstart"><span class="l-en">Quick start</span><span class="l-zh">快速上手</span></h2>
