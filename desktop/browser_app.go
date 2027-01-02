@@ -143,6 +143,7 @@ type browserBudget struct {
 	seen           map[string]bool
 }
 type browserTask struct {
+	visual                                        bool
 	id, owner, tab, profile, turn, session, model string
 	ctx                                           context.Context
 	cancel                                        context.CancelFunc

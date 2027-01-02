@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/desktop/browserhost"
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider"
+	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/provider/openai"
 )
 
 func browserRequestExecutionEvidence(t *testing.T, r provider.Request) browserVerificationEvidence {
@@ -311,12 +315,108 @@ func TestBrowserVerificationFormatsAndSanitizedFailures(t *testing.T) {
 	}
 }
 
+func TestBrowserLengthWithoutUsageOnWire(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var in struct {
+			MaxTokens int    `json:"max_tokens"`
+			Effort    string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if attempts.Add(1) == 1 {
+			if in.Effort != "xhigh" || in.MaxTokens != 24576 {
+				t.Errorf("initial request: %+v", in)
+			}
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"discard me"},"finish_reason":"length"}]}`)
+		} else {
+			if in.Effort != "high" || in.MaxTokens != 32768 {
+				t.Errorf("retry: %+v", in)
+			}
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}`)
+		}
+		fmt.Fprint(w, "\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	name, base := t.Name(), srv.URL+"/v1"
+	spec := openai.DeclaredReasoning([]string{"low", "high", "xhigh"}, "xhigh").ForLens("lens-main", "fixture", 1)
+	openai.PublishReasoning(name, base, "", map[string]openai.CatalogReasoning{"lens-main": spec})
+	defer openai.PublishReasoning(name, base, "", nil)
+	p, err := openai.New(provider.Config{Name: name, Model: "lens-main", BaseURL: base, HTTPClient: srv.Client(), Extra: map[string]any{"catalog_effort": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, calls, err := collectBrowserResponse(t.Context(), p, []provider.Message{{Role: provider.RoleUser, Content: "fixture"}}, nil)
+	if err != nil || body != "complete" || len(calls) != 0 {
+		t.Fatal(body, calls, err)
+	}
+}
+
+func TestBrowserLengthRetriesOnlyCurrentDecision(t *testing.T) {
+	s, b, _ := browserFixture(t)
+	autoBrowserConsent(s)
+	b.observe = func(o *browserhost.Observation) { o.Text = "Registration received" }
+	ids := map[string]bool{}
+	step := 0
+	p := &controlTestProvider{stream: func(_ context.Context, r provider.Request) (<-chan provider.Chunk, error) {
+		if r.RequestID == "" || ids[r.RequestID] {
+			t.Fatal("request identity reused")
+		}
+		ids[r.RequestID] = true
+		if ch, ok := browserProbeReply(r); ok {
+			return ch, nil
+		}
+		step++
+		switch step {
+		case 1:
+			return browserCall("submit", "browser_action", `{"kind":"click","elementId":"input"}`), nil
+		case 2:
+			return browserCall("done", "browser_complete", `{"summary":"Registration received"}`), nil
+		}
+		if step > 5 || len(r.Tools) != 0 || b.actions != 1 || r.BrowserEffortSteps != step-3 ||
+			r.MaxTokens != []int{24576, 32768, 49152}[step-3] || strings.Contains(fmt.Sprint(r.Messages), "partial verdict") {
+			t.Fatalf("invalid retry: step=%d actions=%d tokens=%d effort=%d", step, b.actions, r.MaxTokens, r.BrowserEffortSteps)
+		}
+		if step < 5 {
+			return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: "partial verdict"},
+				provider.Chunk{Type: provider.ChunkUsage, Usage: &provider.Usage{FinishReason: "length"}}), nil
+		}
+		return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: `{"satisfied":true,"reason":"Confirmed by registration receipt"}`}), nil
+	}}
+	out, err := s.run(computerParentTestContext(t), "owner", "outer", browserInput(), p, "fake/model")
+	if err != nil || out == "" || step != 5 || b.actions != 1 {
+		t.Fatalf("result=%q err=%v steps=%d actions=%d", out, err, step, b.actions)
+	}
+}
+
+func TestBrowserVisualIntentOnInteractivePage(t *testing.T) {
+	o := browserhost.Observation{Text: "Search", Elements: []browserhost.Element{{Role: "input"}}, ScreenshotBlocked: "private"}
+	if !(browserTaskInput{Goal: "打开百度，告诉我它长什么样"}).visualInspection() ||
+		!(browserTaskInput{Criteria: "Describe the page layout"}).visualInspection() ||
+		(browserTaskInput{Goal: "Read the page title"}).visualInspection() {
+		t.Fatal("unexpected visual routing")
+	}
+	if _, err := browserObservationMessage(o, true); err == nil {
+		t.Fatal("visual mode ignored protected screenshot")
+	}
+	if msg, err := browserObservationMessage(o, false); err != nil || len(msg.Images) != 0 {
+		t.Fatal("DOM task requested pixels")
+	}
+}
+
 func TestBrowserResponseTruncationCannotConfirmOrDispatch(t *testing.T) {
 	for _, finish := range []string{"length", "content_filter", "repetition_truncation", "unknown"} {
+		attempts := 0
 		p := &controlTestProvider{stream: func(context.Context, provider.Request) (<-chan provider.Chunk, error) {
+			attempts++
 			return controlChunks(provider.Chunk{Type: provider.ChunkText, Text: `{"satisfied":true,"reason":"looks complete"}`}, provider.Chunk{Type: provider.ChunkUsage, Usage: &provider.Usage{FinishReason: finish}}), nil
 		}}
 		body, calls, err := collectBrowserResponse(context.Background(), p, nil, nil)
+		if (finish == "length" && attempts != 3) || (finish != "length" && attempts != 1) {
+			t.Fatalf("unexpected attempts for %s: %d", finish, attempts)
+		}
 		var diagnostic *browserResponseError
 		if !errors.As(err, &diagnostic) || body != "" || len(calls) != 0 {
 			t.Fatalf("abnormal %s output survived: %q %v", finish, body, err)

@@ -185,7 +185,12 @@ var bufPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
+type browserStreamKey struct{}
+
 func (c *client) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	if req.Purpose == provider.RequestPurposeBrowser {
+		ctx = context.WithValue(ctx, browserStreamKey{}, true)
+	}
 	for _, msg := range req.Messages {
 		if msg.Role == provider.RoleUser && len(msg.Images) > 0 {
 			if live := LiveReasoning(c.name, c.baseURL, c.apiKey, c.model); live.Vision != nil && !*live.Vision {
@@ -434,6 +439,8 @@ func (c *client) buildRequest(req provider.Request) chatRequest {
 			spec := LiveReasoning(c.name, c.baseURL, c.apiKey, c.model)
 			if !spec.Disabled && slices.Contains(spec.Efforts, "none") {
 				out.ReasoningEffort = "none"
+			} else if !spec.Disabled && req.Purpose == provider.RequestPurposeBrowser {
+				out.ReasoningEffort = spec.browserEffort(c.effort, req.BrowserEffortSteps)
 			}
 		}
 	} else if c.catalogEffort && out.ReasoningEffort != "" {
@@ -646,6 +653,11 @@ func (c *client) readStream(ctx context.Context, resp *http.Response, out chan<-
 		}
 	}
 
+	// Some relays omit usage entirely, or send it before the finish frame.
+	// Never dispatch partial tools or manufacture a zero-token receipt.
+	if lastFinishReason == "length" && ctx.Value(browserStreamKey{}) == true {
+		return emitted, provider.ErrBrowserOutputLimit
+	}
 	order, err := tools.complete(lastFinishReason)
 	if err != nil {
 		return emitted, fmt.Errorf("%s: %w", c.name, err)

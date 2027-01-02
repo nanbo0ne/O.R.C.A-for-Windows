@@ -191,7 +191,23 @@ func (h *Host) startTransfer(t *nativeTab, s *tabTransfers, a *wv.ICoreWebView2D
 	})
 	if !h.publishTransfer(p) {
 		h.finishTransfer(s, p, "denied", errors.New("download approval UI unavailable"))
+	} else if event, ok := t.attachmentSnapshot(p.source, p.data.URL); ok {
+		h.event(t, event)
 	}
+}
+
+// A download leaves the old page open. Its success is still determined
+// separately by the user's approval and the native transfer result.
+func (t *nativeTab) attachmentSnapshot(source Event, address string) (Event, bool) {
+	e := t.pendingAbort
+	if e == nil || e.TaskID == "" || e.TaskID != source.TaskID || e.TabID != source.TabID ||
+		e.DocumentID != source.DocumentID || e.Generation != source.Generation || !sameNavigationURL(t.navigationURL, address) {
+		return Event{}, false
+	}
+	t.pendingAbort, t.loading = nil, false
+	snapshot := *e
+	snapshot.Kind, snapshot.Error = "loaded", ""
+	return snapshot, true
 }
 
 func (p *nativeTransfer) snapshot() Download {

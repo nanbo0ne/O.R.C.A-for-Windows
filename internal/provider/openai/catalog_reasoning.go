@@ -113,6 +113,27 @@ func (r CatalogReasoning) Canonical(level string) string {
 	return level
 }
 
+func (r CatalogReasoning) browserEffort(selected string, steps int) string {
+	if r.Disabled {
+		return ""
+	}
+	current := r.Canonical(selected)
+	if !slices.Contains(r.Efforts, current) {
+		current = r.Canonical(r.Default)
+	}
+	if current == "" || !slices.Contains(r.Efforts, current) {
+		return ""
+	}
+	order := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+	for i := slices.Index(order, current) - 1; i >= 0 && steps > 0; i-- {
+		if slices.Contains(r.Efforts, order[i]) && r.Canonical(order[i]) == order[i] {
+			current = order[i]
+			steps--
+		}
+	}
+	return current
+}
+
 // Lens templates can accept fewer distinct levels than the public API.
 // The older catalog only exposes the accepted spellings. Restrict its fallback
 // to exact cards on a versioned slot; never match a family or grant a level.

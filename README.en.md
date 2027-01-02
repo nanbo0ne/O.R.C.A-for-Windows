@@ -1,22 +1,24 @@
 **English** | [简体中文](README.md)
 
-# O.R.C.A. 4.0.4
+# O.R.C.A. 4.0.5
 
 **O.R.C.A.** (**Open Reasoning & Computing Agent**) is an open-source workspace for real work. It brings model conversations, Assistant, Coding, research, files and images, engineering tools, memory, and automation into one pausable, inspectable, recoverable application.
 
-> O.R.C.A. Studio 4.0.4 gives Windows chats more room. Find History at the top and Archived chats in Settings.
+> O.R.C.A. Studio 4.0.5 improves the browser agent with bounded retries for truncated responses and on-demand screenshots for visual tasks.
 >
-> [Release notes](docs/releases/desktop-v4.0.4.md) · [Build checklist](docs/build/desktop-v4.0.4.md) · [Verification checklist](docs/audits/desktop-v4.0.4-verification.md)
+> [Release notes](docs/releases/desktop-v4.0.5.md) · [Build checklist](docs/build/desktop-v4.0.5.md) · [Verification checklist](docs/audits/desktop-v4.0.5-verification.md)
 
-## What's new in 4.0.4
+## What's new in 4.0.5
 
-- On Windows the initial window adapts to the usable screen area. Saved dimensions take precedence. History moves to the top bar; Work monitor and Settings remain at the bottom. Restore archived chats in Settings → Archived chats.
+- **Truncated responses.** When the model hits its output limit, the browser agent can raise the limit and retry the current request within fixed bounds. It does not repeat completed actions.
+- **Screenshots on demand.** The agent requests a screenshot when a task needs visual details such as layout or color. Sensitive data protections and action approvals still apply.
+- **Clearer errors.** If retries run out, the message explains what went wrong and suggests a next step.
 
 - **Next message prediction is on by default.** After a successful reply in the main chat, the app makes one extra short request to the same model to suggest your next instruction. Availability depends on the model and permissions. This request may increase token usage.
 - **Review before sending.** Suggestions appear at 36% opacity only when the composer is empty. Tab fills in the suggestion without sending it. Press Esc to dismiss it, or start typing and it disappears.
 - **Turn it off** in Settings → General. Unsent drafts are excluded. Offline phrase completion while typing has been removed.
 
-The GitHub stable release workflow automatically builds the desktop app for Windows, macOS and Linux. All three support next message prediction. On the website, only Windows downloads switch to stable 4.0.4. The macOS, Linux and HarmonyOS PC links still point to `4.0.1-preview.1`.
+The GitHub stable workflow builds Windows, macOS and Linux packages. Release requires multiple Windows scenarios to pass against a live model server. Only Windows downloads on the website switch to 4.0.5. The macOS, Linux and HarmonyOS PC links remain on `4.0.1-preview.1`.
 
 ## Using O.R.C.A. Studio
 
@@ -32,11 +34,11 @@ Choose the package for your platform from the Release download links and check i
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.4/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.4/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
+| Windows x64 | [Installer](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.5/O.R.C.A-for-Windows-windows-amd64-installer.exe) · [Portable ZIP](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.5/O.R.C.A-for-Windows-windows-amd64.zip) | Cloud features; managed local AI and Computer Use temporarily disabled |
 | macOS 12+ Universal | [DMG](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-macos-universal.dmg) | Intel and Apple Silicon; managed local AI and Computer Use temporarily disabled |
 | Linux x64 | [DEB](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/download/desktop-v4.0.0/O.R.C.A-linux-amd64.deb) | Debian / Ubuntu; requires a matching WebKitGTK runtime; managed local AI and Computer Use temporarily disabled |
 
-- [Desktop 4.0.4 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.4)
+- [Desktop 4.0.5 release page, checksums, and release notes](https://github.com/nanbo0ne/O.R.C.A-for-Windows/releases/tag/desktop-v4.0.5)
 - Check the version, platform and filename. Verify the Minisign signature and SHA-256 checksum for the Windows download. These packages have no Authenticode publisher signature.
 - Never commit an API key to documentation; official packages ship with no provider key.
 
@@ -209,7 +211,7 @@ Run `wails dev` in `desktop` for development. Running `npm run dev` alone uses a
 | Blank window or frame issue | WebView2/WebKitGTK/GTK versions, GPU driver, and Modern/Classic selection; restart and collect logs before classifying it as a native defect |
 | Updater does nothing | Primary manifest, GitHub fallback, signature/version fields, and system proxy; on Windows manually download and exit to install rather than expecting a background install |
 
-See the [build checklist](docs/build/desktop-v4.0.4.md) for build instructions and the [verification checklist](docs/audits/desktop-v4.0.4-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
+See the [build checklist](docs/build/desktop-v4.0.5.md) for build instructions and the [verification checklist](docs/audits/desktop-v4.0.5-verification.md) for release checks. See [desktop/README.md](desktop/README.md) for desktop details and the [artifact runtime boundary](docs/ARTIFACT_RUNTIME.md) for office artifacts.
 
 ## License
 

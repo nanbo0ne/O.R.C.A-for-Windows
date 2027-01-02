@@ -47,6 +47,35 @@ func TestPartialBrowserInputNeverReportsRetryableStale(t *testing.T) {
 
 // This fixture owns its own hidden native window and temporary browser profile.
 // It cannot capture or inject input into the user's desktop.
+func TestDownloadNavigationAbortFence(t *testing.T) {
+	e := Event{TabID: "tab", TaskID: "task", Generation: 7, DocumentID: "doc", Kind: "error", Error: "network"}
+	tab := nativeTab{pendingAbort: &e, navigationURL: "https://example.org/file", loading: true}
+	for _, field := range []string{"tab", "task", "document", "generation", "url"} {
+		source, address := e, tab.navigationURL
+		switch field {
+		case "tab":
+			source.TabID += "x"
+		case "task":
+			source.TaskID += "x"
+		case "document":
+			source.DocumentID += "x"
+		case "generation":
+			source.Generation++
+		case "url":
+			address += "?other"
+		}
+		if _, ok := tab.attachmentSnapshot(source, address); ok || !tab.loading {
+			t.Fatal(field)
+		}
+	}
+	if snap, ok := tab.attachmentSnapshot(e, tab.navigationURL); !ok || tab.loading || snap.Error != "" || snap.Kind != "loaded" {
+		t.Fatal("missing attachment")
+	}
+	if _, ok := tab.attachmentSnapshot(e, tab.navigationURL); ok {
+		t.Fatal("matched twice")
+	}
+}
+
 func TestNativeIsolatedBrowser(t *testing.T) {
 	if os.Getenv("ORCA_BROWSER_NATIVE_TEST") != "1" {
 		t.Skip("isolated WebView2 test is opt-in")
@@ -102,6 +131,23 @@ func TestNativeIsolatedBrowser(t *testing.T) {
 	}
 	if len(o.Screenshot) < 100 {
 		t.Fatal("blank capture")
+	}
+	t.Run("long-page-find", func(t *testing.T) {
+		if _, err := h.evaluate(ctx, "test", `(()=>{const el=document.createElement("div");el.id="long";el.innerText="中文行\n".repeat(6000)+"target405\n"+"更多文字\n".repeat(1000);document.body.append(el)})()`); err != nil {
+			t.Fatal(err)
+		}
+		defer h.evaluate(ctx, "test", `document.querySelector("#long").remove();window.scrollTo(0,0)`)
+		if _, err := h.Command(ctx, "test", "find", "target405"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := h.Observe(ctx, "test")
+		if err != nil || got.ScrollY <= 0 || !strings.Contains(got.Text[:min(len(got.Text), 16000)], "target405") {
+			t.Fatalf("find result outside model excerpt: %v", err)
+		}
+	})
+	o, err := h.Observe(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
 	}
 	var input string
 	for _, e := range o.Elements {

@@ -63,6 +63,8 @@ type nativeTab struct {
 	zoom          float64
 	loading       bool
 	navigationID  uint64
+	navigationURL string
+	pendingAbort  *Event
 	presentation  uint64
 	closed        bool
 	closeErr      error
@@ -611,6 +613,7 @@ func (h *Host) configure(t *nativeTab) error {
 			t.source.previousDocument = t.document
 		}
 		t.navigationID, t.source.navigation = navigationID, owner
+		t.navigationURL, t.pendingAbort = address, nil
 		t.document = t.id + "-" + strconv.FormatUint(t.generation, 10)
 		t.world = 0
 		t.loading = true
@@ -631,9 +634,11 @@ func (h *Host) configure(t *nativeTab) error {
 		}
 		t.world = 0
 		t.generation++
+		uncommitted := t.source.previousDocument != ""
 		t.loading = false
 		t.source.previousDocument = ""
 		e := h.tabEvent(t, "loaded")
+		e.TaskID = t.source.navigation.taskID
 		if a != nil && !readBool(unsafe.Pointer(a), a.Vtbl.GetIsSuccess) {
 			var status int32
 			_ = raw(unsafe.Pointer(a), a.Vtbl.GetWebErrorStatus, uintptr(unsafe.Pointer(&status)))
@@ -641,9 +646,23 @@ func (h *Host) configure(t *nativeTab) error {
 			if status != 14 {
 				e.Kind = "error"
 				e.Error = fmt.Sprintf("Page did not load (WebView2 error %d). Check the address or connection and reload.", status)
+				// WebView2 may abort a document just before delivering its
+				// attachment. Keep the observation fence up until a matching
+				// DownloadStarting or a short deadline, never retry the GET.
+				if status == 9 && uncommitted && e.TaskID != "" {
+					t.pendingAbort, t.loading = &e, true
+					time.AfterFunc(500*time.Millisecond, func() {
+						_ = h.post(context.Background(), func() {
+							if !t.closed && t.pendingAbort == &e {
+								t.pendingAbort, t.loading = nil, false
+								h.event(t, e)
+							}
+						})
+					})
+					return 0
+				}
 			}
 		}
-		e.TaskID = t.source.navigation.taskID
 		h.event(t, e)
 		return 0
 	}); err != nil {
@@ -1436,5 +1455,26 @@ const observeScript = `(()=>{
     for(const event of ['pointerdown','keydown','input','wheel'])document.addEventListener(event,e=>{if(e.isTrusted)window.__orcaObservationRevision++},true);
     window.__orcaInputWatched=true;
   }
-  return {text:(document.body?.innerText||'').slice(0,16000),elements,viewportWidth:innerWidth,viewportHeight:innerHeight,scrollX:scrollX,scrollY:scrollY,scrollWidth:Math.max(document.documentElement.scrollWidth,innerWidth),scrollHeight:Math.max(document.documentElement.scrollHeight,innerHeight),screenshotBlocked,frames,shadowRoots};
+  // The model also has a UTF-8 byte limit. Keep the active find hit or
+  // viewport near the start of that window, without adding any new DOM data.
+  const bodyText=document.body?.innerText||'';
+  const extent=Math.max(0,document.documentElement.scrollHeight-innerHeight);
+  let start=0;
+  if(bodyText.length>4000 && extent && scrollY>0){
+    const ratio=Math.min(1,scrollY/extent);
+    let anchor=Math.round(ratio*bodyText.length);
+    const selection=window.getSelection();
+    if(selection?.rangeCount && !selection.isCollapsed){
+      const range=selection.getRangeAt(0), rect=range.getBoundingClientRect();
+      if(rect.bottom>0 && rect.top<innerHeight && range.startContainer.nodeType===Node.TEXT_NODE){
+        const node=range.startContainer.data, left=Math.max(0,range.startOffset-40);
+        const sample=node.slice(left,range.startOffset+80);
+        const offset=sample ? bodyText.indexOf(sample) : -1;
+        if(offset>=0 && bodyText.indexOf(sample,offset+1)<0)anchor=offset+range.startOffset-left;
+      }
+    }
+    start=Math.max(0,Math.min(bodyText.length-4000,anchor-1800));
+  }
+  const text=(start?'[...]\n':'')+bodyText.slice(start,start+16000);
+  return {text,elements,viewportWidth:innerWidth,viewportHeight:innerHeight,scrollX:scrollX,scrollY:scrollY,scrollWidth:Math.max(document.documentElement.scrollWidth,innerWidth),scrollHeight:Math.max(document.documentElement.scrollHeight,innerHeight),screenshotBlocked,frames,shadowRoots};
 })()`

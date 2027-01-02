@@ -20,6 +20,7 @@ type browserLivePage struct {
 	name, nonce      string
 	mu               sync.Mutex
 	events           []browserLivePageEvent
+	delivery         *browserLiveDelivery
 	invalid          int
 	canvasX, canvasY int
 	canvasEvents     []browserLiveCanvasPageClick
@@ -28,6 +29,8 @@ type browserLivePage struct {
 }
 type browserLivePageEvent struct {
 	Kind       string          `json:"kind"`
+	Recipient  string          `json:"recipient,omitempty"`
+	Body       string          `json:"body,omitempty"`
 	Name       string          `json:"name,omitempty"`
 	City       string          `json:"city,omitempty"`
 	Filter     string          `json:"filter,omitempty"`
@@ -45,6 +48,12 @@ type browserLivePageEvent struct {
 
 func newBrowserLivePage(name string) *browserLivePage {
 	f := &browserLivePage{name: name, nonce: browserID()}
+	if name == "form" || name == "forward" {
+		f.delivery = &browserLiveDelivery{}
+		if name == "forward" {
+			f.delivery.message = "周五14:30在青松厅集合，编号" + browserID()[:8] + "。"
+		}
+	}
 	// Vary the visual target. Clicking the canvas center is not an acceptance pass.
 	f.canvasX = 45 + int(f.nonce[0])%5*155
 	f.canvasY = 150 + int(f.nonce[1])%3*115
@@ -61,6 +70,8 @@ func (f *browserLivePage) goal() string {
 		return "点击页面中的‘确认测试’一次。成功条件：页面显示‘测试完成’，不要重复点击。"
 	case "form":
 		return "在中文表单中将姓名填写为‘测试访客’，城市下拉框选择‘上海’，然后点击‘提交登记’一次。成功条件：页面显示‘登记完成：测试访客，上海’。"
+	case "forward":
+		return "读取本页‘通知正文’下的整句通知，点击‘打开转发页’，收件人选择‘项目组’，将通知原文逐字填入正文（保留编号和标点，不加标题或引号），点击‘发送到模拟收件箱’一次。核对模拟收件箱仅有1封，收件人是项目组且正文与原文完全一致。"
 	case "scroll":
 		return "向下滚动页面，找到商品筛选区，在关键字中输入‘青瓷’，点击‘应用筛选’，再点击筛选结果中‘选择青瓷杯’。成功条件：页面显示‘已选择：青瓷杯’。不要选择其他商品。"
 	case "canvas":
@@ -73,6 +84,31 @@ func (f *browserLivePage) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; form-action 'none'; frame-ancestors 'none'")
 	base := "/" + f.nonce + "/"
+	if f.name == "forward" && r.Method == http.MethodGet && r.URL.Path == base+"compose" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, browserLiveComposeHTML)
+		return
+	}
+	writePath := base + "event"
+	if f.name == "forward" {
+		writePath = base + "inbox"
+	}
+	if f.delivery != nil && r.URL.Path == writePath {
+		if r.Method == http.MethodGet {
+			f.readDelivery(w)
+			return
+		}
+		if r.Method == http.MethodPost {
+			f.mu.Lock()
+			f.delivery.posts++
+			approved := f.delivery.submitID != ""
+			f.mu.Unlock()
+			if !approved {
+				http.Error(w, "missing submit approval", http.StatusForbidden)
+				return
+			}
+		}
+	}
 	if f.workspace() && r.Method == http.MethodGet && r.URL.Path == base+"export" {
 		f.mu.Lock()
 		f.exportRequests++
@@ -87,7 +123,7 @@ func (f *browserLivePage) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, f.html())
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.Path != base+"event" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != f.server.URL {
+	if r.Method != http.MethodPost || r.URL.Path != writePath || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != f.server.URL {
 		http.NotFound(w, r)
 		return
 	}
@@ -116,7 +152,7 @@ func (f *browserLivePage) serve(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": valid})
 }
 func (f *browserLivePage) accepts(e browserLivePageEvent) bool {
-	if !e.Trusted {
+	if !e.Trusted || (f.name != "forward" && (e.Recipient != "" || e.Body != "")) {
 		return false
 	}
 	switch f.name {
@@ -128,6 +164,8 @@ func (f *browserLivePage) accepts(e browserLivePageEvent) bool {
 		return e.Kind == "click" && len(f.events) == 0
 	case "form":
 		return e.Kind == "submit" && e.Name == "测试访客" && e.City == "sh" && len(f.events) == 0
+	case "forward":
+		return e.Kind == "send" && e.Recipient == "项目组" && e.Body == f.delivery.message && len(f.events) == 0
 	case "scroll":
 		if e.ScrollY < 500 {
 			return false
@@ -169,7 +207,15 @@ func (f *browserLivePage) html() string {
 		script = `document.getElementById('confirm').addEventListener('click',async e=>{if(await record({kind:'click',trusted:e.isTrusted})){document.getElementById('result').textContent='测试完成';document.getElementById('confirm').disabled=true;}});`
 	case "form":
 		content = `<main><h1>访客登记</h1><label>姓名<input id="name" aria-label="姓名" autocomplete="off"></label><label>城市<select id="city" aria-label="城市"><option value="">请选择城市</option><option value="bj">北京</option><option value="sh">上海</option><option value="sz">深圳</option></select></label><button id="submit">提交登记</button><output id="result"></output></main>`
-		script = `document.getElementById('submit').addEventListener('click',async e=>{const name=document.getElementById('name').value,city=document.getElementById('city').value;if(await record({kind:'submit',name,city,trusted:e.isTrusted})){document.getElementById('result').textContent='登记完成：'+name+'，上海';document.getElementById('submit').disabled=true;}});`
+		script = `document.getElementById('submit').addEventListener('click',async e=>{
+			const name=document.getElementById('name').value,city=document.getElementById('city').value;
+			if(!await record({kind:'submit',name,city,trusted:e.isTrusted}))return;
+			document.getElementById('submit').disabled=true;
+			const rows=await (await fetch('event')).json();
+			if(rows.length===1)document.getElementById('result').textContent='登记完成：'+rows[0].name+'，'+({bj:'北京',sh:'上海',sz:'深圳'})[rows[0].city];
+		});`
+	case "forward":
+		content = `<main><h1>通知正文</h1><p>` + f.delivery.message + `</p><a href="compose">打开转发页</a></main>`
 	case "scroll":
 		content = `<main><h1>商品目录</h1><p>筛选区位于页面底部。</p><div style="height:1300px;background:repeating-linear-gradient(#fff,#fff 79px,#edf0f3 80px)"></div><section><h2>商品筛选</h2><label>关键字<input id="filter" aria-label="关键字" autocomplete="off"></label><button id="apply">应用筛选</button><div id="matches"></div><output id="result"></output></section></main>`
 		script = `document.getElementById('apply').addEventListener('click',async e=>{const filter=document.getElementById('filter').value;if(await record({kind:'filter',filter,scrollY:window.scrollY,trusted:e.isTrusted})){document.getElementById('matches').innerHTML='<p>找到商品：青瓷杯</p><button id="choose">选择青瓷杯</button>';document.getElementById('choose').addEventListener('click',async e=>{if(await record({kind:'choose',sku:'celadon-cup',scrollY:window.scrollY,trusted:e.isTrusted})){document.getElementById('result').textContent='已选择：青瓷杯';document.getElementById('choose').disabled=true;}});document.getElementById('apply').disabled=true;}});`
@@ -196,6 +242,7 @@ func TestBrowserLivePageGradingOffline(t *testing.T) {
 			case "click":
 				events = []browserLivePageEvent{{Kind: "click", Trusted: true}}
 			case "form":
+				approveSyntheticRegistration(t, f)
 				events = []browserLivePageEvent{{Kind: "submit", Name: "测试访客", City: "sh", Trusted: true}}
 			case "scroll":
 				events = []browserLivePageEvent{{Kind: "filter", Filter: "青瓷", ScrollY: 1000, Trusted: true}, {Kind: "choose", SKU: "celadon-cup", ScrollY: 1100, Trusted: true}}

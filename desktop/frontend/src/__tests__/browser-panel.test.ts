@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { browserTaskRunning, nextZoomFactor, normalizeAddress, normalizeBrowserState, uploadOrigin } from "../components/BrowserPanel";
 import { setBrowserViewport, type BrowserUpload, type BrowserViewport } from "../lib/bridge";
+import { browserTaskError } from "../lib/browserTask";
+import { en, type DictKey } from "../locales/en";
+import { zh } from "../locales/zh";
 
 const cases: Array<[string, string]> = [
   ["localhost:3000", "http://localhost:3000"],
@@ -41,6 +44,29 @@ for (const state of ["awaiting_approval", "running", "stopping"]) {
   if (!browserTaskRunning(state)) throw new Error(`Active backend browser task state ${state} was not reported as running`);
 }
 console.log("browser task backend-state handling: 18 passed");
+
+const outputLimit = "browser response rejected: output_limit";
+for (const dict of [zh, en]) {
+  const translate = (key: DictKey) => dict[key];
+  const message = browserTaskError(translate, outputLimit);
+  assert.match(message ?? "", dict === zh ? /长度上限/ : /length limit/);
+  assert.equal(browserTaskError(translate, `browser tool capability unconfirmed: ${outputLimit}; browser stopped`), message);
+  for (const diagnostic of [
+    outputLimit,
+    "browser response rejected: content_filter",
+    "browser response rejected: repetition_truncation",
+    "browser response rejected: abnormal_finish",
+    "browser completion is not confirmed by fresh evidence: execution_unconfirmed",
+  ]) {
+    const notice = browserTaskError(translate, diagnostic) ?? "";
+    assert.match(notice, dict === zh ? /核对网页.*避免重复提交/ : /check the page.*avoid submitting twice/i);
+    assert.doesNotMatch(notice, /browser response rejected|output_limit|retry|try again|reload|重试|重新打开|刷新/i);
+  }
+  for (const other of [undefined, "", "page unavailable", "output_limit", "browser response rejected: output_limit_extra"]) {
+    assert.equal(browserTaskError(translate, other), undefined);
+  }
+}
+console.log("browser task errors: localized feedback and unrelated error fallbacks passed");
 
 const uploadBase = { id: "u", tabId: "t", url: "", origin: "", documentId: "d", generation: 1, frameId: "f", backendNodeId: 1, multiple: false, accept: "", status: "pending", requiresApproval: true } satisfies BrowserUpload;
 if (uploadOrigin({ ...uploadBase, url: "https://example.com/form" }) !== "https://example.com") throw new Error("Upload origin was not derived from its URL");

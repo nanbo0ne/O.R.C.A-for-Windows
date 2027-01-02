@@ -1,5 +1,10 @@
 # Changelog
 
+## Desktop 4.0.5 / 桌面版 4.0.5
+
+- [Browser agent / 浏览器代理](docs/releases/desktop-v4.0.5.md)：模型回复因输出长度上限被截断时，有限提高输出额度并重试，不重复执行已完成的操作。视觉任务按需请求截图，保留敏感信息保护和操作审批，错误提示更清楚。
+- [Build / 构建](docs/build/desktop-v4.0.5.md) · [Verification / 验收](docs/audits/desktop-v4.0.5-verification.md)
+
 ## Desktop 4.0.4 / 桌面版 4.0.4
 
 - [Layout and archived chats / 窗口与归档对话](docs/releases/desktop-v4.0.4.md)：Windows 默认窗口更宽，历史移到顶部，归档入口移到设置。预测灰字采用 36% 不透明度，按 Tab 仅填入。

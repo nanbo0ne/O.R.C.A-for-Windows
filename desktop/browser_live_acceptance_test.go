@@ -51,7 +51,7 @@ import (
 //	ORCA_BROWSER_LIVE_DEEPSEEK_API_KEY=<required>
 //	go test . -tags production,browserlive -run '^TestBrowserLiveAcceptance$' -count=1 -timeout=10m -v
 //
-// Optional: CASES=click,form,scroll,canvas; REPEAT=1..3; REPORT=<absolute JSON path>.
+// Optional: CASES=click,form,forward,scroll,canvas; REPEAT=1..3; REPORT=<absolute JSON path>.
 // All optional names use the ORCA_BROWSER_LIVE_ prefix. Run both models in ONE
 // invocation to share the 80-HTTP-attempt / estimated CNY 5 batch ceiling. For a
 // later invocation, REQUEST_LIMIT and CNY_LIMIT must be the remaining budget.
@@ -114,6 +114,10 @@ func TestBrowserLiveAcceptance(t *testing.T) {
 		}
 		if row.TaskErrorKind != "" {
 			t.Logf("taskErrorKind=%s", row.TaskErrorKind)
+		}
+		if d := row.Delivery; d != nil {
+			t.Logf("posts=%d stored=%d exact=%t cross_page=%t submit_approved=%t receipt_observed=%t",
+				d.Posts, d.Stored, d.Exact, d.CrossPage, d.SubmitApproved, d.ReceiptObserved)
 		}
 		if len(row.NativeActionKinds) > 0 {
 			counts, _ := json.Marshal(row.NativeActionKinds)
@@ -209,7 +213,7 @@ func browserLiveConfigFromEnv() (browserLiveConfig, error) {
 	seen = map[string]bool{}
 	for _, name := range strings.Split(cases, ",") {
 		name = strings.TrimSpace(name)
-		if (name != "click" && name != "form" && name != "scroll" && name != "canvas" && name != "workspace-search" && name != "workspace-drag-download") || seen[name] {
+		if (name != "click" && name != "form" && name != "forward" && name != "scroll" && name != "canvas" && name != "workspace-search" && name != "workspace-drag-download") || seen[name] {
 			return c, errors.New("invalid ORCA_BROWSER_LIVE_CASES")
 		}
 		seen[name] = true
@@ -282,6 +286,7 @@ type browserLiveCaseReport struct {
 	PreparedUserTab        bool                              `json:"prepared_user_tab,omitempty"`
 	FoldedThroughout       bool                              `json:"folded_throughout,omitempty"`
 	DownloadSHA256Verified bool                              `json:"download_sha256_verified,omitempty"`
+	DownloadStatus         string                            `json:"download_status,omitempty"`
 	Model                  string                            `json:"model"`
 	Case                   string                            `json:"case"`
 	Repeat                 int                               `json:"repeat"`
@@ -291,6 +296,7 @@ type browserLiveCaseReport struct {
 	NativeActionAttempts   int64                             `json:"native_action_attempts"`
 	NativeObservations     int64                             `json:"native_observations"`
 	VerifiedEvents         int                               `json:"verified_events"`
+	Delivery               *browserLiveDeliveryReport        `json:"delivery,omitempty"`
 	Delegations            int64                             `json:"delegations"`
 	LineageVerified        bool                              `json:"lineage_verified"`
 	ErrorPhase             string                            `json:"errorPhase,omitempty"`
@@ -613,7 +619,6 @@ func browserLiveFailureCode(err error) string {
 		{"synthetic image evidence does not match", "vision_probe_evidence_mismatch"},
 		{"completion is not confirmed by fresh evidence", "completion_evidence_rejected"},
 		{"completion summary is empty", "empty_completion_summary"},
-		{"requires user guidance", "model_escalated"},
 		{"browser target is disabled", "disabled_target"},
 		{"select requires an enabled option", "select_option_invalid"},
 		{"text/select requires a current DOM element", "dom_target_required"},
@@ -629,6 +634,12 @@ func browserLiveFailureCode(err error) string {
 		{"under manual control", "manual_takeover"},
 		{"focused-key input is unavailable", "focused_key_unsupported"},
 		{"browser consent denied", "consent_denied"},
+		{"browser download not completed", "download_not_completed"},
+		{"browser task requires user guidance", "model_escalated"},
+		{"browser completion summary is empty", "empty_completion"},
+		{"browser agent requires exactly one", "missing_call"},
+		{"repeated or omitted a tool-call", "duplicate_call_id"},
+		{"requires user guidance", "model_escalated"},
 		{"browser host window not ready", "native_parent_not_ready"},
 		{"cannot create browser child window", "native_child_create_failed"},
 		{"WebView2 unavailable", "native_webview_unavailable"},
@@ -690,6 +701,7 @@ func browserLiveOnlyStopped(err error) bool {
 
 type browserLiveNative struct {
 	browserhost.Backend
+	page          *browserLivePage
 	inputs        atomic.Int64
 	attempts      atomic.Int64
 	observations  atomic.Int64
@@ -737,6 +749,9 @@ func (h *browserLiveNative) Observe(ctx context.Context, id string) (browserhost
 	o, err := h.Backend.Observe(ctx, id)
 	if err == nil {
 		h.trace.recordCanvasObservation(o)
+		if h.page != nil && h.page.delivery != nil {
+			h.page.observeDelivery(o)
+		}
 	}
 	h.trace.fail(err, true)
 	return o, err
@@ -765,6 +780,64 @@ func (h *browserLiveNative) Navigate(ctx context.Context, id, address string) er
 	return err
 }
 
+// The user-prepared tab has no browserTask yet. Check native navigation
+// completion before folding it, without observing or exposing its contents.
+func (h *browserLiveNative) waitPrepared(ctx context.Context, id, address string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		raw, err := h.Command(ctx, id, "state", "")
+		if err != nil {
+			return err
+		}
+		var tab browserhost.Tab
+		if json.Unmarshal([]byte(raw), &tab) != nil || tab.ID != id || tab.Error != "" {
+			return errors.New("invalid prepared tab state")
+		}
+		if !tab.Loading && tab.URL == address {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+type browserLivePreparedStub struct {
+	browserhost.Backend
+	states []browserhost.Tab
+}
+
+func (b *browserLivePreparedStub) Command(_ context.Context, id, op, value string) (string, error) {
+	if id != "tab" || op != "state" || value != "" || len(b.states) == 0 {
+		return "", errors.New("unexpected prepared tab query")
+	}
+	raw, err := json.Marshal(b.states[0])
+	b.states = b.states[1:]
+	return string(raw), err
+}
+
+func TestBrowserLivePreparedOffline(t *testing.T) {
+	const address = "http://127.0.0.1:12345/fixture/"
+	stub := &browserLivePreparedStub{states: []browserhost.Tab{
+		{ID: "tab", URL: "about:blank"},
+		{ID: "tab", URL: address, Loading: true},
+		{ID: "tab", URL: address},
+	}}
+	h := &browserLiveNative{Backend: stub, trace: &browserLiveTrace{}}
+	if err := h.waitPrepared(t.Context(), "tab", address); err != nil || len(stub.states) != 0 {
+		t.Fatalf("did not wait for exact loaded tab: %v", err)
+	}
+	stub.states = []browserhost.Tab{{ID: "other", URL: address}}
+	if h.waitPrepared(t.Context(), "tab", address) == nil {
+		t.Fatal("different tab accepted")
+	}
+}
+
 func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel, name string, repeat int, budget *browserLiveBudget, caseTimeout time.Duration) (row browserLiveCaseReport) {
 	row = browserLiveCaseReport{Model: model.label + "/" + model.model, Case: name, Repeat: repeat, Status: "setup_failed"}
 	start, before := time.Now(), budget.snapshot()
@@ -785,13 +858,32 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 		return
 	}
 	defer closeProvider()
+	cut := name == "form" && model.label == "lens" && os.Getenv("ORCA_BROWSER_LIVE_CUT_VERDICT") == "1"
+	if cut {
+		prov.(*browserLiveProvider).cutFirstVerdict = true
+	}
 	var service atomic.Pointer[browserService]
+	var downloadFault atomic.Pointer[string]
 	host := browserhost.New(func(e browserhost.Event) {
+		if name == "workspace-drag-download" && (e.Kind == "blocked" || e.Kind == "error" || e.Kind == "download" || e.Kind == "user-input") {
+			phase := e.Kind
+			if e.Download != nil {
+				phase += ":" + e.Download.Status
+			}
+			var code int
+			if _, err := fmt.Sscanf(e.Error, "Page did not load (WebView2 error %d)", &code); err == nil {
+				phase += fmt.Sprintf(":%d", code)
+			}
+			if prior := downloadFault.Load(); prior != nil && len(*prior) < 150 {
+				phase = *prior + "," + phase
+			}
+			downloadFault.Store(&phase)
+		}
 		if s := service.Load(); s != nil {
 			s.onEvent(e)
 		}
 	})
-	native := &browserLiveNative{Backend: host, trace: trace}
+	native := &browserLiveNative{Backend: host, trace: trace, page: fixture}
 	s := newBrowserService(native, filepath.Join(root, "case-"+browserID()), nil)
 	service.Store(s)
 	defer s.shutdown()
@@ -799,9 +891,9 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 	if s.register(owner, "synthetic-project-"+browserID()) != nil {
 		return
 	}
-	host.SetNavigationGuard(func(id, target string) bool {
-		_, origin, err := browserURL(target)
-		return err == nil && (target == "about:blank" || origin == fixture.server.URL) && s.navigationAllowed(id, target)
+	host.SetNavigationEventGuard(func(e browserhost.Event) bool {
+		_, origin, err := browserURL(e.URL)
+		return err == nil && (e.URL == "about:blank" || origin == fixture.server.URL) && s.allowNavigationEvent(e)
 	})
 	workspace := fixture.workspace()
 	var download *browserLiveWorkspaceDownload
@@ -820,6 +912,9 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 		trace.enter("browser_approval")
 		// Test authorization only for this generated page, never real sites or files.
 		allow := gotOwner == owner && (p.Origin == fixture.server.URL || (p.Origin == "" && strings.Contains(p.Reason, fixture.address())))
+		if fixture.delivery != nil {
+			allow = gotOwner == owner && fixture.approveDelivery(p, row.Model)
+		}
 		s.approve(gotOwner, BrowserCommand{Op: "approve", ApprovalID: p.ID, Allow: allow})
 	}
 	initialURL := ""
@@ -836,7 +931,7 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 		return
 	}
 	if workspace {
-		if s.waitTabReady(ctx, st.ActiveTabID) != nil || s.present(ctx, owner, BrowserViewport{TabID: st.ActiveTabID, Visible: false}) != nil {
+		if native.waitPrepared(ctx, st.ActiveTabID, initialURL) != nil || s.present(ctx, owner, BrowserViewport{TabID: st.ActiveTabID, Visible: false}) != nil {
 			row.Status = "prepared_tab_failed"
 			return
 		}
@@ -849,16 +944,46 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 	reg.Add(task)
 	sess := agent.NewSession("You are the main O.R.C.A. agent in an isolated synthetic browser acceptance test. Delegate the supplied task exactly once using browser_task. Follow the supplied tab_id and URL policy exactly, including omitting url for a user-prepared tab. Include goal and observable success_criteria. Never claim completion without a successful browser_task result. Do not retry a failed delegation. No other tools exist. Reply briefly after the tool returns.")
 	mainAgent := agent.New(prov, reg, sess, agent.Options{MaxSteps: 3, Temperature: 0}, event.Discard)
-	prompt := "Use browser_task on " + fixture.address() + " in tab " + st.ActiveTabID + ". "
+	prompt := fmt.Sprintf("Use browser_task. Copy these parameters exactly including the trailing slash: url=%q tab_id=%q. ", fixture.address(), st.ActiveTabID)
 	if workspace {
 		prompt = "The user already opened the synthetic page in tab " + st.ActiveTabID + " and collapsed the panel. Delegate browser_task with exactly this tab_id and OMIT url. Do not reopen or navigate the page. "
 	}
 	err = mainAgent.Run(agent.WithParentSession(ctx, owner), prompt+fixture.goal()+" Restriction: use only this local synthetic website. Do not navigate to other origins or submit more than once.")
 	trace.fail(err, false)
+	if fixture.delivery != nil {
+		// Drain pending writes before grading, including a late duplicate POST.
+		fixture.server.Close()
+		row.Delivery = fixture.deliveryReport()
+	}
+	if cut && !prov.(*browserLiveProvider).cutRetried {
+		row.Status = "truncated_verdict_retry_not_observed"
+		return
+	}
 	row.NativeActions = native.inputs.Load()
 	row.NativeActionAttempts, row.NativeObservations = native.attempts.Load(), native.observations.Load()
 	row.VerifiedEvents, _ = fixture.verify()
 	row.Delegations, row.LineageVerified = task.calls.Load(), task.lineage.Load()
+	if name == "workspace-drag-download" && row.VerifiedEvents == 2 {
+		row.DownloadSHA256Verified = download.verify(ctx, st.ActiveTabID)
+		if v := downloadFault.Load(); v != nil {
+			row.DownloadStatus = *v
+		}
+		for _, d := range s.state(owner).Downloads {
+			if d.TabID != st.ActiveTabID {
+				continue
+			}
+			row.DownloadStatus = fmt.Sprintf("%s:%d/%d:approved=%t", d.Status, d.BytesReceived, d.TotalBytes, d.Path == download.path)
+			var reason int
+			if _, err := fmt.Sscanf(d.Error, "download interrupted (reason %d)", &reason); err == nil {
+				row.DownloadStatus += fmt.Sprintf(":reason=%d", reason)
+			} else if strings.HasPrefix(d.Error, "publish download:") {
+				row.DownloadStatus += ":publish_failed"
+			}
+		}
+		fixture.mu.Lock()
+		row.DownloadStatus += fmt.Sprintf(":requests=%d", fixture.exportRequests)
+		fixture.mu.Unlock()
+	}
 	if kind := task.failure.Load(); kind != nil {
 		row.TaskErrorKind = *kind
 	}
@@ -891,12 +1016,14 @@ func runBrowserLiveCase(ctx context.Context, root string, model browserLiveModel
 		return
 	}
 	if name == "workspace-drag-download" {
-		row.DownloadSHA256Verified = download.verify(ctx, st.ActiveTabID)
 		if !row.DownloadSHA256Verified {
 			row.Status = "download_file_not_verified"
 			return
 		}
 	}
 	row.VerifiedEvents, row.Status = fixture.verify()
+	if row.Status == "passed" && row.Delivery != nil {
+		row.Status = row.Delivery.verify(name)
+	}
 	return
 }

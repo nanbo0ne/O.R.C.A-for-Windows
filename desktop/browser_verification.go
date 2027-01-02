@@ -63,9 +63,10 @@ func (h *browserRunHistory) verify(ctx context.Context, prov provider.Provider, 
 
 	// Do not prime the judge with the actor's proposed success or its old observations.
 	// Keep accounting, cancellation and replay protection bound to the same task.
-	judge := browserRunHistory{conversation: h.conversation, parent: h.parent, calls: h.calls}
+	judge := browserRunHistory{conversation: h.conversation, parent: h.parent, calls: h.calls, effortSteps: h.effortSteps}
 	evidence[0].Content += " Return exactly one browser_verdict call and no prose. You cannot take further actions."
 	body, calls, err := judge.collect(ctx, prov, evidence, []provider.ToolSchema{browserVerdictSchema})
+	h.effortSteps = judge.effortSteps
 	if err != nil {
 		return err
 	}

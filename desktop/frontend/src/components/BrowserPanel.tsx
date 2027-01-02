@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, Copy, Ellipsis, ExternalLink, Globe, Hand, Mouse
 import { BrowserConsent } from "./BrowserConsent";
 import { app, onBrowserChanged, onBrowserStateChanged, openExternal as openInSystemBrowser, setBrowserViewport, waitForDesktopTab, type BrowserDownload, type BrowserState, type BrowserUpload } from "../lib/bridge";
 import { useT } from "../lib/i18n";
-import { browserTaskLabel } from "../lib/browserTask";
+import { browserTaskError, browserTaskLabel } from "../lib/browserTask";
 export interface BrowserPanelHandle {
   operate(op: "select" | "close" | "new", id?: string, url?: string): Promise<BrowserState | undefined>;
 }
@@ -101,6 +101,8 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
   const taskActive = browserTaskRunning(state.taskState);
   const clearPrompt = state.approval?.kind === "clear";
   const taskLabel = browserTaskLabel(t, state.taskState);
+  const taskError = browserTaskError(t, error || state.error) ?? browserTaskError(t, active?.error);
+  const alertMessage = taskError ?? (error || active?.error || state.error);
   const shown = visible && !obstructed && !menuOpen && typeof document !== "undefined" && !document.hidden;
   const pageReady = state.pageReady ?? !state.error;
   const openSaved = () => { if (active && !state.busy) void command("navigate", active.url, {}, active.id); };
@@ -499,7 +501,7 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
       <button type="button" disabled={state.busy || Boolean(state.approval)} className="browser-panel__icon" title={t("browser.clearData")} aria-label={t("browser.clearData")} onClick={() => { setToolRow(null); void command("clear"); }}><Trash2 size={14} /></button>
     </div>}
     {findOpen && <form className="browser-panel__find" onSubmit={(e) => { e.preventDefault(); void command("find", findText); }}><input autoFocus aria-label={t("browser.find")} value={findText} onChange={(e) => setFindText(e.target.value)} placeholder={t("browser.find")} /><button type="submit">{t("browser.findNext")}</button><button type="button" aria-label={t("browser.closeFind")} onClick={() => { setToolRow(null); moreRef.current?.focus(); }}><X size={14} /></button></form>}
-    {(error || state.error || active?.error) && <div className="browser-panel__error" role="alert">{error || active?.error || state.error}</div>}
+    {alertMessage && <div className="browser-panel__error" role="alert">{alertMessage}</div>}
     {state.staleTabId && state.staleTabId === active?.id && !error && !state.error && !active.error &&
       <div className="browser-panel__notice" role="status">{t("browser.observationExpired")}</div>}
     {state.downloads.length > 0 && <section className="browser-panel__downloads" aria-label={t("browser.downloads")}>
@@ -564,13 +566,13 @@ export function BrowserPanel({ ownerTabId, visible, obstructed = false, onTaskSt
             <ArrowRight size={14}/>{t("browser.openSaved")}
           </button>
         </div>}
-      {state.supported && !state.manualOpen && active?.error && !state.approval && !pendingAction && !activationFailed &&
+      {!taskError && state.supported && !state.manualOpen && active?.error && !state.approval && !pendingAction && !activationFailed &&
         <div className="browser-panel__recovery" role="status">
           <Globe size={22} /><span>{t("browser.pageUnavailable")}</span>
           {!state.busy && <button type="button" className="browser-panel__icon" title={t("browser.reload")} aria-label={t("browser.reload")}
             onClick={() => void command("reload")}><RotateCw size={16}/></button>}
         </div>}
-      {(!state.supported || activationFailed || (state.busy && !taskActive && !active?.error && !pageReady)) && !state.approval &&
+      {!taskError && (!state.supported || activationFailed || (state.busy && !taskActive && !active?.error && !pageReady)) && !state.approval &&
         <div className="browser-panel__unsupported" role="status">
           <Globe size={23} />
           {activationFailed || (state === emptyBrowserState && error)

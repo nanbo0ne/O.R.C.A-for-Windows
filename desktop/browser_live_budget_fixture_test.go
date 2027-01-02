@@ -108,13 +108,15 @@ func browserLiveReservation(deepseek bool, wireBytes, maxOutput int) float64 {
 }
 
 type browserLiveProvider struct {
-	inner    provider.Provider
-	budget   *browserLiveBudget
-	deepseek bool
-	serial   chan struct{}
-	trace    *browserLiveTrace
-	limits   browserLiveStreamLimits
-	lens     bool
+	inner           provider.Provider
+	budget          *browserLiveBudget
+	deepseek        bool
+	serial          chan struct{}
+	trace           *browserLiveTrace
+	limits          browserLiveStreamLimits
+	lens            bool
+	cutFirstVerdict bool
+	cutRetried      bool
 }
 
 func (p *browserLiveProvider) Name() string { return p.inner.Name() }
@@ -135,8 +137,21 @@ func (p *browserLiveProvider) Stream(ctx context.Context, req provider.Request) 
 	}
 	// Bound the main agent too. The production browser loop already disables
 	// thinking on its classifiers/actions. This test never asks for long reasoning.
-	if req.MaxTokens <= 0 || req.MaxTokens > 2048 {
-		req.MaxTokens = 2048
+	limit := 2048
+	if p.lens && req.Purpose == provider.RequestPurposeBrowser {
+		limit = browserMaxTokens
+		// Opt-in fault injection changes the real wire limit, never the result.
+		if browserLiveRequestPhase(req) == "completion_verification" {
+			if p.cutFirstVerdict {
+				p.cutFirstVerdict = false
+				limit = 8
+			} else if req.BrowserEffortSteps > 0 {
+				p.cutRetried = true
+			}
+		}
+	}
+	if req.MaxTokens <= 0 || req.MaxTokens > limit {
+		req.MaxTokens = limit
 	}
 	req.DisableThinking = true
 	p.budget.mu.Lock()
@@ -195,7 +210,11 @@ func newBrowserLiveProvider(ctx context.Context, model browserLiveModel, budget 
 			MaxTokens       int    `json:"max_tokens"`
 			ReasoningEffort string `json:"reasoning_effort"`
 		}
-		if json.Unmarshal(body, &envelope) != nil || envelope.Model != model.model || envelope.MaxTokens < 1 || envelope.MaxTokens > 2048 {
+		limit := 2048
+		if model.label == "lens" {
+			limit = browserMaxTokens
+		}
+		if json.Unmarshal(body, &envelope) != nil || envelope.Model != model.model || envelope.MaxTokens < 1 || envelope.MaxTokens > limit {
 			deny(400)
 			return
 		}

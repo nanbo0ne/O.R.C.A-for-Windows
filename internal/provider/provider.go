@@ -17,6 +17,9 @@ import (
 	"github.com/nanbo0ne/O.R.C.A-for-Windows/internal/nilutil"
 )
 
+// ErrBrowserOutputLimit is independent of whether a gateway reports token usage.
+var ErrBrowserOutputLimit = errors.New("browser completion reached the output limit")
+
 // Role is the role of a message.
 type Role string
 
@@ -124,6 +127,9 @@ type Request struct {
 	// effort field. This is used only for compatibility retries and never writes
 	// back to the conversation preference.
 	ReasoningEffortOverride *string
+	// BrowserEffortSteps counts length-limited responses in this browser task.
+	// Adapters can step down only through levels declared for the active model.
+	BrowserEffortSteps int
 	// DisableThinking is for short, isolated host classifiers. Ordinary turns
 	// leave it false and retain the configured reasoning behavior.
 	DisableThinking bool

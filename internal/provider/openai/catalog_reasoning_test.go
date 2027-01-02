@@ -106,4 +106,15 @@ func TestLensBrowserRequiresStructuredActionOnly(t *testing.T) {
 	if w := wire(action); w["tool_choice"] != nil || w["temperature"] != float64(0) {
 		t.Fatalf("evidence verdict: %v", w)
 	}
+	spec = DeclaredReasoning([]string{"low", "high", "xhigh"}, "xhigh").ForLens(c.model, "local-card", 21)
+	PublishReasoning(c.name, c.baseURL, "", map[string]CatalogReasoning{c.model: spec})
+	for steps, want := range []string{"xhigh", "high", "low", "low"} {
+		action.BrowserEffortSteps = steps
+		if w := wire(action); w["reasoning_effort"] != want {
+			t.Fatalf("browser step %d: %v", steps, w)
+		}
+	}
+	if w := wire(turn); w["reasoning_effort"] != nil {
+		t.Fatalf("ordinary turn changed: %v", w)
+	}
 }
