@@ -1060,7 +1060,7 @@ func (h *Host) Execute(ctx context.Context, id string, a Action) error {
 		key, _ := json.Marshal(a.ElementID)
 		// Null means the approved target is gone or no longer matches what was
 		// observed; the caller re-observes instead of acting on a guess.
-		data, e := h.evaluate(ctx, id, "(()=>{const e=window.__orcaObserved?.get("+string(key)+");if(!e||!e.isConnected||!window.__orcaSig?.has(e)||window.__orcaSig.get(e)!==window.__orcaSigOf(e))return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+		data, e := h.evaluate(ctx, id, observedTargetPoint(string(key)))
 		if e != nil {
 			return e
 		}
@@ -1438,7 +1438,7 @@ const observeScript = `(()=>{
     for(const e of candidates){
       if(i>=200) return;
       const r=e.getBoundingClientRect(), style=getComputedStyle(e);
-      if(r.width<1||r.height<1||r.bottom<0||r.right<0||r.top>innerHeight||r.left>innerWidth||style.visibility==='hidden'||style.display==='none')continue;
+      if(Math.min(innerWidth,r.right)-Math.max(0,r.left)<1||Math.min(innerHeight,r.bottom)-Math.max(0,r.top)<1||style.visibility==='hidden'||style.display==='none')continue;
       const id='e'+(++i), sensitive=e.type==='password'||e.type==='file'||/cc-|one-time-code/i.test(e.autocomplete||''); refs.set(id,e);
       window.__orcaSig.set(e, window.__orcaSigOf(e));
       elements.push({id,role:e.getAttribute('role')||e.tagName.toLowerCase(),name:(e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.innerText||e.getAttribute('placeholder')||e.getAttribute('title')||'').slice(0,180),type:e.type||'',value:sensitive?'[redacted]':String(e.value||'').slice(0,500),href:e.tagName==='A'?e.href:'',src:(e.localName==='iframe'||e.localName==='frame')?(e.src||''):'',sensitive,disabled:!!e.disabled,checked:e.type==='checkbox'||e.type==='radio'?!!e.checked:undefined,options:e instanceof HTMLSelectElement?[...e.options].slice(0,100).map(o=>({value:o.value,label:o.label,disabled:o.disabled})):undefined,x:x0+r.x,y:y0+r.y,w:r.width,h:r.height});

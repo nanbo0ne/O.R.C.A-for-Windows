@@ -18,6 +18,19 @@ type actionFence struct {
 	generation uint64
 }
 
+// DOM references can straddle the viewport edge. Never clamp an arbitrary
+// coordinate: compute a point inside the observed node, then hit-test it.
+func observedTargetPoint(encodedKey string) string {
+	return `(()=>{
+		const e=window.__orcaObserved?.get(` + encodedKey + `);
+		if(!e?.isConnected||!window.__orcaSig?.has(e)||window.__orcaSig.get(e)!==window.__orcaSigOf(e))return null;
+		const r=e.getBoundingClientRect(),left=Math.max(0,r.left),top=Math.max(0,r.top);
+		const right=Math.min(innerWidth,r.right),bottom=Math.min(innerHeight,r.bottom);
+		if(right-left<1||bottom-top<1)return null;
+		return {x:(left+right)/2,y:(top+bottom)/2};
+	})()`
+}
+
 func (h *Host) approvedHit(ctx context.Context, id, ref string, x, y float64) bool {
 	// A wheel scroll can land while the renderer is still committing, and the
 	// DevTools hit test then answers E_INVALIDARG for a perfectly visible node.

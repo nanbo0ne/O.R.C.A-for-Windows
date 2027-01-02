@@ -132,6 +132,30 @@ func TestNativeIsolatedBrowser(t *testing.T) {
 	if len(o.Screenshot) < 100 {
 		t.Fatal("blank capture")
 	}
+	t.Run("partially-visible-click", func(t *testing.T) {
+		if _, err := h.evaluate(ctx, "test", `(()=>{const el=document.createElement("button");el.style="position:fixed;bottom:-30px;left:100px;height:40px;width:80px";el.textContent="edge405";el.id="edge405";el.onclick=()=>el.textContent="clicked405";document.body.append(el)})()`); err != nil {
+			t.Fatal(err)
+		}
+		defer h.evaluate(ctx, "test", `document.querySelector("#edge405").remove()`)
+		got, err := h.Observe(ctx, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range got.Elements {
+			if e.Name != "edge405" {
+				continue
+			}
+			if err := h.Execute(ctx, "test", Action{Kind: "click", ElementID: e.ID, Generation: got.Generation, DocumentID: got.DocumentID}); err != nil {
+				t.Fatal(err)
+			}
+			value, err := h.evaluate(ctx, "test", `document.querySelector("#edge405").textContent`)
+			if err != nil || string(value) != `"clicked405"` {
+				t.Fatalf("edge click missed: %v", err)
+			}
+			return
+		}
+		t.Fatal("partially visible element not observed")
+	})
 	t.Run("long-page-find", func(t *testing.T) {
 		if _, err := h.evaluate(ctx, "test", `(()=>{const el=document.createElement("div");el.id="long";el.innerText="中文行\n".repeat(6000)+"target405\n"+"更多文字\n".repeat(1000);document.body.append(el)})()`); err != nil {
 			t.Fatal(err)

@@ -62,7 +62,7 @@ func (h *Host) setPageViewport(ctx context.Context, id string, width, height int
 func (h *Host) drag(ctx context.Context, id string, x, y, toX, toY float64, ref string) (err error) {
 	if ref != "" {
 		key, _ := json.Marshal(ref)
-		data, e := h.evaluate(ctx, id, "(()=>{const e=window.__orcaObserved?.get("+string(key)+");if(!e?.isConnected||window.__orcaSig?.get(e)!==window.__orcaSigOf(e))return null;const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+		data, e := h.evaluate(ctx, id, observedTargetPoint(string(key)))
 		if e != nil {
 			return e
 		}
